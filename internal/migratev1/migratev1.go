@@ -600,6 +600,25 @@ type HomeOptions struct {
 	// named tenant when its legacy agent.yaml defines both consent.version and consent.notice
 	// (--enable-consent <tenant>). Fails if either consent.version or consent.notice is absent.
 	EnableConsent map[core.TenantID]bool
+	// ReplaceProviders rewrites, for every tenant, the provider block and each profile model
+	// reference of an old provider to a new one (--replace-provider <old>=<new>); the new
+	// provider uses its built-in operator key and its legacy default chat model.
+	ReplaceProviders map[string]string
+}
+
+// ParseReplaceProviderFlag parses a --replace-provider "<old>=<new>" flag value.
+func ParseReplaceProviderFlag(spec string) (string, string, error) {
+	oldP, newP, ok := strings.Cut(spec, "=")
+	if !ok || oldP == "" || newP == "" || oldP == newP {
+		return "", "", fmt.Errorf("migratev1: --replace-provider %q must have format <old>=<new> with different names", spec)
+	}
+	if !config.ValidID(oldP) || !config.ValidID(newP) {
+		return "", "", fmt.Errorf("migratev1: --replace-provider %q: invalid provider name", spec)
+	}
+	if _, ok := providerDefaultModels[newP]; !ok {
+		return "", "", fmt.Errorf("migratev1: --replace-provider %q: no default model known for %q (supported: gemini)", spec, newP)
+	}
+	return oldP, newP, nil
 }
 
 // ParsePlanFlag parses a --plan "<tenant>=<plan>" flag value.
@@ -663,6 +682,11 @@ func validateHomeOptions(opts HomeOptions) error {
 			if !config.ValidID(p) {
 				return fmt.Errorf("migratev1: invalid profile id %q for tenant %s", p, tid)
 			}
+		}
+	}
+	for o, n := range opts.ReplaceProviders {
+		if _, _, err := ParseReplaceProviderFlag(o + "=" + n); err != nil {
+			return err
 		}
 	}
 	for tid := range opts.EnableConsent {
