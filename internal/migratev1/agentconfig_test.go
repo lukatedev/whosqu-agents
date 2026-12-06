@@ -147,7 +147,7 @@ func TestConvertAgentConfig_MapsEveryField(t *testing.T) {
 	for _, want := range []string{"execution", "demo", "consolidation", "prices", "handoff", "retention_days",
 		"guest_share_percent", "memory_judge", "embeddings", "loop.tool_timeout", "loop.turn_timeout",
 		"rate_limits.chat", "rate_limits.agent", "consent.opt_out/opt_in", "outbound.allow/allow_owners",
-		"alerts.channel_grace", "alerts.queue_age", "alerts.cooldown", "alerts.backup_max_age",
+		"outbound.files.dirs", "alerts.channel_grace", "alerts.queue_age", "alerts.cooldown", "alerts.backup_max_age",
 		"profile owner mcp_servers", "removed channel kind telegram", "removed platform telegram"} {
 		if !hasPrefixIn(res.skipped, want) {
 			t.Errorf("no skipped entry for %q in %q", want, res.skipped)
