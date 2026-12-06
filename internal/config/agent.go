@@ -1,0 +1,165 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"sort"
+	"time"
+	_ "time/tzdata" // zone data for hosts that lack it
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/lukatedev/whosqu-agents/pkg/core"
+)
+
+// DefaultOwnerReservePercent protects owner and staff headroom when a profile does not set it.
+const DefaultOwnerReservePercent = 25
+
+const (
+	maxProfiles = 32
+	maxList     = 256
+)
+
+var (
+	modelRef = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
+	toolName = regexp.MustCompile(`^([a-z][a-z0-9_]{0,63}|mcp:[a-z0-9][a-z0-9_-]{0,63}:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})$`)
+	listName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@+/-]{0,127}$`)
+)
+
+// agentFile is the strict shape of agents/<tenant>/agent.yaml.
+type agentFile struct {
+	Name     string                 `yaml:"name"`
+	Timezone string                 `yaml:"timezone"`
+	Plan     string                 `yaml:"plan"`
+	Lead     bool                   `yaml:"lead"`
+	Profiles map[string]profileFile `yaml:"profiles"`
+}
+
+type profileFile struct {
+	Kind                string   `yaml:"kind"`
+	Tools               []string `yaml:"tools"`
+	Collections         []string `yaml:"collections"`
+	Channels            []string `yaml:"channels"`
+	Models              []string `yaml:"models"`
+	Approvers           []string `yaml:"approvers"`
+	OwnerReservePercent *int     `yaml:"owner_reserve_percent"`
+	Grounding           bool     `yaml:"grounding"`
+	Thinking            string   `yaml:"thinking"`
+	UnattendedSearch    bool     `yaml:"unattended_search"`
+}
+
+// Agent is the validated configuration of one tenant.
+type Agent struct {
+	Tenant   core.Tenant
+	Profiles []core.Profile // sorted by id
+}
+
+// LoadAgent reads and validates agents/<tenant>/agent.yaml through the tenant root.
+func (h Home) LoadAgent(id core.TenantID) (Agent, error) {
+	b, err := h.ReadTenantFile(id, "agent.yaml")
+	if err != nil {
+		return Agent{}, err
+	}
+	return ParseAgent(id, b)
+}
+
+// ParseAgent strictly decodes and validates an agent.yaml payload for tenant id.
+func ParseAgent(id core.TenantID, data []byte) (Agent, error) {
+	if !core.ValidTenantID(id) {
+		return Agent{}, fmt.Errorf("%w: tenant", ErrInvalidID)
+	}
+	if err := CheckText(string(data)); err != nil {
+		return Agent{}, fmt.Errorf("agent.yaml: %w", err)
+	}
+	var f agentFile
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
+		return Agent{}, fmt.Errorf("agent.yaml: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return Agent{}, errors.New("agent.yaml: must contain exactly one document")
+	}
+	if f.Name == "" || len(f.Name) > 120 {
+		return Agent{}, errors.New("agent.yaml: name is required (at most 120 bytes)")
+	}
+	if f.Timezone == "" {
+		f.Timezone = "UTC"
+	}
+	if _, err := time.LoadLocation(f.Timezone); err != nil {
+		return Agent{}, fmt.Errorf("agent.yaml: invalid timezone %q", f.Timezone)
+	}
+	if len(f.Profiles) == 0 || len(f.Profiles) > maxProfiles {
+		return Agent{}, fmt.Errorf("agent.yaml: between 1 and %d profiles required", maxProfiles)
+	}
+	a := Agent{Tenant: core.Tenant{ID: id, Name: f.Name, Timezone: f.Timezone, Lead: f.Lead, Plan: f.Plan}}
+	for pid, pf := range f.Profiles {
+		p, err := buildProfile(id, pid, pf)
+		if err != nil {
+			return Agent{}, fmt.Errorf("agent.yaml: profile %q: %w", pid, err)
+		}
+		a.Profiles = append(a.Profiles, p)
+	}
+	sort.Slice(a.Profiles, func(i, j int) bool { return a.Profiles[i].ID < a.Profiles[j].ID })
+	return a, nil
+}
+
+func buildProfile(t core.TenantID, pid string, f profileFile) (core.Profile, error) {
+	if !ValidID(pid) {
+		return core.Profile{}, ErrInvalidID
+	}
+	kind := core.ProfileKind(f.Kind)
+	switch kind {
+	case core.ProfilePublic, core.ProfileCustomer, core.ProfileStaff, core.ProfileOwner:
+	default:
+		return core.Profile{}, fmt.Errorf("kind must be public, customer, staff or owner, got %q", f.Kind)
+	}
+	thinking := f.Thinking
+	if thinking == "" {
+		thinking = "off"
+	}
+	if !slices.Contains([]string{"off", "low", "medium", "high"}, thinking) {
+		return core.Profile{}, fmt.Errorf("thinking must be off, low, medium or high, got %q", f.Thinking)
+	}
+	reserve := DefaultOwnerReservePercent
+	if f.OwnerReservePercent != nil {
+		reserve = *f.OwnerReservePercent
+	}
+	if reserve < 0 || reserve > 90 {
+		return core.Profile{}, errors.New("owner_reserve_percent must be between 0 and 90")
+	}
+	lists := []struct {
+		name string
+		in   []string
+		re   *regexp.Regexp
+	}{
+		{"tools", f.Tools, toolName}, {"collections", f.Collections, listName},
+		{"channels", f.Channels, listName}, {"models", f.Models, modelRef}, {"approvers", f.Approvers, listName},
+	}
+	for _, l := range lists {
+		if len(l.in) > maxList {
+			return core.Profile{}, fmt.Errorf("%s: more than %d entries", l.name, maxList)
+		}
+		for _, v := range l.in {
+			if !l.re.MatchString(v) {
+				return core.Profile{}, fmt.Errorf("%s: invalid entry %q", l.name, v)
+			}
+		}
+	}
+	approvers := make([]core.PrincipalID, len(f.Approvers))
+	for i, a := range f.Approvers {
+		approvers[i] = core.PrincipalID(a)
+	}
+	return core.Profile{
+		ID: core.ProfileID(pid), TenantID: t, Kind: kind,
+		Tools: slices.Clone(f.Tools), Collections: slices.Clone(f.Collections),
+		Channels: slices.Clone(f.Channels), Models: slices.Clone(f.Models), Approvers: approvers,
+		OwnerReservePercent: reserve, Grounding: f.Grounding, Thinking: thinking,
+		UnattendedSearch: f.UnattendedSearch,
+	}, nil
+}
