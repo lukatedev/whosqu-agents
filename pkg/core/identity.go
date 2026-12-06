@@ -84,7 +84,7 @@ func NewIdentity(t TenantID, p Profile, principal PrincipalID, rawTrust Trust, o
 	if !ValidTenantID(t) || p.ID == "" || p.TenantID != t || principal == "" {
 		return Identity{}, ErrInvalidIdentity
 	}
-	if origin != "" && !origin.Valid() {
+	if !origin.Valid() {
 		return Identity{}, ErrInvalidIdentity
 	}
 	clamped := min(rawTrust, ProfileMaxTrust(p.Kind))
@@ -110,7 +110,7 @@ func (id Identity) Valid() bool {
 	if !ValidTenantID(id.Tenant) || id.Profile == "" || id.Principal == "" {
 		return false
 	}
-	if id.Origin != "" && !id.Origin.Valid() {
+	if !id.Origin.Valid() {
 		return false
 	}
 	return id.Trust <= ProfileMaxTrust(id.ProfileKind)
