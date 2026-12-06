@@ -55,6 +55,8 @@ type Vaults struct {
 
 	mu   sync.Mutex
 	used map[core.TenantID]map[string]struct{} // values handed out per tenant, for redaction
+	// fallback holds read-only operator secrets (see SetOperatorFallback), consulted last.
+	fallback map[string]string
 }
 
 var _ ext.TenantSecretResolver = (*Vaults)(nil)
@@ -348,6 +350,10 @@ func (v *Vaults) SecretFor(ctx context.Context, tenant core.TenantID, purpose ex
 			return "", err
 		}
 		if val, ok := op[ref]; ok && val != "" {
+			v.register(tenant, val)
+			return val, nil
+		}
+		if val := v.operatorFallback(ref); val != "" {
 			v.register(tenant, val)
 			return val, nil
 		}

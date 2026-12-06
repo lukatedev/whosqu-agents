@@ -259,6 +259,12 @@ type converted struct {
 
 // providerDefaultModels is the model a replaced provider uses for chat: the one the legacy
 // engine ran for that provider (it is in gateway.DefaultPrices, so the price gate passes).
+// The hosted embedding model and vector size the legacy engine used for Gemini.
+const (
+	geminiEmbeddingModel = "gemini/gemini-embedding-2"
+	geminiEmbeddingDim   = 768
+)
+
 var providerDefaultModels = map[string]string{"gemini": "gemini-3.5-flash-lite"}
 
 type convertOptions struct {
@@ -672,13 +678,34 @@ func (c *conv) limits() error {
 
 func (c *conv) models() error {
 	if m := c.f.Embeddings; m != "" {
+		prov, _, _ := strings.Cut(m, "/")
+		if nw := c.opts.ReplaceProviders[prov]; nw == "gemini" || (prov == "gemini" && c.replacesWith("gemini")) {
+			// v1 needs a vector size; use the model and size the legacy engine used for Gemini.
+			c.rt.Embeddings = engine.EmbeddingsSpec{Kind: "hosted", Model: geminiEmbeddingModel, Dim: geminiEmbeddingDim}
+			c.out.info = append(c.out.info, fmt.Sprintf("agent.yaml embeddings: %s replaced by %s with dim %d (--replace-provider ...=gemini)", m, geminiEmbeddingModel, geminiEmbeddingDim))
+			return c.modelsRest()
+		}
 		c.rt.Embeddings = engine.EmbeddingsSpec{Kind: "hosted", Model: m}
 		c.skip("embeddings", "v1 enables embeddings only with a vector size; set embeddings.dim in runtime.yaml (model "+m+" kept)")
 	}
+	return c.modelsRest()
+}
+
+func (c *conv) modelsRest() error {
 	if c.f.MemoryJudge != "" {
 		c.skip("memory_judge", "no v1 equivalent")
 	}
 	return nil
+}
+
+// replacesWith reports whether any --replace-provider mapping targets provider.
+func (c *conv) replacesWith(provider string) bool {
+	for _, nw := range c.opts.ReplaceProviders {
+		if nw == provider {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *conv) consent() error {

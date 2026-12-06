@@ -34,6 +34,8 @@ Admin API commands use WHOSQU_ADMIN_TOKEN. The default URL is http://127.0.0.1:7
   agent create|list|reload|pause|resume|delete|check ...
   token create|list|revoke ...     manage loopback admin API tokens
   key list|set|delete ...          manage per-tenant encrypted BYOK secrets
+  secret set-operator REF          store an operator (provider) secret read from stdin
+  secret list-operator             list operator secret names (never values)
   kb add|ingest|list|delete|embeddings ...
   memory search|pending|decide|delete|undo|reindex ...
   contact list|export|delete|correct ...
@@ -130,6 +132,8 @@ func execute(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 		return cli.cmdToken(ctx, args[1:])
 	case "key":
 		return cli.cmdKey(ctx, args[1:])
+	case "secret":
+		return cli.cmdSecret(ctx, args[1:])
 	case "kb":
 		return cli.cmdKB(ctx, args[1:])
 	case "memory":
