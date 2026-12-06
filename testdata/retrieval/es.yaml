@@ -1,0 +1,283 @@
+# Synthetic held-out retrieval corpus (Spanish). All people, businesses and places are invented.
+notes:
+  - {id: n001, layer: memory, date: "2025-03-01", title: "Alergia de Maritza", text: "Maritza es alérgica a los camarones y demás mariscos de caparazón; el pescado sí lo tolera.", tags: "salud, comida"}
+  - {id: n002, layer: memory, date: "2025-03-01", title: "Tobías y la leche", text: "Tobías no tolera bien la lactosa; en casa se compra leche deslactosada.", tags: "salud, comida"}
+  - {id: n003, layer: episode, date: "2025-03-02", title: "Mercado en la plaza de Puerto Almíbar", text: "Fuimos temprano a la plaza. Tobías compró lulo, uchuva y dos libras de queso campesino; Maritza regateó los plátanos.", tags: "comida, mercado"}
+  - {id: n004, layer: memory, date: "2025-03-03", title: "Arriendo", text: "El arriendo se paga los primeros cinco días del mes a doña Hortensia.", tags: "casa, finanzas"}
+  - {id: n005, layer: memory, date: "2025-03-04", title: "Cómo toma el café cada uno", text: "Maritza toma tinto sin azúcar; Tobías con panela y un chorrito de leche.", tags: "gustos, comida"}
+  - {id: n006, layer: episode, date: "2025-03-05", title: "Regalo para Salomé", text: "Le compramos a Salomé una caja de acuarelas y un bloc por sus buenas notas.", tags: "regalos, familia"}
+  - {id: n007, layer: memory, date: "2025-03-06", title: "El negocio", text: "Jabonería La Totuma hace jabones artesanales y velas de soya; arrancó en 2024 desde la casa.", tags: "negocio"}
+  - {id: n008, layer: memory, date: "2025-03-06", title: "Reparto de tareas del negocio", text: "Maritza formula y atiende clientes; Tobías lleva cuentas, compras y entregas especiales.", tags: "negocio, equipo"}
+  - {id: n009, layer: episode, date: "2025-03-07", title: "Primer pedido grande", text: "Un hotel boutique pidió doscientos jaboncitos de avena para sus habitaciones.", tags: "negocio, pedidos"}
+  - {id: n010, layer: episode, date: "2025-03-08", title: "Sancocho del domingo", text: "Don Aurelio vino a almorzar y repitió sancocho de gallina. Faltó cilantro cimarrón.", tags: "comida, familia"}
+  - {id: n011, layer: memory, date: "2025-03-09", title: "Reciclaje", text: "La basura reciclable pasa los miércoles en la mañana.", tags: "casa, rutina"}
+  - {id: n012, layer: memory, date: "2025-03-10", title: "Lo que no le gusta a Salomé", text: "Salomé detesta el cilantro y la cebolla visible en la comida.", tags: "gustos, familia"}
+  - {id: n013, layer: episode, date: "2025-03-11", title: "Control de tensión de don Aurelio", text: "La tensión de don Aurelio salió alta en el control. La médica le ajustó la pastilla y pidió caminar a diario.", tags: "salud, familia"}
+  - {id: n014, layer: memory, date: "2025-03-12", title: "Cumpleaños de Maritza", text: "Maritza cumple años el 8 de julio.", tags: "fechas, pareja"}
+  - {id: n015, layer: memory, date: "2025-03-12", title: "Cumpleaños de Tobías", text: "Tobías cumple años el 23 de noviembre.", tags: "fechas, pareja"}
+  - {id: n016, layer: memory, date: "2025-03-12", title: "Cumpleaños de don Aurelio", text: "Don Aurelio, papá de Tobías, cumple el 16 de abril.", tags: "fechas, familia"}
+  - {id: n017, layer: memory, date: "2025-03-12", title: "Cumpleaños de doña Eufemia", text: "Doña Eufemia, mamá de Maritza, cumple el 5 de febrero.", tags: "fechas, familia"}
+  - {id: n018, layer: memory, date: "2025-03-12", title: "Fecha de aniversario", text: "El aniversario de la pareja es el 8 de agosto.", tags: "fechas, pareja"}
+  - {id: n019, layer: memory, date: "2025-03-14", title: "Quién es Salomé", text: "Salomé es la sobrina de Maritza y se queda con nosotros algunos fines de semana; nació el 21 de septiembre.", tags: "familia"}
+  - {id: n020, layer: episode, date: "2025-03-15", title: "Llegada de Mostaza", text: "Recogimos una gatica amarilla en una caja frente a la panadería. La llamamos Mostaza.", tags: "mascotas, gato"}
+  - {id: n021, layer: memory, date: "2025-03-15", title: "Datos de Panela", text: "Panela es una perra criolla color miel, nacida en 2021.", tags: "mascotas, perro"}
+  - {id: n022, layer: memory, date: "2025-03-17", title: "Gustos de cine", text: "Maritza prefiere documentales; Tobías, comedias viejas.", tags: "gustos, ocio"}
+  - {id: n023, layer: episode, date: "2025-03-18", title: "Lote de jabón de café", text: "Salió el primer lote de jabón exfoliante de café; huele delicioso pero mancha el molde.", tags: "negocio, producción"}
+  - {id: n024, layer: memory, date: "2025-03-19", title: "Parqueo", text: "La moto se guarda en el parqueadero de don Lisandro, a media cuadra.", tags: "casa, transporte"}
+  - {id: n025, layer: memory, date: "2025-03-20", title: "Tiempo de curado", text: "Los jabones en frío se curan mínimo cinco semanas antes de venderse.", tags: "negocio, producción"}
+  - {id: n026, layer: episode, date: "2025-03-21", title: "Primer ajiaco de Tobías", text: "Tobías preparó ajiaco por primera vez; quedó espeso porque se pasó con la papa criolla, pero a Salomé le encantó.", tags: "comida, cocina"}
+  - {id: n027, layer: episode, date: "2025-03-23", title: "Lavadora que camina", text: "La lavadora se corrió medio metro centrifugando. Nivelamos las patas.", tags: "casa, reparaciones"}
+  - {id: n028, layer: episode, date: "2025-03-25", title: "Panela conoce a la gata", text: "Panela olfateó a Mostaza y recibió un zarpazo. Las separamos con una reja.", tags: "mascotas, perro"}
+  - {id: n029, layer: episode, date: "2025-03-29", title: "Paseo a la Laguna Verdemar", text: "Salimos en moto a la Laguna Verdemar. Neblina todo el día y frío; Maritza perdió un guante.", tags: "viaje, paseo"}
+  - {id: n030, layer: memory, date: "2025-04-01", title: "Comida de Mostaza", text: "Mostaza come concentrado para gatos esterilizados, dos porciones al día; el pollo crudo le cae mal.", tags: "mascotas, gato"}
+  - {id: n031, layer: episode, date: "2025-04-02", title: "Matrícula de natación", text: "Inscribimos a Salomé en natación los sábados con el profe Danilo.", tags: "familia, estudio"}
+  - {id: n032, layer: memory, date: "2025-04-03", title: "Temperatura de las velas", text: "La cera de soya se perfuma a 65 grados y se vierte a 55.", tags: "negocio, producción"}
+  - {id: n033, layer: episode, date: "2025-04-05", title: "Arepas quemadas", text: "Se quemaron las arepas del desayuno mientras Maritza contestaba un pedido urgente. Desayunamos fruta.", tags: "comida, casa"}
+  - {id: n034, layer: memory, date: "2025-04-08", title: "Arreglos de la casa", text: "El plomero de confianza es Gumersindo; la electricidad la ve su hija Nayibe.", tags: "casa, contactos"}
+  - {id: n035, layer: episode, date: "2025-04-09", title: "Limpieza dental", text: "Maritza fue a limpieza dental donde la doctora Ibarra; le recomendó usar seda.", tags: "salud, odontología"}
+  - {id: n036, layer: memory, date: "2025-04-10", title: "Odontóloga", text: "La odontóloga de la familia es la doctora Ibarra; atiende martes y jueves.", tags: "salud, contactos"}
+  - {id: n037, layer: memory, date: "2025-04-12", title: "Medicación de don Aurelio", text: "Don Aurelio toma losartán cada mañana para la presión.", tags: "salud, familia"}
+  - {id: n038, layer: episode, date: "2025-04-12", title: "Jugo de borojó", text: "Salomé probó jugo de borojó en la galería y puso cara de limón.", tags: "comida, mercado"}
+  - {id: n039, layer: episode, date: "2025-04-14", title: "Lote rancio", text: "Tuvimos que botar un lote de jabón de aguacate porque aparecieron manchas naranjas y olor rancio.", tags: "negocio, producción"}
+  - {id: n040, layer: memory, date: "2025-04-15", title: "Grupos sanguíneos", text: "Maritza es O negativo y Tobías A positivo.", tags: "salud, datos"}
+  - {id: n041, layer: episode, date: "2025-04-17", title: "Retiro en La Quebrada Honda", text: "Dos noches en una finca de La Quebrada Honda sin señal de celular. Dormimos muchísimo.", tags: "viaje, descanso"}
+  - {id: n042, layer: episode, date: "2025-04-19", title: "Lechona para el cumpleaños de Aurelio", text: "Encargamos lechona donde doña Cleotilde para los 71 de don Aurelio. Alcanzó para doce y sobró para dos días.", tags: "comida, cumpleaños"}
+  - {id: n043, layer: episode, date: "2025-04-23", title: "Cine en casa", text: "Proyectamos una película de aventuras en la pared con un proyector prestado.", tags: "ocio, casa"}
+  - {id: n044, layer: episode, date: "2025-04-26", title: "Vacunas de Mostaza", text: "Mostaza recibió su primera vacuna donde la veterinaria Zuleima; pesó un kilo y medio.", tags: "mascotas, veterinaria"}
+  - {id: n045, layer: memory, date: "2025-04-27", title: "Veterinaria de confianza", text: "La veterinaria de las mascotas es la doctora Zuleima Parra, consultorio Huellitas del Samán.", tags: "mascotas, contactos"}
+  - {id: n046, layer: episode, date: "2025-04-28", title: "Etiquetas con error", text: "La imprenta entregó etiquetas que decían caléndual en vez de caléndula. Las reimprimen sin costo.", tags: "negocio, empaque"}
+  - {id: n047, layer: memory, date: "2025-05-01", title: "Imprenta", text: "Las etiquetas se imprimen en Litografía Tres Tintas, con diez días de plazo.", tags: "negocio, proveedores"}
+  - {id: n048, layer: memory, date: "2025-05-02", title: "Miedo de Tobías", text: "A Tobías le dan pánico las alturas; no sube a miradores colgantes.", tags: "gustos, salud"}
+  - {id: n049, layer: episode, date: "2025-05-03", title: "Probamos restaurante nuevo", text: "Cenamos en El Fogón de Anacleto. La trucha estuvo buena pero tardaron casi una hora.", tags: "comida, salida"}
+  - {id: n050, layer: episode, date: "2025-05-06", title: "Humedad en el cuarto", text: "Apareció humedad detrás del clóset; pintamos con antihongos.", tags: "casa, reparaciones"}
+  - {id: n051, layer: episode, date: "2025-05-09", title: "Contratamos a Yurani", text: "Yurani empezó medio tiempo en el taller; aprende rápido a cortar y empacar.", tags: "negocio, equipo"}
+  - {id: n052, layer: memory, date: "2025-05-10", title: "Horario de Yurani", text: "Yurani trabaja lunes, miércoles y viernes de ocho a una.", tags: "negocio, equipo"}
+  - {id: n053, layer: episode, date: "2025-05-11", title: "Día de la madre con serenata", text: "Llevamos serenata con trío a doña Eufemia; lloró con el segundo bolero.", tags: "regalos, familia"}
+  - {id: n054, layer: episode, date: "2025-05-13", title: "Registro del nombre", text: "Radicamos la solicitud de registro de la marca del taller.", tags: "negocio, trámites"}
+  - {id: n055, layer: episode, date: "2025-05-17", title: "Tamales con doña Eufemia", text: "Doña Eufemia nos enseñó a envolver tamales en hoja de bijao. Salieron veintiocho, congelamos la mitad.", tags: "comida, familia"}
+  - {id: n056, layer: episode, date: "2025-05-22", title: "Extracción de la cordal", text: "A Tobías le sacaron una muela del juicio. Tres días con la mejilla hinchada comiendo compota.", tags: "salud, odontología"}
+  - {id: n057, layer: episode, date: "2025-05-26", title: "Moto al taller", text: "Cambio de aceite y pastillas de freno de la moto donde el mecánico Ovidio.", tags: "transporte, moto"}
+  - {id: n058, layer: episode, date: "2025-05-30", title: "Hotel Mirlo Blanco paga tarde", text: "El Hotel Mirlo Blanco se atrasó tres semanas con el pago. Acordamos pedir la mitad por adelantado.", tags: "negocio, cobros"}
+  - {id: n059, layer: episode, date: "2025-06-01", title: "Malestar después del ceviche", text: "El ceviche del puesto de la feria le cayó mal a Maritza; pasó la noche con vómito y suero.", tags: "salud, comida"}
+  - {id: n060, layer: memory, date: "2025-06-02", title: "Política de anticipos", text: "Los pedidos mayoristas requieren cincuenta por ciento de anticipo.", tags: "negocio, cobros"}
+  - {id: n061, layer: episode, date: "2025-06-07", title: "Panela se comió chocolate", text: "Panela se robó media chocolatina de la mesa. La veterinaria la tuvo en observación y le dio carbón activado.", tags: "mascotas, urgencia"}
+  - {id: n062, layer: episode, date: "2025-06-09", title: "Dolor de espalda", text: "Maritza quedó con dolor lumbar después de cargar bultos de empaque; compresas tibias.", tags: "salud, trabajo"}
+  - {id: n063, layer: memory, date: "2025-06-10", title: "Contadora", text: "La contadora es Fabiola Rentería; se reúne con nosotros cada trimestre.", tags: "negocio, contactos"}
+  - {id: n064, layer: memory, date: "2025-06-12", title: "Gustos de don Aurelio", text: "Don Aurelio es hincha del equipo Cóndores del Valle y le encanta la pesca.", tags: "gustos, familia"}
+  - {id: n065, layer: memory, date: "2025-06-13", title: "Gustos de doña Eufemia", text: "A doña Eufemia le encantan los boleros y las orquídeas.", tags: "gustos, familia"}
+  - {id: n066, layer: episode, date: "2025-06-14", title: "Arroz con coco para la visita", text: "Hicimos arroz con coco y pescado frito para los vecinos del tercer piso.", tags: "comida, vecinos"}
+  - {id: n067, layer: episode, date: "2025-06-15", title: "Día del padre", text: "A don Aurelio le regalamos un radio de pilas para oír los partidos.", tags: "regalos, familia"}
+  - {id: n068, layer: memory, date: "2025-06-18", title: "Preferencias para regalos a Maritza", text: "A Maritza le gustan las plantas y el verde oliva; no usa perfumes fuertes.", tags: "gustos, regalos"}
+  - {id: n069, layer: episode, date: "2025-06-21", title: "Puesto en la feria campesina", text: "Vendimos bien en la feria campesina; las velas de citronela se agotaron antes del mediodía.", tags: "negocio, feria"}
+  - {id: n070, layer: episode, date: "2025-06-24", title: "Corte de agua", text: "Dos días sin agua en el barrio; cargamos baldes desde la casa de Eufemia.", tags: "casa, servicios"}
+  - {id: n071, layer: episode, date: "2025-06-28", title: "Vacaciones en Bahía Cangrejo", text: "Primer viaje al mar con Salomé. Se asustó con las olas el primer día y al tercero no quería salir.", tags: "viaje, mar"}
+  - {id: n072, layer: episode, date: "2025-07-01", title: "Quemadura de sol en la playa", text: "Tobías no se puso bloqueador en Bahía Cangrejo y quedó rojo de la espalda; compramos gel de sábila.", tags: "viaje, salud"}
+  - {id: n073, layer: memory, date: "2025-07-01", title: "Días de despacho", text: "Los despachos locales salen martes y viernes con Wilmar.", tags: "negocio, entregas"}
+  - {id: n074, layer: episode, date: "2025-07-04", title: "Bus varado de regreso", text: "El bus de regreso se varó cuatro horas en la carretera. Llegamos de madrugada y reprogramamos entregas.", tags: "viaje, transporte"}
+  - {id: n075, layer: episode, date: "2025-07-06", title: "Mermelada de guayaba", text: "Tobías cocinó seis frascos de mermelada de guayaba; dos quedaron para regalar.", tags: "comida, cocina"}
+  - {id: n076, layer: episode, date: "2025-07-09", title: "Goteo en el lavaplatos", text: "El plomero Gumersindo cambió el sifón del lavaplatos que goteaba.", tags: "casa, reparaciones"}
+  - {id: n077, layer: episode, date: "2025-07-12", title: "Gafas nuevas para Maritza", text: "La optómetra encontró que subió la miopía. Escogió montura verde oliva.", tags: "salud, visión"}
+  - {id: n078, layer: episode, date: "2025-07-17", title: "Panela cojeando", text: "Panela llegó cojeando; era una espina entre los dedos.", tags: "mascotas, perro"}
+  - {id: n079, layer: episode, date: "2025-07-19", title: "Moldes de silicona", text: "Llegaron moldes de silicona con forma de hoja; uno vino rajado.", tags: "negocio, insumos"}
+  - {id: n080, layer: episode, date: "2025-07-24", title: "Feria de ciencias", text: "Salomé presentó un volcán de bicarbonato y ganó mención en la feria de ciencias.", tags: "familia, estudio"}
+  - {id: n081, layer: episode, date: "2025-07-27", title: "Se dañó la olla a presión", text: "La olla a presión empezó a botar vapor por un lado cocinando fríjoles. El empaque estaba roto y lo cambiamos en la ferretería.", tags: "casa, cocina"}
+  - {id: n082, layer: episode, date: "2025-08-02", title: "Migraña fuerte", text: "Maritza pasó la tarde a oscuras con migraña después de oler esencias concentradas sin ventilación.", tags: "salud, trabajo"}
+  - {id: n083, layer: episode, date: "2025-08-05", title: "Primer cliente de fuera", text: "Enviamos jabones a una clienta de Puerto Cardumen por encomienda.", tags: "negocio, envíos"}
+  - {id: n084, layer: episode, date: "2025-08-09", title: "Empanadas bailables", text: "Noche de empanadas y música en casa de Yurani. Llevamos ají de maní.", tags: "comida, salida"}
+  - {id: n085, layer: episode, date: "2025-08-10", title: "Aniversario ocho", text: "Tobías le dio a Maritza un cuaderno de cuero grabado; ella le regaló un molinillo de café.", tags: "regalos, aniversario"}
+  - {id: n086, layer: episode, date: "2025-08-14", title: "Llaves dentro de la casa", text: "Nos quedamos afuera con las llaves adentro; el cerrajero Pompilio abrió en cinco minutos.", tags: "casa, imprevisto"}
+  - {id: n087, layer: memory, date: "2025-08-15", title: "Meta de ahorro", text: "Estamos ahorrando para la cuota inicial de una casa con patio.", tags: "finanzas, planes"}
+  - {id: n088, layer: episode, date: "2025-08-16", title: "Baño de Panela", text: "Panela se revolcó en barro justo después del baño. Toca repetir.", tags: "mascotas, perro"}
+  - {id: n089, layer: episode, date: "2025-08-21", title: "Subió el aceite de coco", text: "Aceites del Guadual subió el aceite de coco un dieciocho por ciento. Buscamos otro proveedor.", tags: "negocio, proveedores"}
+  - {id: n090, layer: episode, date: "2025-08-24", title: "Domingo de río", text: "Pasamos el día en el charco de Piedra Honda con fiambre envuelto en hoja.", tags: "viaje, paseo"}
+  - {id: n091, layer: episode, date: "2025-08-30", title: "Dieta sin azúcar", text: "Empezamos dos semanas sin gaseosa ni dulces. Tobías aguantó cinco días.", tags: "salud, comida"}
+  - {id: n092, layer: episode, date: "2025-09-02", title: "Proveedor nuevo de aceites", text: "Probamos muestra de coco de Cooperativa La Palmera Mansa; buena calidad y entrega semanal.", tags: "negocio, proveedores"}
+  - {id: n093, layer: episode, date: "2025-09-06", title: "Vacuna de refuerzo", text: "Nos pusimos el refuerzo de tétanos en el centro de salud.", tags: "salud, vacunas"}
+  - {id: n094, layer: episode, date: "2025-09-07", title: "Torta para vender", text: "Maritza horneó torta de ahuyama para la venta del colegio; no quedó ni una porción.", tags: "comida, cocina"}
+  - {id: n095, layer: memory, date: "2025-09-10", title: "Proveedor de coco", text: "El aceite de coco se compra a Cooperativa La Palmera Mansa.", tags: "negocio, proveedores"}
+  - {id: n096, layer: episode, date: "2025-09-13", title: "Escapada a San Lucero del Monte", text: "Fin de semana en San Lucero del Monte; visitamos el mirador y una trapiche panelera.", tags: "viaje, paseo"}
+  - {id: n097, layer: episode, date: "2025-09-14", title: "Torneo de parqués", text: "Doña Eufemia ganó tres partidas seguidas de parqués y la acusamos de trampa.", tags: "ocio, familia"}
+  - {id: n098, layer: episode, date: "2025-09-17", title: "Recibo de energía altísimo", text: "El recibo de luz llegó al doble; sospechamos de la plancha de calentar aceites.", tags: "casa, finanzas"}
+  - {id: n099, layer: episode, date: "2025-09-20", title: "Bicicleta de segunda para Salomé", text: "Entre todos juntamos para una bicicleta usada morada para los nueve años de Salomé.", tags: "regalos, cumpleaños"}
+  - {id: n100, layer: episode, date: "2025-09-27", title: "Esterilización de la gata", text: "Esterilizaron a Mostaza; pasó una semana con el cono tropezando con todo.", tags: "mascotas, veterinaria"}
+  - {id: n101, layer: episode, date: "2025-09-29", title: "Catálogo nuevo", text: "Maritza fotografió los productos con luz de ventana para el catálogo de octubre.", tags: "negocio, mercadeo"}
+  - {id: n102, layer: episode, date: "2025-10-04", title: "Esguince de tobillo", text: "Tobías se torció el tobillo bajando las escaleras con una caja de jabones. Férula por dos semanas.", tags: "salud, trabajo"}
+  - {id: n103, layer: episode, date: "2025-10-11", title: "Hostal con goteras", text: "El hostal de San Roque del Llano tenía goteras sobre la cama. Pedimos cambio de cuarto y descuento.", tags: "viaje, hospedaje"}
+  - {id: n104, layer: episode, date: "2025-10-14", title: "Reclamo por jabón blando", text: "Una clienta devolvió tres barras de miel porque se deshacían en la jabonera; les faltaba curado.", tags: "negocio, clientes"}
+  - {id: n105, layer: episode, date: "2025-10-20", title: "Fisioterapia del tobillo", text: "Primera sesión de fisioterapia con el señor Quiroga; ejercicios con banda elástica.", tags: "salud, terapia"}
+  - {id: n106, layer: episode, date: "2025-10-25", title: "Don Aurelio aprende videollamada", text: "Le enseñamos a don Aurelio a hacer videollamadas; sale solo la frente.", tags: "familia, tecnología"}
+  - {id: n107, layer: episode, date: "2025-10-30", title: "Cumpleaños de Yurani", text: "Sorpresa a Yurani con torta de zanahoria y un delantal bordado con su nombre.", tags: "regalos, trabajo"}
+  - {id: n108, layer: episode, date: "2025-10-31", title: "Dulces en la cuadra", text: "Repartimos dulces a los niños del barrio y Salomé fue de astronauta.", tags: "familia, fiestas"}
+  - {id: n109, layer: episode, date: "2025-11-03", title: "Gotera en la bodega", text: "Una gotera mojó cajas de empaque en la bodega. Perdimos cien bolsas de papel kraft.", tags: "negocio, bodega"}
+  - {id: n110, layer: episode, date: "2025-11-08", title: "Pintamos la sala", text: "Pintamos la sala de color durazno entre los dos; Mostaza dejó huellas en el piso.", tags: "casa, arreglos"}
+  - {id: n111, layer: episode, date: "2025-11-15", title: "Ruta en moto a las cascadas", text: "Caminata hasta las cascadas de El Chorrillo. Volvimos embarrados y con picaduras.", tags: "viaje, paseo"}
+  - {id: n112, layer: episode, date: "2025-11-17", title: "Fórmula de bálsamo", text: "Probamos bálsamo labial de cacao; quedó granuloso por enfriarse despacio.", tags: "negocio, producción"}
+  - {id: n113, layer: episode, date: "2025-11-22", title: "Gripa de Salomé", text: "Salomé se quedó con nosotros con fiebre y mocos; vimos películas y le hicimos caldo.", tags: "salud, familia"}
+  - {id: n114, layer: episode, date: "2025-11-28", title: "Pico de ventas de noviembre", text: "Se juntaron cuarenta pedidos en una semana; empacamos hasta medianoche.", tags: "negocio, pedidos"}
+  - {id: n115, layer: episode, date: "2025-11-30", title: "Novela terminada", text: "Maritza terminó la novela La casa de los grillos y lloró con el final.", tags: "ocio, lectura"}
+  - {id: n116, layer: memory, date: "2025-12-01", title: "Producto estrella", text: "El producto que más se vende es el jabón de avena y miel.", tags: "negocio, ventas"}
+  - {id: n117, layer: episode, date: "2025-12-02", title: "Revisión de la moto", text: "Se venció la revisión anual de la moto y la hicimos antes de salir de paseo.", tags: "transporte, trámites"}
+  - {id: n118, layer: memory, date: "2025-12-03", title: "Mecánico de la moto", text: "La moto la atiende Ovidio, en el taller de la esquina de la ferretería.", tags: "transporte, contactos"}
+  - {id: n119, layer: episode, date: "2025-12-07", title: "Buñuelos de velitas", text: "En la noche de velitas los buñuelos explotaron en el aceite por estar muy caliente. Salomé quedó asustada pero nadie se quemó.", tags: "comida, navidad"}
+  - {id: n120, layer: episode, date: "2025-12-10", title: "Wilmar chocó con las entregas", text: "El mensajero Wilmar tuvo un choque leve y se rompieron cuatro velas. Él está bien.", tags: "negocio, entregas"}
+  - {id: n121, layer: episode, date: "2025-12-15", title: "Picadura de avispa", text: "A don Aurelio lo picó una avispa en el solar y se le hinchó la mano.", tags: "salud, familia"}
+  - {id: n122, layer: episode, date: "2025-12-18", title: "Anchetas para clientes", text: "Armamos quince anchetas navideñas con jabón, vela y galletas para los clientes más fieles.", tags: "regalos, negocio"}
+  - {id: n123, layer: episode, date: "2025-12-20", title: "Regalo a la casera", text: "Llevamos a doña Hortensia una vela grande y natilla de agradecimiento.", tags: "regalos, casa"}
+  - {id: n124, layer: episode, date: "2025-12-24", title: "Cena de Nochebuena", text: "Cena en casa de doña Eufemia con natilla, pernil y ensalada de remolacha. Jugamos parqués hasta tarde.", tags: "comida, navidad"}
+  - {id: n125, layer: episode, date: "2025-12-25", title: "Intercambio de regalos", text: "En el amigo secreto a Tobías le salieron medias de aguacates; a Maritza, una matera.", tags: "regalos, navidad"}
+  - {id: n126, layer: episode, date: "2025-12-28", title: "Inocentada", text: "Tobías le puso sal al tinto de Maritza por el día de inocentes.", tags: "pareja, humor"}
+  - {id: n127, layer: episode, date: "2025-12-31", title: "Panela desaparecida por la pólvora", text: "Con los voladores Panela se escapó asustada. La encontramos a las dos de la mañana debajo de un carro.", tags: "mascotas, navidad"}
+  - {id: n128, layer: episode, date: "2026-01-03", title: "Maleta perdida", text: "En el terminal se llevaron por error la maleta azul de Maritza; apareció dos días después en otra taquilla.", tags: "viaje, equipaje"}
+  - {id: n129, layer: episode, date: "2026-01-07", title: "Inventario de enero", text: "Contamos inventario: sobran velas de canela navideñas y falta soda para producir.", tags: "negocio, inventario"}
+  - {id: n130, layer: episode, date: "2026-01-11", title: "Asado en la terraza", text: "Primer asado en la terraza. La carne quedó dura; las mazorcas fueron lo mejor.", tags: "comida, casa"}
+  - {id: n131, layer: episode, date: "2026-01-15", title: "Fotos viejas de Eufemia", text: "Escaneamos el álbum de bodas de doña Eufemia; contó cómo conoció al abuelo en un baile de feria.", tags: "familia, recuerdos"}
+  - {id: n132, layer: episode, date: "2026-01-18", title: "Planes para el desierto", text: "Estuvimos mirando precios de carpas para ir a las Dunas de Sal en agosto.", tags: "viaje, planes"}
+  - {id: n133, layer: episode, date: "2026-01-20", title: "Útiles escolares", text: "Acompañamos a Salomé a comprar útiles; quiso forros de planetas.", tags: "familia, estudio"}
+  - {id: n134, layer: episode, date: "2026-01-24", title: "Ronchas por la esencia de canela", text: "A Yurani le salieron ronchas en los brazos mezclando esencia de canela. Desde ahora se usan guantes largos.", tags: "salud, trabajo"}
+  - {id: n135, layer: episode, date: "2026-01-27", title: "Pedido mayorista de velas", text: "La tienda El Colibrí Azul encargó ochenta velas de soya en vaso ámbar.", tags: "negocio, pedidos"}
+  - {id: n136, layer: episode, date: "2026-01-30", title: "Calentador sin prender", text: "El calentador de paso no prendía; eran las pilas.", tags: "casa, reparaciones"}
+  - {id: n137, layer: episode, date: "2026-02-01", title: "Mostaza rompió un frasco", text: "La gata tumbó un frasco de aceite de lavanda en el taller. Olió rico una semana.", tags: "mascotas, taller"}
+  - {id: n138, layer: episode, date: "2026-02-03", title: "Limpieza del tanque", text: "Lavamos el tanque de agua y encontramos una capa de arena.", tags: "casa, mantenimiento"}
+  - {id: n139, layer: episode, date: "2026-02-07", title: "Chequeo general de Tobías", text: "Exámenes de sangre: colesterol un poco alto. Menos fritos y repetir en seis meses.", tags: "salud, exámenes"}
+  - {id: n140, layer: episode, date: "2026-02-08", title: "Clase de salsa", text: "Tomamos clase de salsa con la maestra Rocío; Tobías pisó a medio salón.", tags: "ocio, baile"}
+  - {id: n141, layer: episode, date: "2026-02-11", title: "Báscula descalibrada", text: "La báscula marcaba cinco gramos de más y casi dañamos las fórmulas; compramos pesa patrón.", tags: "negocio, equipos"}
+  - {id: n142, layer: episode, date: "2026-02-14", title: "Reloj arreglado de sorpresa", text: "Maritza mandó arreglar a escondidas el reloj del abuelo de Tobías y se lo entregó el día de San Valentín.", tags: "regalos, pareja"}
+  - {id: n143, layer: episode, date: "2026-02-15", title: "Curso de pan de masa madre", text: "Maritza tomó un taller de masa madre y trajo un frasco de fermento que bautizamos Bartolo.", tags: "comida, cocina"}
+  - {id: n144, layer: episode, date: "2026-02-18", title: "Velas que humean", text: "Varias velas ámbar echaban humo negro: la mecha era demasiado gruesa para el vaso.", tags: "negocio, producción"}
+  - {id: n145, layer: memory, date: "2026-02-20", title: "Mecha para vaso ámbar", text: "Para el vaso ámbar de 200 gramos va mecha de algodón calibre mediano, no la gruesa.", tags: "negocio, producción"}
+  - {id: n146, layer: episode, date: "2026-02-22", title: "Viaje de negocios a la feria artesanal", text: "Tobías viajó dos días a la feria artesanal de Santa Brígida del Río a ver empaques.", tags: "viaje, trabajo"}
+  - {id: n147, layer: episode, date: "2026-02-25", title: "Casco robado", text: "Se llevaron el casco de Maritza parqueados frente a la droguería. Compramos uno rojo.", tags: "transporte, imprevisto"}
+  - {id: n148, layer: episode, date: "2026-03-01", title: "Murió el fermento", text: "Dejamos a Bartolo olvidado fuera de la nevera durante el viaje y amaneció con moho. Toca pedir otro.", tags: "comida, cocina"}
+  - {id: n149, layer: episode, date: "2026-03-04", title: "Trasteo del taller", text: "Movimos el taller de la sala al cuarto de atrás para recuperar el comedor.", tags: "casa, negocio"}
+  - {id: n150, layer: episode, date: "2026-03-06", title: "Taller para principiantes", text: "Dictamos el primer taller de jabón a seis personas en la sala; quieren repetir.", tags: "negocio, talleres"}
+  - {id: n151, layer: episode, date: "2026-03-12", title: "Cabaña en el páramo", text: "Tres días en una cabaña cerca del páramo para desconectarnos. Chimenea, aguapanela y nada de pedidos.", tags: "viaje, descanso"}
+  - {id: n152, layer: episode, date: "2026-03-15", title: "Pájaro en la sala", text: "Mostaza entró con un pajarito vivo; lo soltamos por la ventana y le pusimos cascabel.", tags: "mascotas, gato"}
+  - {id: n153, layer: episode, date: "2026-03-20", title: "Caída de doña Eufemia", text: "Doña Eufemia resbaló en el patio mojado y se golpeó la cadera. Radiografía sin fractura.", tags: "salud, familia"}
+  - {id: n154, layer: episode, date: "2026-03-27", title: "Estafa con comprobante falso", text: "Un supuesto cliente mandó un comprobante de transferencia falso y casi entregamos el pedido. Ahora se revisa el saldo antes.", tags: "negocio, cobros"}
+  - {id: n155, layer: episode, date: "2026-03-29", title: "Discusión por la plata", text: "Discutimos por gastos mezclados del negocio y la casa; acordamos reunirnos cada quincena.", tags: "pareja, finanzas"}
+  - {id: n156, layer: memory, date: "2026-03-29", title: "Reunión de cuentas", text: "Cada quincena, domingo en la tarde, revisamos juntos las cuentas separando casa y negocio.", tags: "pareja, finanzas"}
+  - {id: n157, layer: episode, date: "2026-04-02", title: "Procesiones en Santa Brígida", text: "Visitamos Santa Brígida del Río en Semana Santa y no encontramos dónde parquear.", tags: "viaje, fiestas"}
+  - {id: n158, layer: episode, date: "2026-04-04", title: "Pescado de Semana Santa", text: "Preparamos viudo de capaz para Semana Santa siguiendo la receta de don Aurelio.", tags: "comida, familia"}
+  - {id: n159, layer: episode, date: "2026-04-08", title: "Tienda en línea caída", text: "La página de pedidos estuvo caída medio día por vencimiento del dominio.", tags: "negocio, digital"}
+  - {id: n160, layer: episode, date: "2026-04-11", title: "Noches sin dormir", text: "Maritza lleva dos semanas desvelada pensando en las cuentas; empezó a dejar el celular fuera del cuarto.", tags: "salud, descanso"}
+  - {id: n161, layer: episode, date: "2026-04-16", title: "Cumpleaños 72 de Aurelio", text: "Le regalamos a don Aurelio una caña de pescar telescópica.", tags: "regalos, cumpleaños"}
+  - {id: n162, layer: episode, date: "2026-04-19", title: "Noche de apagar celulares", text: "Probamos una noche sin pantallas: armamos un rompecabezas de mil fichas.", tags: "pareja, ocio"}
+  - {id: n163, layer: episode, date: "2026-04-21", title: "Internet intermitente", text: "El internet se cayó toda la semana hasta que el técnico cambió el cable que roían las ardillas.", tags: "casa, servicios"}
+  - {id: n164, layer: episode, date: "2026-04-25", title: "Garrapatas después de la finca", text: "Panela volvió de la finca llena de garrapatas; la veterinaria recetó una pipeta mensual.", tags: "mascotas, veterinaria"}
+  - {id: n165, layer: episode, date: "2026-04-30", title: "Champú sólido en pruebas", text: "Primeras pruebas de champú sólido de romero; el cabello quedó áspero, hay que ajustar.", tags: "negocio, producción"}
+  - {id: n166, layer: episode, date: "2026-05-02", title: "Pinchazo camino a la finca", text: "Se pinchó la llanta trasera de la moto yendo a la finca de Aurelio. Un señor nos prestó una bomba.", tags: "transporte, viaje"}
+  - {id: n167, layer: episode, date: "2026-05-06", title: "Reseña bonita", text: "Una clienta escribió que el jabón de avena le calmó la piel a su hijo; guardamos el mensaje.", tags: "negocio, clientes"}
+  - {id: n168, layer: episode, date: "2026-05-10", title: "Día de la madre 2026", text: "A doña Eufemia le dimos una máquina para moler maíz nueva.", tags: "regalos, familia"}
+  - {id: n169, layer: episode, date: "2026-05-16", title: "Feria de Chontaduro Fest", text: "Montamos stand en el Chontaduro Fest; llovió y vendimos la mitad de lo esperado.", tags: "negocio, feria"}
+  - {id: n170, layer: episode, date: "2026-05-17", title: "Almuerzo ejecutivo", text: "Con tanto pedido pedimos almuerzo a domicilio toda la semana donde doña Cleotilde.", tags: "comida, trabajo"}
+  - {id: n171, layer: episode, date: "2026-05-23", title: "Empezamos a trotar", text: "Salimos a trotar al parque a las seis. Volvimos caminando a la mitad.", tags: "salud, ejercicio"}
+  - {id: n172, layer: episode, date: "2026-05-30", title: "Recital de Salomé", text: "Salomé tocó flauta en el colegio; se le olvidó una parte y siguió como si nada.", tags: "familia, estudio"}
+  - {id: n173, layer: episode, date: "2026-06-02", title: "Vecino ruidoso", text: "El vecino Heriberto puso parlantes hasta las tres; hablamos con la administradora.", tags: "casa, vecinos"}
+  - {id: n174, layer: episode, date: "2026-06-06", title: "Cama nueva para Panela", text: "Le cosimos una cama con una cobija vieja; prefiere el tapete.", tags: "mascotas, casa"}
+  - {id: n175, layer: episode, date: "2026-06-09", title: "Cortadora de jabón", text: "Compramos una cortadora de alambre hecha por el carpintero Eliécer. Las barras salen parejas.", tags: "negocio, equipos"}
+  - {id: n176, layer: episode, date: "2026-06-13", title: "Reserva cancelada", text: "La posada de Bahía Cangrejo canceló nuestra reserva de julio por obras y devolvió el anticipo.", tags: "viaje, hospedaje"}
+  - {id: n177, layer: episode, date: "2026-06-14", title: "Día del padre 2026", text: "A don Aurelio le dimos una gorra y una camiseta de los Cóndores.", tags: "regalos, familia"}
+  - {id: n178, layer: episode, date: "2026-06-17", title: "Dengue descartado", text: "Tobías tuvo fiebre y dolor de huesos; la prueba de dengue salió negativa.", tags: "salud, urgencia"}
+  - {id: n179, layer: episode, date: "2026-06-20", title: "Antojo de cholado", text: "Caminamos hasta el parque por un cholado con leche condensada después de entregar pedidos.", tags: "comida, salida"}
+  - {id: n180, layer: episode, date: "2026-06-27", title: "Bono para Yurani", text: "Cerramos buen semestre y le dimos a Yurani un bono y el viernes libre.", tags: "negocio, equipo"}
+  - {id: n181, layer: episode, date: "2026-06-29", title: "Fiestas de junio", text: "Vimos el desfile de comparsas desde el andén con sombrero y maicena.", tags: "ocio, fiestas"}
+  - {id: n182, layer: episode, date: "2026-07-04", title: "Medalla de natación", text: "Salomé ganó bronce en cincuenta metros libres.", tags: "familia, deporte"}
+  - {id: n183, layer: episode, date: "2026-07-09", title: "Cumpleaños de Maritza", text: "Tobías organizó un desayuno sorpresa y un concierto de la banda Los Faroles del Sur.", tags: "regalos, cumpleaños"}
+  - {id: n184, layer: episode, date: "2026-07-15", title: "Apagón y lote perdido", text: "Un corte de energía de cinco horas arruinó la cera derretida y atrasó el despacho del Colibrí Azul.", tags: "negocio, producción"}
+  - {id: n185, layer: episode, date: "2026-07-18", title: "Cambio de gafas de Tobías", text: "Tobías pidió gafas para leer; dice que las letras del celular se le mueven.", tags: "salud, visión"}
+  - {id: n186, layer: episode, date: "2026-07-25", title: "Mostaza en el techo", text: "La gata se subió al techo del vecino y no quería bajar. La convencimos con atún.", tags: "mascotas, gato"}
+  - {id: n187, layer: episode, date: "2026-07-26", title: "Receta de mute", text: "Doña Eufemia dictó por teléfono su receta de mute; la anotamos en la libreta de cocina.", tags: "comida, familia"}
+  - {id: n188, layer: episode, date: "2026-07-30", title: "Entrega equivocada", text: "Wilmar cambió dos paquetes y la tienda recibió el pedido de otra persona.", tags: "negocio, entregas"}
+  - {id: n189, layer: episode, date: "2026-08-04", title: "Reunión con la contadora", text: "La contadora Fabiola revisó los gastos del trimestre y pidió separar la plata de la casa.", tags: "negocio, finanzas"}
+  - {id: n190, layer: episode, date: "2026-08-08", title: "Cena de aniversario", text: "Aniversario en La Terraza del Samán: Maritza pidió risotto y Tobías costillas; brindamos por nueve años.", tags: "comida, aniversario"}
+  - {id: n191, layer: episode, date: "2026-08-11", title: "Nevera nueva", text: "Compramos nevera a cuotas porque la anterior congelaba las verduras.", tags: "casa, compras"}
+  - {id: n192, layer: episode, date: "2026-08-16", title: "Noche en las Dunas de Sal", text: "Acampamos en las Dunas de Sal; vimos estrellas fugaces y el viento casi se lleva la carpa.", tags: "viaje, naturaleza"}
+  - {id: n193, layer: episode, date: "2026-08-19", title: "Concentrado nuevo", text: "Cambiamos el concentrado de la perra de a poco para que no le diera diarrea.", tags: "mascotas, comida"}
+  - {id: n194, layer: episode, date: "2026-08-22", title: "Nuevo empaque sin plástico", text: "Cambiamos a cajas de cartón con ventana y cordel de fique.", tags: "negocio, empaque"}
+  - {id: n195, layer: episode, date: "2026-08-29", title: "Repetición del colesterol", text: "El colesterol de Tobías bajó tras seis meses cuidando fritos. La médica lo felicitó.", tags: "salud, exámenes"}
+  - {id: n196, layer: episode, date: "2026-09-02", title: "Moto que no prende", text: "La moto no prendía por la batería; Ovidio la cargó y recomendó cambiarla.", tags: "transporte, moto"}
+  - {id: n197, layer: episode, date: "2026-09-05", title: "Quemadura con soda cáustica", text: "Una salpicadura de lejía le quemó la muñeca a Tobías. Lavamos con mucha agua y fuimos a urgencias.", tags: "salud, trabajo"}
+  - {id: n198, layer: episode, date: "2026-09-09", title: "Consignación en Casa Orquídea", text: "Dejamos treinta productos en consignación en la boutique Casa Orquídea; liquidan cada mes.", tags: "negocio, ventas"}
+  - {id: n199, layer: episode, date: "2026-09-12", title: "Limpieza dental de la perra", text: "A Panela le hicieron limpieza dental con anestesia y le sacaron un colmillo flojo.", tags: "mascotas, veterinaria"}
+  - {id: n200, layer: episode, date: "2026-09-16", title: "Subida de precios", text: "Ajustamos la lista de precios porque subieron vasos y fragancias.", tags: "negocio, finanzas"}
+  - {id: n201, layer: episode, date: "2026-09-19", title: "Visita a prima Lucrecia", text: "Viajamos a ver a la prima Lucrecia en Altamira de los Pinos y conocimos a su bebé.", tags: "viaje, familia"}
+  - {id: n202, layer: episode, date: "2026-09-20", title: "Regreso de Altamira", text: "Volvimos de Altamira de los Pinos con queso y un derrumbe nos demoró dos horas.", tags: "viaje, transporte"}
+  - {id: n203, layer: episode, date: "2026-09-21", title: "Salomé quiere telescopio", text: "Salomé cumplió diez y pidió un telescopio; por ahora le dimos un libro de constelaciones.", tags: "regalos, cumpleaños"}
+  - {id: n204, layer: episode, date: "2026-09-26", title: "Tarde de pesca", text: "Pesca con don Aurelio en el río: él sacó dos mojarras, Tobías una bota.", tags: "ocio, familia"}
+  - {id: n205, layer: episode, date: "2026-09-28", title: "Temblor en la noche", text: "Un temblor suave nos despertó; solo se cayó un cuadro.", tags: "casa, imprevisto"}
+  - {id: n206, layer: episode, date: "2026-09-30", title: "Champú aprobado", text: "La tercera fórmula de champú sólido, con enjuague de vinagre, sí funcionó. Sale a la venta en noviembre.", tags: "negocio, producción"}
+  - {id: n207, layer: episode, date: "2026-10-03", title: "Invasión de hormigas", text: "Las hormigas se metieron en el azúcar y en la miel del taller; sellamos grietas y usamos frascos herméticos.", tags: "casa, plagas"}
+  - {id: n208, layer: episode, date: "2026-10-10", title: "Huerta de aromáticas", text: "Cosechamos hierbabuena y albahaca del balcón para hacer pesto casero.", tags: "comida, huerta"}
+  - {id: n209, layer: episode, date: "2026-10-12", title: "Aurelio quiere mudarse", text: "Don Aurelio contó que le pesa vivir solo y preguntó si podría venirse al cuarto de atrás el otro año.", tags: "familia, decisiones"}
+  - {id: n210, layer: episode, date: "2026-10-17", title: "Taller empresarial", text: "Una empresa de seguros ficticia llamada Resguardo Pino pidió taller de velas para veinte empleados.", tags: "negocio, talleres"}
+  - {id: n211, layer: episode, date: "2026-10-24", title: "Audífono para don Aurelio", text: "Acompañamos a don Aurelio a probar un audífono; se queja de que oye demasiado ruido.", tags: "salud, familia"}
+  - {id: n212, layer: episode, date: "2026-10-27", title: "Detalle sin motivo", text: "Tobías llegó con una orquídea en matera porque la semana había sido pesada.", tags: "regalos, pareja"}
+  - {id: n213, layer: episode, date: "2026-10-31", title: "Disfraz de calabaza", text: "Salomé disfrazó a Panela de calabaza; duró tres minutos puesto.", tags: "mascotas, fiesta"}
+  - {id: n214, layer: episode, date: "2026-11-01", title: "Guitarra desempolvada", text: "Tobías volvió a tocar guitarra y está aprendiendo un pasillo para diciembre.", tags: "ocio, música"}
+  - {id: n215, layer: episode, date: "2026-11-04", title: "Preparación de Navidad", text: "Programamos lotes navideños y pedimos vasos y mechas con un mes de anticipación.", tags: "negocio, producción"}
+  - {id: n216, layer: episode, date: "2026-11-07", title: "Cotizando fin de año", text: "Comparamos pasajes para pasar fin de año en la costa o quedarnos con la familia. Sin decidir.", tags: "viaje, planes"}
+  - {id: n217, layer: episode, date: "2026-11-10", title: "Cita con psicología", text: "Maritza tuvo su primera cita con la psicóloga Amparo para manejar el estrés de temporada.", tags: "salud, bienestar"}
+  - {id: n218, layer: episode, date: "2026-11-14", title: "Lista de aguinaldos", text: "Hicimos la lista de aguinaldos de este año y pusimos tope por persona.", tags: "regalos, planes"}
+  - {id: n219, layer: episode, date: "2026-11-18", title: "Reunión de vecinos", text: "En la junta se habló de poner cámaras en la cuadra y la cuota quedó pendiente.", tags: "casa, vecinos"}
+  - {id: n220, layer: episode, date: "2026-11-21", title: "Descuento de fin de mes", text: "La promoción de dos por uno en jabón de caléndula vació el estante viejo.", tags: "negocio, ventas"}
+cases:
+  - {query: "ajiaco de Tobías", expect: [n026]}
+  - {query: "lechona para Aurelio", expect: [n042]}
+  - {query: "ceviche de la feria", expect: [n059]}
+  - {query: "cirugía de rodilla de Maritza", expect_none: true}
+  - {query: "olla a presión", expect: [n081]}
+  - {query: "Bartolo", expect: [n148]}
+  - {query: "buñuelos que explotaron", expect: [n119]}
+  - {query: "cuándo adoptamos el pez", expect_none: true}
+  - {query: "Laguna Verdemar", expect: [n029]}
+  - {query: "bus varado", expect: [n074]}
+  - {query: "maleta azul perdida", expect: [n128]}
+  - {query: "viaje a la selva en avioneta", expect_none: true}
+  - {query: "cuando acampamos viendo el cielo en la arena", expect: [n192]}
+  - {query: "sacada de la muela del juicio", expect: [n056]}
+  - {query: "dolor de cabeza intenso por fragancias", expect: [n082]}
+  - {query: "préstamo del banco para la camioneta", expect_none: true}
+  - {query: "esguince en las escaleras", expect: [n102]}
+  - {query: "brote en la piel de la empleada", expect: [n134]}
+  - {query: "accidente con lejía", expect: [n197]}
+  - {query: "boda de la prima Lucrecia", expect_none: true}
+  - {query: "no logra conciliar el sueño por preocupaciones económicas", expect: [n160]}
+  - {query: "Panela comió chocolate", expect: [n061]}
+  - {query: "la perrita huyó por el ruido de diciembre", expect: [n127]}
+  - {query: "clases de inglés de Tobías", expect_none: true}
+  - {query: "bichos chupasangre en el pelaje", expect: [n164]}
+  - {query: "a qué profesional llevamos los animales", expect: [n045]}
+  - {query: "Zuleima", expect: [n045, n044]}
+  - {query: "Salomé usa brackets", expect_none: true}
+  - {query: "serenata a la mamá", expect: [n053]}
+  - {query: "bicicleta morada", expect: [n099]}
+  - {query: "arreglo secreto de la reliquia familiar", expect: [n142]}
+  - {query: "incendio en el taller", expect_none: true}
+  - {query: "telescopio", expect: [n203]}
+  - {query: "Hotel Mirlo Blanco", expect: [n058]}
+  - {query: "intento de fraude con una consignación inventada", expect: [n154]}
+  - {query: "receta de lasaña vegetariana", expect_none: true}
+  - {query: "mecha gruesa humo negro", expect: [n144, n145]}
+  - {query: "qué calibre de pabilo usar en ámbar", expect: [n145, n144]}
+  - {query: "Casa Orquídea", expect: [n198]}
+  - {query: "resultado de la prueba de embarazo", expect_none: true}
+  - {query: "se mojaron las bolsas por una filtración", expect: [n109]}
+  - {query: "corte de energía dañó la cera", expect: [n184]}
+  - {query: "cuánto reposan las barras antes de venderlas", expect: [n025]}
+  - {query: "alquiler de un local en el centro comercial", expect_none: true}
+  - {query: "a quién le compramos el aceite de coco", expect: [n095, n092]}
+  - {query: "alergia a los mariscos", expect: [n001]}
+  - {query: "intolerancia a la lactosa", expect: [n002]}
+  - {query: "qué le regalamos a Wilmar en su cumpleaños", expect_none: true}
+  - {query: "cómo prefiere cada uno el tinto", expect: [n005]}
+  - {query: "fecha en que nació Maritza", expect: [n014]}
+  - {query: "vértigo", expect: [n048]}
+  - {query: "curso de buceo en el mar", expect_none: true}
+  - {query: "Pompilio", expect: [n086]}
+  - {query: "roedores peludos dañaron la conexión", expect: [n163]}
+  - {query: "insectos en el dulce del taller", expect: [n207]}
+  - {query: "la gata tuvo crías", expect_none: true}
+  - {query: "el abuelo quiere vivir con nosotros", expect: [n209]}
+  - {query: "hurto del casco", expect: [n147]}
+  - {query: "Tobías volvió a la música", expect: [n214]}
+  - {query: "demanda de un cliente por intoxicación con velas", expect_none: true}

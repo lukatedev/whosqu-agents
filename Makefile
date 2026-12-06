@@ -55,7 +55,14 @@ verify-scrub:
 
 predeploy: fmt-check vet test-race vuln py-lint py-test build e2e fleet-e2e verify-scrub
 
-# Opt-in: needs a running brain with EmbeddingGemma 2 (WHOSQU_BENCH_BRAIN=<socket>).
+# Opt-in retrieval gate (English smoke test and the synthetic Spanish corpus of ADR 0003).
+# Without WHOSQU_BENCH_BRAIN, scripts/bench-brain.sh starts a private brain with the
+# llama-server and models cached under ~/.cache/whosqu-agent and stops it afterwards.
+# With WHOSQU_BENCH_BRAIN=<socket> it uses a brain you started (key: 32 'B' bytes).
+BENCH_TEST = $(GO) test -p 4 -count=1 -v -run RetrievalBenchmark ./internal/memory
 bench-retrieval:
-	@test -n "$(WHOSQU_BENCH_BRAIN)" || { echo "set WHOSQU_BENCH_BRAIN to the brain socket"; exit 1; }
-	WHOSQU_BENCH_BRAIN=$(WHOSQU_BENCH_BRAIN) $(GO) test -p 4 -count=1 -v -run RetrievalBenchmark ./internal/memory
+	@if [ -n "$(WHOSQU_BENCH_BRAIN)" ]; then \
+		WHOSQU_BENCH_BRAIN=$(WHOSQU_BENCH_BRAIN) $(BENCH_TEST); \
+	else \
+		scripts/bench-brain.sh $(BENCH_TEST); \
+	fi

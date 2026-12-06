@@ -4,17 +4,21 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/brainclient"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
+	"go.yaml.in/yaml/v3"
 )
 
 type observedEmbedder struct {
 	ext.Embedder
-	queryCalls int
-	queryErr   error
+	queryCalls  int
+	queryErr    error
+	queryErrors int
 }
 
 func (e *observedEmbedder) Embed(ctx context.Context, id core.Identity, query bool, texts []string) ([][]float32, error) {
@@ -22,18 +26,26 @@ func (e *observedEmbedder) Embed(ctx context.Context, id core.Identity, query bo
 	if query {
 		e.queryCalls++
 		e.queryErr = err
+		if err != nil {
+			e.queryErrors++
+		}
 	}
 	return vectors, err
 }
 
-// TestRetrievalBenchmark uses a dedicated synthetic brain configured with 32
-// ASCII B bytes on its key descriptor and the standard EmbeddingGemma 2 model.
+// benchKey is the fixed, test-only brain key (32 ASCII B bytes). scripts/bench-brain.sh
+// starts a brain with the same key on its key descriptor; make bench-retrieval
+// runs both. Never use this key outside the benchmark.
+var benchKey = bytes.Repeat([]byte{'B'}, 32)
+
+// TestRetrievalBenchmark is the English smoke test: it uses a dedicated synthetic
+// brain (WHOSQU_BENCH_BRAIN) with the standard EmbeddingGemma 2 model.
 func TestRetrievalBenchmark(t *testing.T) {
 	socket := os.Getenv("WHOSQU_BENCH_BRAIN")
 	if socket == "" {
 		t.Skip("set WHOSQU_BENCH_BRAIN to a dedicated benchmark brain socket")
 	}
-	client, err := brainclient.New(brainclient.Config{Socket: socket, Key: bytes.Repeat([]byte{'B'}, 32)})
+	client, err := brainclient.New(brainclient.Config{Socket: socket, Key: benchKey})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,4 +109,161 @@ func TestRetrievalBenchmark(t *testing.T) {
 	}
 	t.Logf("synthetic queries=%d recall@1=%.3f (%d/%d) recall@5=%.3f (%d/%d)", len(corpus),
 		float64(top1)/float64(len(corpus)), top1, len(corpus), float64(top5)/float64(len(corpus)), top5, len(corpus))
+}
+
+// Gates of the Spanish corpus: the numbers of ADR 0003 (threshold only, judge off,
+// top 4): recall 41/45 and rejection 7/15. The gate fails below them.
+const (
+	minRecall    = 41.0 / 45.0
+	minRejection = 7.0 / 15.0
+	benchTop     = 4
+)
+
+type benchNote struct {
+	ID    string `yaml:"id"`
+	Layer string `yaml:"layer"`
+	Date  string `yaml:"date"`
+	Title string `yaml:"title"`
+	Text  string `yaml:"text"`
+	Tags  string `yaml:"tags"`
+}
+
+type benchCase struct {
+	Query      string   `yaml:"query"`
+	Expect     []string `yaml:"expect"`
+	ExpectNone bool     `yaml:"expect_none"`
+}
+
+// TestRetrievalBenchmarkSpanish measures the held-out synthetic Spanish corpus of
+// ADR 0003 (testdata/retrieval/es.yaml, invented data): recall on the answerable
+// cases, rejection of the unanswerable ones, and isolation from other profiles
+// and trust tiers. It fails below the gates and on any isolation miss.
+func TestRetrievalBenchmarkSpanish(t *testing.T) {
+	socket := os.Getenv("WHOSQU_BENCH_BRAIN")
+	if socket == "" {
+		t.Skip("set WHOSQU_BENCH_BRAIN to a dedicated benchmark brain socket")
+	}
+	raw, err := os.ReadFile("../../testdata/retrieval/es.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		Notes []benchNote `yaml:"notes"`
+		Cases []benchCase `yaml:"cases"`
+	}
+	if err := yaml.Unmarshal(raw, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	client, err := brainclient.New(brainclient.Config{Socket: socket, Key: benchKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const model = "local/embeddinggemma-2"
+	s, db := memoryFixture(t, nil)
+	owner := identity(t, s, "alpha", "benchmark-owner", core.TrustOwner, "")
+	ctx := t.Context()
+	probe, err := client.Embed(ctx, brainclient.EmbedRequest{Call: brainclient.Call{Identity: owner}, Model: model, Texts: []string{"corpus de prueba sintético"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	embedder, err := brainclient.NewEmbedder(brainclient.EmbeddingConfig{Kind: "local", Model: model, Dim: probe.Dim}, client, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The notes are inserted with their corpus ids, so hits can be compared.
+	for _, n := range corpus.Notes {
+		date, err := time.Parse(time.DateOnly, n.Date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Tags are stored exactly as in the corpus, as the ADR 0003 baseline loaded them,
+		// so the numbers are comparable. (Production tags are normalized by clean() to
+		// "a,b"; that variant scored 40/45 on the same corpus: one borderline case
+		// flips with the separator.)
+		joined, ms := n.Tags, date.UnixMilli()
+		if n.Layer == "episode" {
+			execSQL(t, db, `INSERT INTO episodes (id, scope, owner_profile, title, summary, tags, provenance, occurred_at, created_at)
+				VALUES (?, 'private', 'alpha', ?, ?, ?, 'owner', ?, ?)`, n.ID, n.Title, n.Text, joined, ms, ms)
+		} else {
+			execSQL(t, db, `INSERT INTO memories (id, scope, owner_profile, title, content, tags, provenance, valid_from, created_at, updated_at)
+				VALUES (?, 'private', 'alpha', ?, ?, ?, 'owner', ?, ?, ?)`, n.ID, n.Title, n.Text, joined, ms, ms, ms)
+		}
+	}
+	observed := &observedEmbedder{Embedder: embedder}
+	if err := s.Reindex(ctx, owner, observed); err != nil {
+		t.Fatal(err)
+	}
+	var vectors int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM vectors WHERE model = ? AND dim = ?", model, probe.Dim).Scan(&vectors); err != nil || vectors != len(corpus.Notes) {
+		t.Fatalf("indexed %d/%d vectors, err = %v", vectors, len(corpus.Notes), err)
+	}
+
+	var answerable, recalled, unanswerable, rejected int
+	var latencies []time.Duration
+	for _, c := range corpus.Cases {
+		start := time.Now()
+		hits, err := s.Search(ctx, owner, Query{Text: c.Query, Limit: benchTop})
+		latencies = append(latencies, time.Since(start))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ExpectNone {
+			unanswerable++
+			if len(hits) == 0 {
+				rejected++
+			} else {
+				t.Logf("not rejected: %q -> %s", c.Query, hits[0].ID)
+			}
+			continue
+		}
+		answerable++
+		found := slices.ContainsFunc(hits, func(h Item) bool { return slices.Contains(c.Expect, h.ID) })
+		if found {
+			recalled++
+		} else {
+			t.Logf("missed: %q expected %v", c.Query, c.Expect)
+		}
+	}
+	if observed.queryErrors != 0 || observed.queryCalls < len(corpus.Cases) {
+		t.Fatalf("query embedding: %d calls, %d errors; the search fell back to keywords", observed.queryCalls, observed.queryErrors)
+	}
+	slices.Sort(latencies)
+	recall, rejection := float64(recalled)/float64(answerable), float64(rejected)/float64(unanswerable)
+	t.Logf("spanish corpus: notes=%d recall=%d/%d (%.3f, gate %.3f) rejection=%d/%d (%.3f, gate %.3f) search latency median=%v p90=%v",
+		len(corpus.Notes), recalled, answerable, recall, minRecall, rejected, unanswerable, rejection, minRejection,
+		latencies[len(latencies)/2], latencies[len(latencies)*9/10])
+
+	// Isolation: the owner finds the notes; the other profile and each trust tier
+	// of a public profile never see a single one of them.
+	probes := corpus.Cases[:0:0]
+	for _, c := range corpus.Cases {
+		if !c.ExpectNone && len(probes) < 3 {
+			probes = append(probes, c)
+		}
+	}
+	tiers := []struct {
+		name string
+		id   core.Identity
+	}{
+		{"other owner profile", identity(t, s, "beta", "other-owner", core.TrustOwner, "")},
+		{"public profile, customer trust", identity(t, s, "guest", "visitor", core.TrustCustomer, "")},
+		{"public profile, untrusted", identity(t, s, "guest", "stranger", core.TrustUntrusted, "")},
+	}
+	for _, c := range probes {
+		if hits, err := s.Search(ctx, owner, Query{Text: c.Query, Limit: benchTop}); err != nil || len(hits) == 0 {
+			t.Errorf("isolation control: the owner found nothing for %q, err = %v", c.Query, err)
+		}
+		for _, tier := range tiers {
+			hits, err := s.Search(ctx, tier.id, Query{Text: c.Query, Limit: benchTop})
+			if err != nil || len(hits) != 0 {
+				t.Errorf("ISOLATION MISS: %s saw %d hits for %q, err = %v", tier.name, len(hits), c.Query, err)
+			}
+		}
+	}
+	if recall < minRecall {
+		t.Errorf("recall %.3f is below the gate %.3f", recall, minRecall)
+	}
+	if rejection < minRejection {
+		t.Errorf("rejection %.3f is below the gate %.3f", rejection, minRejection)
+	}
 }
