@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -113,7 +115,12 @@ func (r *runner) Run(ctx context.Context, t Turn) (Result, error) {
 				tainted := t.Identity.EffectiveTrust() == core.TrustUntrusted || anyTainting(t.Identity, msgs)
 				// Also consult Build's taint when history/retrieved context could be tainted.
 				if !tainted {
-					if p, berr := r.cfg.Context.Build(ctx, t.Identity, r.cfg.MaxContextTokens); berr == nil {
+					p, berr := r.cfg.Context.Build(ctx, t.Identity, r.cfg.MaxContextTokens)
+					if berr != nil {
+						// Fail closed: taint hidden in history is only visible through Build.
+						slog.Warn("loop: build failed while resuming tool calls; treating turn as tainted", "turn", t.Identity.Turn, "class", errClass(berr))
+						tainted = true
+					} else {
 						tainted = p.Tainted
 					}
 				}
@@ -138,7 +145,8 @@ func (r *runner) Run(ctx context.Context, t Turn) (Result, error) {
 		if prompt.Overflow && !compacted {
 			compacted = true
 			if err := r.cfg.Context.Compact(ctx, t.Identity); err != nil {
-				r.record(ctx, audit.Event{Identity: t.Identity, Stage: "compaction", Decision: core.Allow, Error: "compaction failed"})
+				r.record(ctx, audit.Event{Identity: t.Identity, Stage: "compaction", Decision: core.Allow, Error: "compaction failed: " + errClass(err)})
+				slog.Warn("loop: compaction failed", "turn", t.Identity.Turn, "class", errClass(err))
 			} else if prompt, err = r.cfg.Context.Build(ctx, t.Identity, r.cfg.MaxContextTokens); err != nil {
 				return out, err
 			}
@@ -273,7 +281,9 @@ func prepare(m core.Message, turn []core.Message, trust core.Trust, tainted, dro
 		if tainted {
 			p.Trust = core.TrustUntrusted
 		} else {
-			p.Trust = min(p.Trust, trust)
+			// Providers build Parts without Trust (zero is TrustUntrusted), so a
+			// clean turn stamps the turn trust instead of taking a min with zero.
+			p.Trust = trust
 		}
 		if p.ToolCall != nil {
 			if dropCalls {
@@ -345,7 +355,11 @@ func (r *runner) guardReply(ctx context.Context, t Turn, req ext.ModelRequest, r
 		if res.PromptRule != "" {
 			retry.SystemStatic = req.SystemStatic + "\n\n" + res.PromptRule
 		}
-		if resp, err := r.cfg.Gateway.Generate(ctx, retry); err == nil && !resp.Truncated {
+		resp, gerr := r.cfg.Gateway.Generate(ctx, retry)
+		if gerr != nil {
+			slog.Warn("loop: reply guard regenerate failed", "turn", t.Identity.Turn, "class", errClass(gerr))
+		}
+		if gerr == nil && !resp.Truncated {
 			addUsage(&out.Usage, resp.Usage)
 			var again []string
 			for _, p := range resp.Message.Parts {
@@ -584,8 +598,10 @@ func (r *runner) call(ctx context.Context, t Turn, c core.ToolCall, tainted bool
 		if errors.Is(toolErr, context.DeadlineExceeded) {
 			text = "the tool timed out; its outcome is unknown"
 		}
+		class := errClass(toolErr)
+		slog.Error("loop: tool call failed", "turn", t.Identity.Turn, "tool", c.Name, "call", c.ID, "class", class)
 		res = refusal(c, text)
-		r.record(ctx, audit.Event{Identity: t.Identity, Stage: "tool", Tool: c.Name, Decision: core.Allow, Error: text})
+		r.record(ctx, audit.Event{Identity: t.Identity, Stage: "tool", Tool: c.Name, Decision: core.Allow, Error: text + " [" + class + "]"})
 	}
 	res.CallID, res.Name = c.ID, c.Name
 	if res.IsError {
@@ -636,7 +652,9 @@ func (r *runner) invoke(ctx context.Context, t Turn, tool core.Tool, def core.To
 	go func() {
 		defer func() {
 			if p := recover(); p != nil {
-				done <- outcome{err: errors.New("loop: tool panicked")}
+				// The panic value may carry message content: log only its type and the stack.
+				slog.Error("loop: tool panicked", "tool", c.Name, "call", c.ID, "panic_type", fmt.Sprintf("%T", p), "stack", string(debug.Stack()))
+				done <- outcome{err: errToolPanic}
 			}
 		}()
 		res, err := tool.Call(toolCtx, core.Invocation{
@@ -659,6 +677,25 @@ func (r *runner) invoke(ctx context.Context, t Turn, tool core.Tool, def core.To
 			return res, nil, fmt.Errorf("loop: turn: %w", ctx.Err())
 		}
 		return res, context.DeadlineExceeded, nil
+	}
+}
+
+var errToolPanic = errors.New("loop: tool panicked")
+
+// errClass returns a short, content-free class for an error (never err.Error(),
+// which can carry message text or secrets).
+func errClass(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, errToolPanic):
+		return "panic"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return fmt.Sprintf("error:%T", err)
 	}
 }
 
