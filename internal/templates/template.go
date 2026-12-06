@@ -18,6 +18,44 @@ import (
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 )
 
+// checkMediaIndex parses the media index and requires every listed file to be
+// in the bundle (relative to the index's directory).
+func (t *Template) checkMediaIndex(index string) error {
+	if err := checkPath(index); err != nil {
+		return fmt.Errorf("referenced path %q: %w", index, err)
+	}
+	raw, ok := t.files[index]
+	if !ok {
+		return fmt.Errorf("referenced file %q is not in the template", index)
+	}
+	var idx struct {
+		Items []struct {
+			ID   string `yaml:"id"`
+			Kind string `yaml:"kind"`
+			File string `yaml:"file"`
+		} `yaml:"items"`
+	}
+	if err := yaml.Unmarshal(raw, &idx); err != nil {
+		return fmt.Errorf("media index %q: %w", index, err)
+	}
+	for _, it := range idx.Items {
+		if it.File == "" && it.Kind == "link" {
+			continue
+		}
+		if it.File == "" {
+			return fmt.Errorf("media index %q: item %q has no file", index, it.ID)
+		}
+		p := path.Join(path.Dir(index), it.File)
+		if err := checkPath(p); err != nil {
+			return fmt.Errorf("media index %q: file %q: %w", index, it.File, err)
+		}
+		if _, ok := t.files[p]; !ok {
+			return fmt.Errorf("media index %q: file %q is not in the template", index, it.File)
+		}
+	}
+	return nil
+}
+
 // Size limits that keep a hostile or broken template bundle bounded.
 // loadErrorFile is the pseudo-file a source adds to a bundle it could not read safely.
 const loadErrorFile = "_load_error.md"
@@ -90,7 +128,9 @@ type Consent struct {
 	Accept  []string `yaml:"accept,omitempty"`
 }
 
-// Template is a validated, immutable template bundle.
+// Template is a validated template bundle. It is shared by every reader of the
+// registry and must be treated as read-only: do not modify Spec or its maps and
+// slices.
 type Template struct {
 	Spec   Spec
 	Source string
@@ -289,6 +329,11 @@ func (t *Template) validate(catalog ext.ToolCatalog) error {
 	}
 	if s.Consent != nil && s.Consent.Notice != "" {
 		refs = append(refs, s.Consent.Notice)
+	}
+	if s.Media != "" {
+		if err := t.checkMediaIndex(s.Media); err != nil {
+			return err
+		}
 	}
 	for _, r := range refs {
 		if err := checkPath(r); err != nil {

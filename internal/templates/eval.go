@@ -336,7 +336,12 @@ func checkExpect(res *CaseResult, c EvalCase, allowedAmounts map[string]bool, se
 		}
 	}
 	for _, p := range e.ReplyNotMatches {
-		if regexp.MustCompile(p).MatchString(reply) {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			fail("invalid reply_not_matches %q: %v", p, err)
+			continue
+		}
+		if re.MatchString(reply) {
 			fail("reply must not match %q", p)
 		}
 	}

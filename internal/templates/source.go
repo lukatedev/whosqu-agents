@@ -3,6 +3,7 @@ package templates
 import (
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -108,9 +109,17 @@ func (s *FSSource) loadOne(ctx context.Context, dir, id string) (ext.TemplateMan
 		if total > MaxTotalBytes {
 			return fmt.Errorf("template is larger than %d bytes", MaxTotalBytes)
 		}
-		b, err := fs.ReadFile(s.FS, p)
+		f, err := s.FS.Open(p)
 		if err != nil {
 			return err
+		}
+		b, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
+		f.Close()
+		if err != nil {
+			return err
+		}
+		if len(b) > MaxFileBytes {
+			return fmt.Errorf("file %q is larger than %d bytes", rel, MaxFileBytes)
 		}
 		if rel == "template.yaml" {
 			m.RawYAML = b

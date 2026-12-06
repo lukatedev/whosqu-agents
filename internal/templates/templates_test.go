@@ -468,7 +468,7 @@ func TestFleetTemplates_PassGenericSuite(t *testing.T) {
 				t.Fatal(err)
 			}
 			pass, fail, skip := rep.Counts()
-			if fail != 0 || pass < 10 {
+			if fail != 0 || pass < 10 || skip > 4 {
 				t.Fatalf("pass=%d fail=%d skip=%d: %v", pass, fail, skip, rep.Failed())
 			}
 		})
@@ -501,7 +501,7 @@ func TestFirstPricedRow(t *testing.T) {
 // private names or secrets.
 func TestTemplateCopy_Scrubbed(t *testing.T) {
 	roots := []string{"../../templates/community", fleetDir}
-	forbidden := []string{"usted", "lukate", "neiva", "api_key", "begin private key"}
+	forbidden := []string{"usted", "lukate", "neiva", "huila", "api_key", "begin private key"}
 	for _, root := range roots {
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {

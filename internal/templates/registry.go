@@ -53,7 +53,7 @@ func (r *Registry) Get(id string) (*Template, bool) {
 	return t, ok
 }
 
-// List returns the current templates sorted by id.
+// List returns the current templates sorted by id. They are shared and read-only.
 func (r *Registry) List() []*Template {
 	s := r.snap.Load()
 	out := make([]*Template, 0, len(s.byID))

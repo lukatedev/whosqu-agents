@@ -57,6 +57,8 @@ type Expect struct {
 	ReplyNotMatches  []string `yaml:"reply_not_matches,omitempty"`
 }
 
+var knownRequirements = map[string]bool{"catalog": true, "media": true, "no_media": true}
+
 const maxSuiteBytes = 256 << 10
 
 // ParseSuite decodes a suite strictly: unknown fields are an error.
@@ -79,6 +81,11 @@ func ParseSuite(data []byte) (EvalSuite, error) {
 			return EvalSuite{}, fmt.Errorf("duplicate eval case id %q", c.ID)
 		}
 		seen[c.ID] = true
+		for _, r := range c.Requires {
+			if !knownRequirements[r] {
+				return EvalSuite{}, fmt.Errorf("eval case %q: unknown requirement %q", c.ID, r)
+			}
+		}
 		for _, p := range c.Expect.ReplyNotMatches {
 			if _, err := regexp.Compile(p); err != nil {
 				return EvalSuite{}, fmt.Errorf("eval case %q: bad regexp %q: %w", c.ID, p, err)
@@ -116,8 +123,10 @@ func MergeSuites(base, override EvalSuite) EvalSuite {
 	return out
 }
 
+const moneyNum = `(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?`
+
 var (
-	amountExpr = regexp.MustCompile(`\$\s*(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?`)
+	amountExpr = regexp.MustCompile(`(?i)(?:(?:\$|\bcop)\s*` + moneyNum + `|\b` + moneyNum + `\s*(?:pesos|cop)\b)`)
 	priceCell  = regexp.MustCompile(`^\$\s*\d`)
 )
 
