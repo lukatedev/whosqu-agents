@@ -297,7 +297,7 @@ func (r *Reservation) finish(ctx context.Context, state string, usage core.Usage
 	}
 	delta := cost - r.estimate.MicroUSD
 	if delta > 0 {
-		if err := l.changeHost(ctx, r.hostDay, delta, false); err != nil {
+		if err := r.correctHostHold(ctx, delta); err != nil {
 			return fmt.Errorf("raise host budget charge: %w", err)
 		}
 	}
@@ -305,9 +305,18 @@ func (r *Reservation) finish(ctx context.Context, state string, usage core.Usage
 		return err
 	}
 	if delta < 0 {
-		return l.changeHost(ctx, r.hostDay, delta, false)
+		return r.correctHostHold(ctx, delta)
 	}
 	return nil
+}
+
+func (r *Reservation) correctHostHold(ctx context.Context, delta int64) error {
+	err := r.ledger.changeHost(ctx, r.hostDay, delta, false)
+	if err != nil {
+		slog.Warn("budget: host hold correction failed", "tenant", r.ledger.id, "reservation", r.key,
+			"day", r.hostDay, "delta_micro_usd", delta, "error", err)
+	}
+	return err
 }
 
 // Sweep charges the full estimate for open reservations past their expiry, as

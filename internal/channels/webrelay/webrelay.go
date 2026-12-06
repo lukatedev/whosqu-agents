@@ -159,7 +159,8 @@ func (c *Channel) request(ctx context.Context, method, path string, body any, re
 	return nil
 }
 
-// Run acknowledges only messages accepted durably by the engine. An unacknowledged batch is redelivered after its lease.
+// Run acknowledges messages accepted durably by the engine and malformed
+// messages with an ID that belong to this tenant.
 func (c *Channel) Run(ctx context.Context, handle channels.Handler) error {
 	defer c.Set("stopped")
 	var backoff channels.Backoff
@@ -188,8 +189,9 @@ func (c *Channel) Run(ctx context.Context, handle channels.Handler) error {
 				continue
 			}
 			if !conversationID.MatchString(m.Conversation) || m.ID == "" || len([]rune(m.Text)) > 1000 || m.TS <= 0 {
-				c.log.Warn("webrelay: invalid message skipped", "account", c.account, "message_id", m.ID,
+				c.log.Warn("webrelay: invalid message dropped", "account", c.account, "message_id", m.ID,
 					"valid_conversation", conversationID.MatchString(m.Conversation), "text_runes", len([]rune(m.Text)), "ts", m.TS)
+				ack = m.ID
 				continue
 			}
 			msg := core.InboundMessage{PlatformID: m.ID, Channel: c.Name(), Account: c.account, ChatID: m.Conversation, SenderID: "web:" + m.Conversation, SenderName: m.Name, Text: m.Text, SentAt: time.UnixMilli(m.TS)}

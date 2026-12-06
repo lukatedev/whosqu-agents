@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/mcp/sandbox"
 	"github.com/lukatedev/whosqu-agents/internal/tools/safehttp"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -87,12 +88,16 @@ type conn struct {
 	proc    *process // stdio servers only
 }
 
-// stderrTail is the last bytes the server wrote to stderr, for diagnostics.
-func (c *conn) stderrTail() string {
-	if c.proc == nil {
+// redactedStderrTail returns diagnostics safe to pass to the logger.
+func (p *process) redactedStderrTail(secrets []string) string {
+	if p == nil {
 		return ""
 	}
-	return c.proc.stderr.String()
+	tail := p.stderr.String()
+	for _, secret := range secrets {
+		tail = strings.ReplaceAll(tail, secret, "[secret]")
+	}
+	return audit.Redact(tail)
 }
 
 // tailBuffer keeps the last tailBytes written to it.
@@ -203,15 +208,13 @@ func dial(ctx context.Context, tenant core.TenantID, s Server, secrets ext.Tenan
 	})
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		var tail string
 		if proc != nil {
 			_ = proc.Close()
-			tail = proc.stderr.String()
 		}
 		if idle != nil {
 			idle()
 		}
-		if tail != "" {
+		if tail := proc.redactedStderrTail(values); tail != "" {
 			return nil, fmt.Errorf("mcp: connect: %w (server stderr: %s)", err, tail)
 		}
 		return nil, fmt.Errorf("mcp: connect: %w", err)

@@ -117,7 +117,15 @@ type conn struct {
 func (c *conn) write(m Message) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	return c.enc.Encode(m)
+	if err := c.nc.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	if err := c.enc.Encode(m); err != nil {
+		// The peer may have received part of the JSON frame.
+		c.nc.Close()
+		return err
+	}
+	return nil
 }
 
 func (c *conn) event(name string, v any) error {
@@ -174,11 +182,15 @@ func (c *conn) ack(seq int64, ok bool) {
 }
 
 func (s *server) handle(nc net.Conn) {
-	defer nc.Close()
 	c := &conn{nc: nc, enc: json.NewEncoder(nc), closed: make(chan struct{}), pending: map[int64]chan bool{}}
-	defer close(c.closed)
 	ctx, cancel := context.WithCancel(s.ctx)
-	defer cancel()
+	var inflight sync.WaitGroup
+	defer func() {
+		cancel()
+		close(c.closed)
+		nc.Close()
+		inflight.Wait()
+	}()
 	go func() {
 		select {
 		case <-s.ctx.Done():
@@ -188,8 +200,6 @@ func (s *server) handle(nc net.Conn) {
 	}()
 	sc := bufio.NewScanner(nc)
 	sc.Buffer(make([]byte, 64<<10), maxLine)
-	var inflight sync.WaitGroup
-	defer inflight.Wait()
 	for sc.Scan() {
 		var req Request
 		if err := json.Unmarshal(sc.Bytes(), &req); err != nil || req.Method == "" {
@@ -304,7 +314,11 @@ func (s *server) dispatch(ctx context.Context, c *conn, req Request) (any, error
 		}
 		tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		return map[string]bool{"ok": true}, a.typing(tctx, p.ChatID, p.Active)
+		if err := a.typing(tctx, p.ChatID, p.Active); err != nil {
+			slog.Warn("bridge: sending typing indicator failed", "account", p.Account, "error", err)
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
 	case "status":
 		p, err := decode[AccountParams](req.Params)
 		if err != nil {
@@ -322,7 +336,9 @@ func (s *server) dispatch(ctx context.Context, c *conn, req Request) (any, error
 		if err != nil {
 			return nil, err
 		}
-		return map[string]bool{"ok": true}, forget(ctx, s.dir, p.Account, p.JIDs)
+		fctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		return map[string]bool{"ok": true}, forget(fctx, s.dir, p.Account, p.JIDs)
 	}
 	return nil, permanent(fmt.Errorf("bridge: unknown method %q", req.Method))
 }

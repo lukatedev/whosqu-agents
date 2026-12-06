@@ -75,7 +75,10 @@ func TestDeliverLogsWhyItReturnsFalse(t *testing.T) {
 	defer slog.SetDefault(old)
 	closed := make(chan struct{})
 	close(closed)
-	c := &conn{enc: json.NewEncoder(io.Discard), closed: closed, pending: map[int64]chan bool{}}
+	nc, peer := net.Pipe()
+	defer nc.Close()
+	defer peer.Close()
+	c := &conn{nc: nc, enc: json.NewEncoder(io.Discard), closed: closed, pending: map[int64]chan bool{}}
 	if c.deliver(context.Background(), "main", Inbound{}) {
 		t.Fatal("must not acknowledge")
 	}

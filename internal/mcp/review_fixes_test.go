@@ -95,9 +95,12 @@ func TestToolCall_TransportFailureKeepsCauseAndSaysOutcomeUnknown(t *testing.T) 
 		t.Fatal(err)
 	}
 	logs := &logBuffer{}
+	const secret = "fixture-vault-value"
+	p := &process{stderr: &tailBuffer{}}
+	_, _ = p.stderr.Write([]byte("call failed with " + secret + " and bearer synthetic-credential"))
 	s := &server{tenant: "test-tenant", name: "local", log: slog.New(slog.NewTextHandler(logs, nil)),
 		profiles: map[core.ProfileID]core.Profile{"one": {ID: "one", TenantID: "test-tenant", Kind: core.ProfileOwner, Tools: []string{"mcp:local:boom"}}},
-		cfg:      Server{Manifest: sum, Timeout: 200 * time.Millisecond}, conn: &conn{ClientSession: client}}
+		cfg:      Server{Manifest: sum, Timeout: 200 * time.Millisecond}, conn: &conn{ClientSession: client, proc: p, secrets: []string{secret}}}
 	defer s.drop()
 	wrapped, err := s.wrap(list[0])
 	if err != nil {
@@ -119,6 +122,10 @@ func TestToolCall_TransportFailureKeepsCauseAndSaysOutcomeUnknown(t *testing.T) 
 	}
 	if !strings.Contains(logs.String(), "tool call failed") || !strings.Contains(logs.String(), "server=local") {
 		t.Fatalf("the failure was not logged: %s", logs.String())
+	}
+	if got := logs.String(); strings.Contains(got, secret) || strings.Contains(got, "synthetic-credential") ||
+		!strings.Contains(got, "call failed with [secret] and bearer [REDACTED]") {
+		t.Fatalf("server stderr was not redacted: %s", got)
 	}
 }
 

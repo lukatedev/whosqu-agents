@@ -67,7 +67,13 @@ func runParser(ctx context.Context, executable string, args []string, input, wor
 	if err != nil {
 		return nil, err
 	}
-	options := sandbox.Options{ReadOnlyFiles: []string{input}}
+	status, statusWriter, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer status.Close()
+	defer statusWriter.Close()
+	options := sandbox.Options{ReadOnlyFiles: []string{input}, JSONStatus: statusWriter}
 	if workspace != "" {
 		options.WritableDirs = []string{workspace}
 	}
@@ -77,15 +83,40 @@ func runParser(ctx context.Context, executable string, args []string, input, wor
 	}
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.Output()
+	_ = statusWriter.Close()
+	return out, parserError(ctx, err, status)
+}
+
+func parserError(ctx context.Context, err error, status io.Reader) error {
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+	if !errors.As(err, &exit) {
+		return err
+	}
+	if len(exit.Stderr) > 0 {
 		tail := bytes.TrimSpace(exit.Stderr)
 		if len(tail) > 500 {
 			tail = tail[:500]
 		}
 		err = fmt.Errorf("%w: %s", err, tail)
 	}
-	return out, err
+	if ctx.Err() != nil {
+		return errors.Join(ctx.Err(), err)
+	}
+	// Bubblewrap emits the child exit status separately from its own setup
+	// failures. The first document may only report the sandbox PID.
+	dec := json.NewDecoder(io.LimitReader(status, 4096))
+	for {
+		var report struct {
+			ExitCode *int `json:"exit-code"`
+		}
+		if dec.Decode(&report) != nil {
+			break
+		}
+		if report.ExitCode != nil && *report.ExitCode == exit.ExitCode() && *report.ExitCode > 0 && *report.ExitCode < 128 {
+			return err
+		}
+	}
+	return errors.Join(sandbox.ErrUnavailable, err)
 }
 
 // Inspect probes a local operator file in a network-isolated sandbox.
@@ -258,7 +289,8 @@ func prepare(ctx context.Context, path, workDir string, run parserRunner) (Prepa
 		// Only a file ffprobe refused is "unsupported"; a missing sandbox, a missing
 		// binary or a cancelled context is an environment fault the caller must see.
 		var exit *exec.ExitError
-		if errors.As(err, &exit) {
+		if errors.As(err, &exit) && !errors.Is(err, sandbox.ErrUnavailable) &&
+			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			return Prepared{}, errors.Join(ErrUnsupported, err)
 		}
 		return Prepared{}, err

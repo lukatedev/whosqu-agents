@@ -2,7 +2,6 @@ package builtin
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -83,6 +82,9 @@ func sendMediaTool(d Deps) core.Tool {
 		}),
 	}}
 	t.run = func(ctx context.Context, inv core.Invocation) (answer, error) {
+		if inv.IdempotencyKey == "" {
+			return answer{}, core.ErrInvalidArgs
+		}
 		var a args
 		if err := decode(inv.Args, &a); err != nil {
 			return answer{}, err
@@ -110,13 +112,9 @@ func sendMediaTool(d Deps) core.Tool {
 		if len(items) > maxMediaPerCall {
 			items = items[:maxMediaPerCall]
 		}
-		key := inv.IdempotencyKey
-		if key == "" {
-			key = rand.Text()
-		}
 		var sent, failed []string
 		for i, it := range items {
-			msg := core.OutboundMessage{IdempotencyKey: fmt.Sprintf("send_media:%s:%d", key, i)}
+			msg := core.OutboundMessage{IdempotencyKey: fmt.Sprintf("send_media:%s:%d", inv.IdempotencyKey, i)}
 			if it.Kind == catmedia.Link {
 				msg.Text = strings.TrimSpace(it.Caption + "\n" + it.URL)
 			} else {

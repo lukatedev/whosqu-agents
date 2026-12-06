@@ -70,3 +70,27 @@ func TestPrepare_MissingDurationIsAnError(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareDistinguishesSandboxAndProbeExitStatuses(t *testing.T) {
+	dir, path := wavFile(t)
+	exit := exec.Command("sh", "-c", "exit 1").Run()
+	for _, tc := range []struct {
+		name, status string
+		want         error
+	}{
+		{"failure before sandbox setup", "", sandbox.ErrUnavailable},
+		{"failure after PID report", `{"child-pid": 123}`, sandbox.ErrUnavailable},
+		{"probe exited", "{\"child-pid\":123}\n{\"exit-code\":1}\n", ErrUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(ctx context.Context, _ string, _ []string, _, _ string) ([]byte, error) {
+				return nil, parserError(ctx, exit, strings.NewReader(tc.status))
+			}
+			_, err := prepare(t.Context(), path, dir, run)
+			if !errors.Is(err, tc.want) || !errors.Is(err, exit) ||
+				(errors.Is(err, ErrUnsupported) != (tc.want == ErrUnsupported)) {
+				t.Fatalf("prepare returned %v, want %v wrapping the exit", err, tc.want)
+			}
+		})
+	}
+}
