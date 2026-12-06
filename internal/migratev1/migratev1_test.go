@@ -451,3 +451,74 @@ func TestUpgradeHome_InvalidTenantEntriesAreReported(t *testing.T) {
 		t.Fatalf("stray entry not reported: %q", got)
 	}
 }
+
+// Synthetic legacy rows: tool_calls.effect 'write' (PLAN.md 6.3) and text outbox ids.
+const legacyShapedSeed = `
+INSERT INTO conversations (id, channel, account, chat_id, profile_id, created_at, last_activity_at)
+  VALUES ('conv1', 'whatsapp', 'acc', 'chat1', 'public', 1, 1);
+INSERT INTO turns (id, conversation_id, state, started_at) VALUES ('t1', 'conv1', 'done', 1);
+INSERT INTO tool_calls (turn_id, call_id, tool, effect, args_hash, state, started_at) VALUES
+  ('t1', 'c1', 'lookup', 'read', 'h', 'done', 1),
+  ('t1', 'c2', 'save_note', 'write', 'h', 'done', 2),
+  ('t1', 'c3', 'send_mail', 'external', 'h', 'done', 3);
+INSERT INTO outbox (id, idempotency_key, channel, account, chat_id, payload_json, state, created_at) VALUES
+  ('b7e0c1de-0000-4000-8000-000000000002', 'k2', 'whatsapp', 'acc', 'chat1', '{}', 'sent', 2),
+  ('b7e0c1de-0000-4000-8000-000000000001', 'k1', 'whatsapp', 'acc', 'chat1', '{}', 'dead', 1);
+`
+
+func TestMigrateV1_LegacyWriteEffectAndTextOutboxIDs(t *testing.T) {
+	src := buildLegacy(t, "agent", 10, legacyShapedSeed)
+	dst := filepath.Join(t.TempDir(), "agent.db")
+	rep, err := UpgradeAgentDB(context.Background(), src, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openNew(t, dst)
+	if n := count(t, db, "SELECT count(*) FROM tool_calls WHERE call_id = 'c2' AND effect = 'write_sensitive'"); n != 1 {
+		t.Fatalf("legacy write not mapped to write_sensitive")
+	}
+	if n := count(t, db, "SELECT count(*) FROM tool_calls WHERE effect IN ('read', 'external')"); n != 2 {
+		t.Fatalf("read/external changed: %d", n)
+	}
+	if rep.Rows["outbox"] != 2 || count(t, db, "SELECT count(*) FROM outbox") != 2 {
+		t.Fatalf("outbox rows: %v", rep.Rows)
+	}
+	// New ids are integers assigned in legacy rowid order.
+	if n := count(t, db, "SELECT count(*) FROM outbox WHERE typeof(id) = 'integer' AND ((id = 1 AND idempotency_key = 'k2') OR (id = 2 AND idempotency_key = 'k1'))"); n != 2 {
+		t.Fatalf("outbox ids not integers in legacy order")
+	}
+	found := false
+	for _, s := range rep.Skipped {
+		found = found || strings.HasPrefix(s, "column:outbox.id")
+	}
+	if !found {
+		t.Fatalf("outbox id replacement not reported: %v", rep.Skipped)
+	}
+}
+
+func TestUpgradeHome_DryRunDetectsFailuresAndWritesNothing(t *testing.T) {
+	home := legacyHome(t)
+	db := filepath.Join(string(home), "agents", "shop", "agent.db")
+	// Poison one row so a real run must fail: a legacy enum value with no mapping.
+	execOn(t, db, "PRAGMA ignore_check_constraints = 1; INSERT INTO tool_calls (turn_id, call_id, tool, effect, args_hash, state, started_at) VALUES ('t1', 'c1', 'x', 'bogus', 'h', 'done', 1)")
+	dst := config.Home(filepath.Join(t.TempDir(), "new"))
+	reports, err := UpgradeHomeOpts(context.Background(), home, dst, HomeOptions{DryRun: true})
+	if err == nil {
+		t.Fatalf("dry-run must report the failure, got reports %v", reports)
+	}
+	if _, statErr := os.Stat(string(dst)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("dry-run touched the destination: %v", statErr)
+	}
+}
+
+func TestUpgradeHome_DryRunSucceedsOnGoodHome(t *testing.T) {
+	home := legacyHome(t)
+	dst := config.Home(filepath.Join(t.TempDir(), "new"))
+	reports, err := UpgradeHomeOpts(context.Background(), home, dst, HomeOptions{DryRun: true})
+	if err != nil || reports["shop"].Rows["contacts"] != 3 {
+		t.Fatalf("dry-run: %v %v", err, reports)
+	}
+	if _, statErr := os.Stat(string(dst)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("dry-run touched the destination: %v", statErr)
+	}
+}
