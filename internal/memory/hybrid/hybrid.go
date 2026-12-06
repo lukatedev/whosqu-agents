@@ -8,10 +8,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -227,14 +230,42 @@ func each(ctx context.Context, db *sql.DB, stmt string, args []any, scan func(*s
 	return nil
 }
 
+// queryTimeout bounds the embedding of a query so that a cold or stuck brain
+// cannot hold a user turn; the search then falls back to keywords.
+var queryTimeout = 8 * time.Second
+
+// warnEvery is the minimum time between two fallback warnings.
+const warnEvery = time.Minute
+
+var lastWarn atomic.Int64 // unix nanoseconds of the last warning
+
+// warnFallback logs that searches run without vectors, at most once a minute, so
+// that an unreachable brain, a wrong dimension or a model mismatch is visible
+// without flooding the log. The error carries no query text.
+func warnFallback(model string, err error) {
+	now := time.Now().UnixNano()
+	last := lastWarn.Load()
+	if now-last < int64(warnEvery) || !lastWarn.CompareAndSwap(last, now) {
+		return
+	}
+	slog.Warn("memory search: query embedding failed, using keyword-only search", "model", model, "error", err)
+}
+
 // QueryVector embeds one query. It returns nil, without failing the search, when
-// there is no embedder or it fails.
+// there is no embedder or it fails or times out; failures are logged (rate
+// limited).
 func QueryVector(ctx context.Context, e Embedder, id core.Identity, text string) []float32 {
 	if e == nil || strings.TrimSpace(text) == "" {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
 	v, err := e.Embed(ctx, id, true, []string{text})
-	if err != nil || len(v) != 1 || !validVector(v[0], e.Dim()) {
+	if err == nil && (len(v) != 1 || !validVector(v[0], e.Dim())) {
+		err = errors.New("invalid query vector for the configured dimension")
+	}
+	if err != nil {
+		warnFallback(e.Model(), err)
 		return nil
 	}
 	return v[0]

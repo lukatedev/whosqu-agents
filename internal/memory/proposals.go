@@ -151,13 +151,17 @@ func (s *DB) Decide(ctx context.Context, id core.Identity, proposalID string, ap
 		if err := json.Unmarshal([]byte(op), &v); err != nil {
 			return nil, fmt.Errorf("memory: decide: %w", err)
 		}
+		// Only an approval needs the target. A rejection must work even when the
+		// target was deleted or replaced, or the proposal would stay pending forever
+		// and count against the proposer's limit. The proposal itself is already
+		// restricted to the caller's profile by the query above.
 		var target *record
-		if action != "add" {
+		if action != "add" && approve {
 			r, err := s.own(ctx, tx, id, v.Op.TargetID)
 			if err != nil {
 				return nil, err
 			}
-			if approve && (r.UpdatedAt != v.Base || r.ValidTo != nil) {
+			if r.UpdatedAt != v.Base || r.ValidTo != nil {
 				return nil, fmt.Errorf("%w: the item changed after this proposal", ErrConflict)
 			}
 			target = &r

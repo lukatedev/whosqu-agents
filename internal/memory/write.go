@@ -111,7 +111,8 @@ func (s *DB) all(ctx context.Context, q querier, where string, args ...any) ([]r
 }
 
 // Backfill embeds rows that have no vector of the current model. It returns how
-// many were pending.
+// many were pending. The embedder is shared by the whole agent database, so this
+// is an operator action over the rows of every profile, not only the caller's.
 func (s *DB) Backfill(ctx context.Context, id core.Identity) (int, error) {
 	if err := s.writer(id, "backfill"); err != nil {
 		return 0, err
@@ -120,7 +121,7 @@ func (s *DB) Backfill(ctx context.Context, id core.Identity) (int, error) {
 	if e == nil {
 		return 0, nil
 	}
-	missing, err := s.all(ctx, s.cfg.DB, "t.owner_profile = ? AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.kind = {kind} AND v.ref_id = t.id AND v.model = ? AND v.dim = ?)", id.Profile, e.Model(), e.Dim())
+	missing, err := s.all(ctx, s.cfg.DB, "NOT EXISTS (SELECT 1 FROM vectors v WHERE v.kind = {kind} AND v.ref_id = t.id AND v.model = ? AND v.dim = ?)", e.Model(), e.Dim())
 	if err != nil {
 		return 0, err
 	}
@@ -128,13 +129,16 @@ func (s *DB) Backfill(ctx context.Context, id core.Identity) (int, error) {
 }
 
 // Reindex re-embeds every memory and episode with another model and switches the
-// store to it. Nothing changes if any embedding fails. It is an operator action
-// restricted to the caller's owner profile. Old model vectors remain available.
+// store to it. Nothing changes if any embedding fails. The embedder is shared by
+// every profile of the agent database, so this is an operator action (the caller
+// must be an owner) over the rows of all profiles: otherwise the rows of other
+// profiles would have no vector for the new model and silently fall back to
+// keyword-only search. Old model vectors remain available.
 func (s *DB) Reindex(ctx context.Context, id core.Identity, e hybrid.Embedder) error {
 	if s.writer(id, "reindex") != nil || e == nil {
 		return ErrForbidden
 	}
-	records, err := s.all(ctx, s.cfg.DB, "t.owner_profile = ?", id.Profile)
+	records, err := s.all(ctx, s.cfg.DB, "1 = 1")
 	if err != nil {
 		return err
 	}

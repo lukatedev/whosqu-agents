@@ -38,6 +38,14 @@ const (
 // pending.
 var ErrTokenCap = errors.New("memory: daily consolidation token cap reached")
 
+// ErrQuotaFull means the plan's memory quota is full: new memory was extracted but
+// cannot be stored. Consolidation backs off instead of repeating the paid
+// extraction on every trigger; the messages stay pending.
+var ErrQuotaFull = errors.New("memory: plan memory quota reached")
+
+// quotaBackoff is how long consolidation waits after the quota refused a write.
+const quotaBackoff = time.Hour
+
 // Extractor is the part of the brain that suggests memory operations.
 type Extractor interface {
 	Extract(ctx context.Context, req brainclient.ExtractRequest) (brainclient.ExtractResponse, error)
@@ -57,6 +65,7 @@ type Batch struct {
 	cfg         ConsolidatorConfig
 	mu          sync.Mutex
 	deferredDay string
+	quotaUntil  time.Time // no extraction before this instant after a quota refusal
 }
 
 var _ Consolidator = (*Batch)(nil)
@@ -228,6 +237,9 @@ func (b *Batch) consolidateBatch(ctx context.Context, id core.Identity, batch sl
 		}
 		from.contact, actor.Principal = core.PrincipalID(single), core.PrincipalID(single)
 	}
+	if s.cfg.Now().Before(b.quotaUntil) {
+		return ErrQuotaFull
+	}
 	if b.cfg.TokenCap > 0 {
 		day := s.cfg.Now().In(b.cfg.Location).Format(time.DateOnly)
 		if b.deferredDay == day {
@@ -258,7 +270,7 @@ func (b *Batch) consolidateBatch(ctx context.Context, id core.Identity, batch sl
 	for _, e := range existing {
 		known[e.TargetID] = true
 	}
-	return s.tx(ctx, id, func(tx *sql.Tx) ([]record, error) {
+	err = s.tx(ctx, id, func(tx *sql.Tx) ([]record, error) {
 		var changed []record
 		// The brain output is untrusted input: scope, owner and provenance are
 		// fixed here and only the offered targets can change.
@@ -305,6 +317,13 @@ func (b *Batch) consolidateBatch(ctx context.Context, id core.Identity, batch sl
 		}
 		return changed, advance(tx)
 	})
+	if errors.Is(err, core.ErrQuotaExceeded) {
+		// The transaction rolled back and the cursor did not move: do not pay for
+		// the same extraction again until the quota may have changed.
+		b.quotaUntil = s.cfg.Now().Add(quotaBackoff)
+		return fmt.Errorf("%w: %w", ErrQuotaFull, err)
+	}
+	return err
 }
 
 // existing offers the memories a batch may update: current, trusted, owned by the
@@ -377,7 +396,7 @@ func (b *Batch) ConsolidatePending(ctx context.Context) error {
 			continue // the profile was removed
 		}
 		err := b.Consolidate(ctx, id)
-		if errors.Is(err, ErrTokenCap) {
+		if errors.Is(err, ErrTokenCap) || errors.Is(err, ErrQuotaFull) {
 			return err
 		}
 		failed = append(failed, err)
