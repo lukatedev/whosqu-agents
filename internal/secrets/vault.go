@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"filippo.io/age"
 
@@ -106,7 +107,7 @@ func (v *Vaults) load(root *os.Root, name, scope string) (map[string]string, err
 		return map[string]string{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrVault, errors.Unwrap(err))
+		return nil, fmt.Errorf("%w: %v", ErrVault, cause(err))
 	}
 	defer f.Close()
 	info, err := f.Stat()
@@ -173,7 +174,7 @@ func (v *Vaults) store(root *os.Root, name, scope string, secrets map[string]str
 	tmp := fmt.Sprintf(".%s.%s.tmp", name, hex.EncodeToString(nonce[:]))
 	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrVault, errors.Unwrap(err))
+		return fmt.Errorf("%w: %v", ErrVault, cause(err))
 	}
 	_, err = f.Write(buf.Bytes())
 	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
@@ -181,21 +182,34 @@ func (v *Vaults) store(root *os.Root, name, scope string, secrets map[string]str
 	}
 	if err != nil {
 		_ = root.Remove(tmp)
-		return fmt.Errorf("%w: write failed", ErrVault)
+		return fmt.Errorf("%w: write failed: %v", ErrVault, cause(err))
 	}
 	return nil
 }
 
 // lock takes an exclusive advisory lock for a vault; it also serializes goroutines because
 // every call uses its own open file description.
-func lock(root *os.Root, name string) (func(), error) {
+func lock(ctx context.Context, root *os.Root, name string) (func(), error) {
 	f, err := root.OpenFile("."+name+".lock", os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("%w: lock: %v", ErrVault, errors.Unwrap(err))
+		return nil, fmt.Errorf("%w: lock: %v", ErrVault, cause(err))
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("%w: lock", ErrVault)
+	// A non-blocking attempt in a loop, so a stuck holder cannot block past ctx.
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			f.Close()
+			return nil, fmt.Errorf("%w: lock: %v", ErrVault, err)
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, fmt.Errorf("%w: lock: %w", ErrVault, ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
 }
@@ -211,7 +225,7 @@ func (v *Vaults) mutate(ctx context.Context, tenant core.TenantID, fn func(map[s
 	}
 	defer root.Close()
 	name := fileFor(tenant)
-	unlock, err := lock(root, name)
+	unlock, err := lock(ctx, root, name)
 	if err != nil {
 		return err
 	}
@@ -372,4 +386,14 @@ func (v *Vaults) Redactor(tenant core.TenantID) func(string) string {
 		}
 		return s
 	}
+}
+
+// cause returns the errno-level error of a *fs.PathError (without the path) or err itself.
+// Unlike errors.Unwrap it never returns nil.
+func cause(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return pe.Err
+	}
+	return err
 }

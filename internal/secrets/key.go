@@ -48,7 +48,7 @@ func LoadMasterKey(path string, home config.Home) (*MasterKey, error) {
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidKey, errors.Unwrap(err))
+		return nil, fmt.Errorf("%w: %v", ErrInvalidKey, cause(err))
 	}
 	defer f.Close()
 	info, err := f.Stat()
@@ -93,10 +93,15 @@ func GenerateMasterKeyFile(path string) error {
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return fmt.Errorf("secrets: %w", errors.Unwrap(err))
+		return fmt.Errorf("secrets: %w", cause(err))
 	}
 	_, err = f.WriteString(hex.EncodeToString(b[:]) + "\n")
-	return errors.Join(err, f.Sync(), f.Close())
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		// Never leave a truncated key file behind: it was created by this call (O_EXCL).
+		_ = os.Remove(path)
+		return fmt.Errorf("secrets: write key file: %w", err)
+	}
+	return nil
 }
 
 func insideHome(path, home string) bool {
@@ -104,7 +109,7 @@ func insideHome(path, home string) bool {
 	h := resolve(home)
 	rel, err := filepath.Rel(h, abs)
 	if err != nil {
-		return false
+		return true // cannot prove it is outside: fail closed
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }

@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"io/fs"
 	"testing"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -270,5 +272,53 @@ func TestVault_ConcurrentWritersDoNotLoseUpdates(t *testing.T) {
 		if strings.HasSuffix(e.Name(), ".tmp") {
 			t.Errorf("leftover temp file %s", e.Name())
 		}
+	}
+}
+
+func TestCause_NeverNil(t *testing.T) {
+	if cause(errors.New("plain")) == nil {
+		t.Fatal("cause of a plain error is nil")
+	}
+	_, err := os.Open(filepath.Join(t.TempDir(), "missing"))
+	if c := cause(err); c == nil || !errors.Is(c, fs.ErrNotExist) || strings.Contains(c.Error(), "missing") {
+		t.Fatalf("cause = %v", c)
+	}
+}
+
+func TestLock_BoundedByContext(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	unlock, err := lock(context.Background(), root, "x.age")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = lock(ctx, root, "x.age")
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrVault) {
+		t.Fatalf("second lock: %v", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("lock ignored the context")
+	}
+}
+
+func TestGenerateMasterKeyFile_RefusesExistingAndKeepsIt(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "k")
+	if err := GenerateMasterKeyFile(p); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(p)
+	if err := GenerateMasterKeyFile(p); err == nil {
+		t.Fatal("overwrote existing key")
+	}
+	if after, _ := os.ReadFile(p); string(after) != string(before) {
+		t.Fatal("existing key changed")
 	}
 }
