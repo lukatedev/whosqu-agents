@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -638,18 +639,36 @@ func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	reports, err := migratev1.UpgradeHomeOpts(ctx, config.Home(absSrc), c.home, migratev1.HomeOptions{DryRun: *dryRun})
+	verb := "migrated"
 	if *dryRun {
-		fmt.Fprintf(c.out, "dry-run: would upgrade %s -> %s\n", absSrc, c.home)
-		return nil
+		verb = "dry-run (rolled back):"
+		fmt.Fprintf(c.out, "dry-run: converting %s into a throwaway home; %s is untouched\n", absSrc, c.home)
 	}
-	reports, err := migratev1.UpgradeHome(ctx, config.Home(absSrc), c.home)
-	if err != nil {
-		return err
+	keys := make([]string, 0, len(reports))
+	for k := range reports {
+		keys = append(keys, k)
 	}
-	for k, r := range reports {
-		fmt.Fprintf(c.out, "migrated %s: %d tables verified\n", k, len(r.Rows))
+	sort.Strings(keys)
+	for _, k := range keys {
+		r := reports[k]
+		fmt.Fprintf(c.out, "%s %s: %d tables verified\n", verb, k, len(r.Rows))
+		tables := make([]string, 0, len(r.Rows))
+		for t := range r.Rows {
+			tables = append(tables, t)
+		}
+		sort.Strings(tables)
+		for _, t := range tables {
+			fmt.Fprintf(c.out, "  rows %s: %d\n", t, r.Rows[t])
+		}
+		for _, s := range r.Skipped {
+			fmt.Fprintf(c.out, "  skipped: %s\n", s)
+		}
+		for _, d := range r.Defaulted {
+			fmt.Fprintf(c.out, "  defaulted: %s\n", d)
+		}
 	}
-	return nil
+	return err
 }
 
 func (c *cliApp) cmdMedia(_ context.Context, args []string) error {
