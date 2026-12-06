@@ -27,7 +27,7 @@ var ErrPinMismatch = errors.New("sandbox file pin mismatch")
 // variables via a descriptor so secret values do not appear in bwrap's args.
 // Call release after starting or discarding the returned command.
 func PinnedCommand(executable string, args []string, pins, variables map[string]string) (_ *exec.Cmd, release func(), err error) {
-	prefix, err := baseArgs()
+	prefix, err := baseArgs(context.Background())
 	if err != nil {
 		return nil, nil, err
 	}

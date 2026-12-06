@@ -8,6 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
+	"time"
 )
 
 const launcher = "/usr/bin/bwrap"
@@ -23,7 +26,7 @@ type Options struct {
 
 // Command constructs an isolated process. The caller owns its lifecycle.
 func Command(ctx context.Context, executable string, args []string, options Options) (*exec.Cmd, error) {
-	prefix, err := baseArgs()
+	prefix, err := baseArgs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -43,10 +46,38 @@ func Command(ctx context.Context, executable string, args []string, options Opti
 	return command(ctx, prefix, executable, args), nil
 }
 
-func baseArgs() ([]string, error) {
-	if info, err := os.Stat(launcher); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return nil, ErrUnavailable
+var (
+	probeOnce sync.Once
+	probeErr  error
+)
+
+// Probe runs the documented check, "bwrap --ro-bind / / true", once and caches
+// the result: a bwrap that is present but cannot create namespaces is told
+// apart from a missing one. It returns nil or an error wrapping ErrUnavailable.
+func Probe(ctx context.Context) error {
+	probeOnce.Do(func() {
+		if info, err := os.Stat(launcher); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+			probeErr = ErrUnavailable
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, launcher, "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
+			probeErr = fmt.Errorf("%w: probe failed: %v: %s", ErrUnavailable, err, strings.TrimSpace(string(out)))
+		}
+	})
+	return probeErr
+}
+
+func baseArgs(ctx context.Context) ([]string, error) {
+	if err := Probe(ctx); err != nil {
+		return nil, err
 	}
+	return buildArgs()
+}
+
+// buildArgs lists the isolation flags; it never touches the launcher.
+func buildArgs() ([]string, error) {
 	args := []string{
 		"--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
 		"--cap-drop", "ALL",

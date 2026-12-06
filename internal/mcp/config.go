@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -111,6 +112,10 @@ func (s Server) Validate(name string) error {
 	}
 	if _, err := safehttp.ValidateURL(s.URL); err != nil {
 		return fail(err.Error())
+	}
+	// A bearer token must never travel in clear text.
+	if u, err := url.Parse(s.URL); s.Bearer != "" && (err != nil || u.Scheme != "https") {
+		return fail("bearer requires an https url")
 	}
 	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -83,6 +84,39 @@ type conn struct {
 	*sdk.ClientSession
 	secrets []string
 	idle    func()
+	proc    *process // stdio servers only
+}
+
+// stderrTail is the last bytes the server wrote to stderr, for diagnostics.
+func (c *conn) stderrTail() string {
+	if c.proc == nil {
+		return ""
+	}
+	return c.proc.stderr.String()
+}
+
+// tailBuffer keeps the last tailBytes written to it.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+const tailBytes = 4 << 10
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > tailBytes {
+		t.buf = slices.Clone(t.buf[len(t.buf)-tailBytes:])
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(strings.ToValidUTF8(string(t.buf), "?"))
 }
 
 func (c *conn) Close() error {
@@ -169,15 +203,20 @@ func dial(ctx context.Context, tenant core.TenantID, s Server, secrets ext.Tenan
 	})
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
+		var tail string
 		if proc != nil {
 			_ = proc.Close()
+			tail = proc.stderr.String()
 		}
 		if idle != nil {
 			idle()
 		}
+		if tail != "" {
+			return nil, fmt.Errorf("mcp: connect: %w (server stderr: %s)", err, tail)
+		}
 		return nil, fmt.Errorf("mcp: connect: %w", err)
 	}
-	return &conn{ClientSession: session, secrets: values, idle: idle}, nil
+	return &conn{ClientSession: session, secrets: values, idle: idle, proc: proc}, nil
 }
 
 // manifest lists the tools and hashes everything the server says about them.
@@ -232,6 +271,7 @@ type process struct {
 	stdout io.ReadCloser
 	done   chan struct{}
 	once   sync.Once
+	stderr *tailBuffer
 }
 
 func start(cmd *exec.Cmd) (*process, error) {
@@ -245,7 +285,10 @@ func start(cmd *exec.Cmd) (*process, error) {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("mcp: start: %w", err)
 	}
-	cmd.Stdout = w // stderr is discarded
+	cmd.Stdout = w
+	stderr := &tailBuffer{}
+	cmd.Stderr = stderr
+	cmd.WaitDelay = 2 * time.Second
 	err = cmd.Start()
 	_ = w.Close()
 	if err != nil {
@@ -253,7 +296,7 @@ func start(cmd *exec.Cmd) (*process, error) {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("mcp: start: %w", err)
 	}
-	p := &process{cmd: cmd, stdin: stdin, stdout: r, done: make(chan struct{})}
+	p := &process{cmd: cmd, stdin: stdin, stdout: r, done: make(chan struct{}), stderr: stderr}
 	go func() {
 		_ = cmd.Wait()
 		close(p.done)

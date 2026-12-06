@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +35,7 @@ type Options struct {
 	// Profiles of the agent. A server no profile allows is never started.
 	Profiles map[core.ProfileID]core.Profile
 	Secrets  ext.TenantSecretResolver
-	Log      *slog.Logger // nil discards
+	Log      *slog.Logger // nil means slog.Default()
 	// CallerPhone returns the verified phone number (digits) of the sender of an
 	// identity, or "". It is added to the caller meta as "phone" so that a server
 	// can link a sender to a record the operator made, without trusting what the
@@ -55,7 +57,7 @@ func Open(ctx context.Context, o Options) (*Manager, error) {
 		return nil, core.ErrInvalidIdentity
 	}
 	if o.Log == nil {
-		o.Log = slog.New(slog.DiscardHandler)
+		o.Log = slog.Default()
 	}
 	names := slices.Sorted(maps.Keys(o.Servers))
 	for _, name := range names {
@@ -248,7 +250,7 @@ func (s *server) wrap(t *sdk.Tool) (*tool, error) {
 	}
 	// Name, permission and effect come from the operator side only.
 	return &tool{server: s, remote: t.Name, def: core.ToolDef{
-		Name:             "mcp." + s.name + "." + t.Name,
+		Name:             toolName(s.name, t.Name),
 		Description:      truncate(t.Description, maxDescription),
 		Schema:           schema,
 		Permission:       PermissionPrefix + s.name + ":" + t.Name,
@@ -257,6 +259,21 @@ func (s *server) wrap(t *sdk.Tool) (*tool, error) {
 		MinTrust:         core.TrustUntrusted,
 		NeedsCallerPhone: slices.Contains(s.cfg.NeedsCallerPhone, t.Name),
 	}}, nil
+}
+
+// maxToolName is the shortest tool-name limit of the model providers.
+const maxToolName = 64
+
+// toolName is "mcp.<server>.<tool>"; a longer name is cut and ends in a stable
+// hash of the full name, so two long names never collide.
+func toolName(server, remote string) string {
+	name := "mcp." + server + "." + remote
+	if len(name) <= maxToolName {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	suffix := "-" + hex.EncodeToString(sum[:4])
+	return name[:maxToolName-len(suffix)] + suffix
 }
 
 type tool struct {
@@ -329,7 +346,13 @@ func (t *tool) Call(ctx context.Context, inv core.Invocation) (core.ToolResult, 
 				s.drop()
 			}
 			s.mu.Unlock()
-			return out, fmt.Errorf("mcp: call %s failed", t.def.Name)
+			tail := c.stderrTail()
+			s.log.Warn("mcp: tool call failed", "server", s.name, "tool", t.remote, "timeout", errors.Is(ctx.Err(), context.DeadlineExceeded),
+				"err", err, "server_stderr", tail)
+			if t.def.Effect == core.EffectRead {
+				return out, fmt.Errorf("mcp: call %s failed: %w", t.def.Name, err)
+			}
+			return out, fmt.Errorf("mcp: call %s failed, the outcome is unknown and the action may have happened: do not retry it: %w", t.def.Name, err)
 		}
 		out.IsError, out.Content = true, "server error: "+rpc.Message
 	} else if res.NeedsInput() {
