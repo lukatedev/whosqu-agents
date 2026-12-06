@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/audit"
@@ -255,7 +256,12 @@ func (d *DB) Reply(ctx context.Context, by core.Identity, conv core.Conversation
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("handoff: reply: %w", err)
 	}
-	return d.record(ctx, by, join("conversation "+string(conv)+": a person replied", note))
+	// The reply is already committed and queued; an audit failure must not make
+	// the caller think it failed (a resend under a new key would duplicate it).
+	if err := d.record(ctx, by, join("conversation "+string(conv)+": a person replied", note)); err != nil {
+		slog.Error("handoff: reply queued but audit record failed", "conversation", string(conv))
+	}
+	return nil
 }
 
 // Release returns the conversation to the bot.

@@ -2,6 +2,8 @@ package hooks
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -94,19 +96,23 @@ func (c *Chain) one(ctx context.Context, h ext.Hook, ev ext.Event) (ext.Verdict,
 		applies bool
 	}
 	done := make(chan answer, 1) // buffered so a late hook never leaks a blocked goroutine
+	name := safeName(h)
 	go func() {
-		a := answer{v: ext.Verdict{Decision: core.Deny, Reason: "hook panicked"}, applies: true}
+		a := answer{v: ext.Verdict{Decision: core.Deny, Reason: "hook " + name + " panicked"}, applies: true}
 		defer func() {
-			_ = recover()
+			if p := recover(); p != nil {
+				// The value may carry event content: log only the hook and the panic type.
+				slog.Error("hooks: hook panicked", "hook", name, "stage", string(ev.Stage), "panic_type", fmt.Sprintf("%T", p))
+			}
 			done <- a
 		}()
 		if !slices.Contains(h.Stages(), ev.Stage) {
 			a.applies = false
 			return
 		}
-		name := h.Name()
 		v, err := h.Check(hookCtx, ev)
 		if err != nil {
+			slog.Error("hooks: hook failed", "hook", name, "stage", string(ev.Stage), "class", fmt.Sprintf("%T", err))
 			v = ext.Verdict{Decision: core.Deny, Reason: "hook " + name + " failed"}
 		} else if !v.Decision.Valid() {
 			v = ext.Verdict{Decision: core.Deny, Reason: "hook " + name + " returned invalid decision", Taint: v.Taint}
@@ -116,10 +122,22 @@ func (c *Chain) one(ctx context.Context, h ext.Hook, ev ext.Event) (ext.Verdict,
 	select {
 	case a := <-done:
 		if hookCtx.Err() != nil && a.applies {
-			return ext.Verdict{Decision: core.Deny, Reason: "hook timed out or was cancelled"}, true
+			slog.Error("hooks: hook timed out or was cancelled", "hook", name, "stage", string(ev.Stage))
+			return ext.Verdict{Decision: core.Deny, Reason: "hook " + name + " timed out or was cancelled"}, true
 		}
 		return a.v, a.applies
 	case <-hookCtx.Done():
-		return ext.Verdict{Decision: core.Deny, Reason: "hook timed out or was cancelled"}, true
+		slog.Error("hooks: hook timed out or was cancelled", "hook", name, "stage", string(ev.Stage))
+		return ext.Verdict{Decision: core.Deny, Reason: "hook " + name + " timed out or was cancelled"}, true
 	}
+}
+
+// safeName returns the hook name without trusting Name() not to panic.
+func safeName(h ext.Hook) (name string) {
+	defer func() {
+		if recover() != nil {
+			name = "unnamed"
+		}
+	}()
+	return h.Name()
 }

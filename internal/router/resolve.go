@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"sort"
@@ -116,9 +117,19 @@ func New(db *sql.DB, cfg *Config) (*DB, error) {
 // Resolve routes msg. Dropped senders leave no trace in the database. Any
 // internal failure drops the message.
 func (r *DB) Resolve(msg core.InboundMessage) (Match, bool) {
-	m, err := r.Route(context.Background(), msg)
+	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
+	defer cancel()
+	m, err := r.Route(ctx, msg)
+	if err != nil && !errors.Is(err, ErrDropped) {
+		// An internal failure (busy or closed database, timeout) is not a policy
+		// drop: make it visible. Inbound callers that can retry should use Route.
+		slog.Error("router: resolve failed; message dropped", "channel", msg.Channel, "class", fmt.Sprintf("%T", err))
+	}
 	return m, err == nil
 }
+
+// resolveTimeout bounds Resolve so a stuck database cannot block a channel goroutine.
+const resolveTimeout = 5 * time.Second
 
 // Route is Resolve with a context and the failure reason.
 // Dropped senders leave zero rows in the database.
