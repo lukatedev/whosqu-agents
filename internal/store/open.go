@@ -11,8 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"syscall"
 	"time"
 
@@ -172,7 +175,47 @@ func backup(ctx context.Context, db *sql.DB, path string, version int) error {
 		return err
 	}
 	committed = true
+	pruneBackups(path, maxBackups)
 	return nil
+}
+
+// maxBackups is the number of pre-migration backups kept per database.
+const maxBackups = 5
+
+// pruneBackups keeps the newest keep "<path>.v*.bak" files and removes the rest. Failures are
+// logged, never fatal: the migration that triggered the backup must not fail because of old files.
+func pruneBackups(path string, keep int) {
+	matches, err := filepath.Glob(path + ".v*.bak")
+	if err != nil {
+		slog.Warn("store: list backups", "path", path, "err", err)
+		return
+	}
+	type bk struct {
+		name string
+		mod  time.Time
+	}
+	var all []bk
+	for _, m := range matches {
+		info, err := os.Lstat(m)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		all = append(all, bk{m, info.ModTime()})
+	}
+	if len(all) <= keep {
+		return
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].mod.Equal(all[j].mod) {
+			return all[i].mod.After(all[j].mod)
+		}
+		return all[i].name > all[j].name
+	})
+	for _, b := range all[keep:] {
+		if err := os.Remove(b.name); err != nil {
+			slog.Warn("store: remove old backup", "backup", b.name, "err", err)
+		}
+	}
 }
 
 func fsyncFile(path string) error {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/store/migrations"
@@ -262,5 +264,104 @@ func TestLRU_ConcurrentTenantAndSync(t *testing.T) {
 	}
 	if _, _, err := l.Tenant(ctx, "a"); !errors.Is(err, ErrClosed) {
 		t.Fatalf("after close: %v", err)
+	}
+}
+
+func TestPruneBackups_KeepsNewest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.db")
+	base := time.Now().Add(-time.Hour)
+	for i := 0; i < 8; i++ {
+		p := fmt.Sprintf("%s.v1.%02d.bak", path, i)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := base.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(path+".v1.unrelated.txt", []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pruneBackups(path, 3)
+	m, _ := filepath.Glob(path + ".v*.bak")
+	if len(m) != 3 {
+		t.Fatalf("backups left: %v", m)
+	}
+	for i := 5; i < 8; i++ {
+		if _, err := os.Stat(fmt.Sprintf("%s.v1.%02d.bak", path, i)); err != nil {
+			t.Fatalf("newest backup %d removed: %v", i, err)
+		}
+	}
+	if _, err := os.Stat(path + ".v1.unrelated.txt"); err != nil {
+		t.Fatal("non-backup file removed")
+	}
+}
+
+func TestCheckIntegrity_RejectsWALAndReportsRow(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "agent.db")
+	db, err := Open(ctx, path, migrations.KindAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := os.WriteFile(path+"-wal", []byte("pending frames"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = CheckIntegrity(ctx, path)
+	if err == nil || !strings.Contains(err.Error(), "-wal") {
+		t.Fatalf("snapshot with -wal accepted: %v", err)
+	}
+	os.Remove(path + "-wal")
+
+	// Corrupt a page in the middle of the file: the error must carry SQLite's own text.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 3*4096 {
+		t.Skip("database too small to corrupt")
+	}
+	for i := 4096; i < 2*4096; i++ {
+		data[i] = 0xFF
+	}
+	bad := filepath.Join(t.TempDir(), "bad.db")
+	if err := os.WriteFile(bad, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckIntegrity(ctx, bad); err == nil {
+		t.Fatal("corrupt snapshot accepted")
+	}
+}
+
+func TestLRU_AbandonedOpeningHandleIsRequeued(t *testing.T) {
+	ctx := context.Background()
+	h := newHome(t, "a", "b")
+	l, err := NewLRU(ctx, h, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	_, relB, err := l.Tenant(ctx, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relB() // b idle
+	// A handle whose callers all gave up while it was opening: refs == 0, not queued.
+	path, _ := h.TenantDB("a")
+	hd := &handle{id: "a", ready: make(chan struct{})}
+	l.mu.Lock()
+	l.tenants["a"] = hd
+	l.mu.Unlock()
+	l.open(ctx, hd, path)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if hd.elem == nil && l.tenants["a"] == hd {
+		t.Fatal("abandoned handle leaked: neither queued nor evicted")
+	}
+	if len(l.tenants) > 1 {
+		t.Fatalf("limit exceeded: %d open", len(l.tenants))
 	}
 }

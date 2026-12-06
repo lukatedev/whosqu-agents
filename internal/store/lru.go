@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +110,9 @@ func (l *LRU) Tenant(ctx context.Context, id core.TenantID) (*sql.DB, func(), er
 func (l *LRU) open(ctx context.Context, h *handle, path string) {
 	var db *sql.DB
 	// The tenant directory must be a real directory under the home, never a symlink.
+	// Known limitation: the driver opens the database by path, so a tenant directory swapped
+	// for a symlink between this check and Open is not caught here. The home is owned by the
+	// engine user (0700) and tenant files are opened with O_NOFOLLOW in preparePrivateFile.
 	root, err := l.home.OpenTenantRoot(h.id)
 	if err == nil {
 		root.Close()
@@ -119,7 +123,7 @@ func (l *LRU) open(ctx context.Context, h *handle, path string) {
 		}
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	var evicted []evictedDB
 	if err != nil {
 		delete(l.tenants, h.id)
 		if h.elem != nil { // every caller gave up while it was opening
@@ -129,35 +133,61 @@ func (l *LRU) open(ctx context.Context, h *handle, path string) {
 	} else if l.closed {
 		db.Close()
 		db, err = nil, ErrClosed
+	} else if h.refs == 0 && h.elem == nil {
+		// Every caller gave up and release() skipped this handle while it was opening:
+		// requeue it as idle so it can be evicted later instead of leaking.
+		h.elem = l.idle.PushFront(h)
+		evicted = l.evictLocked()
 	}
 	h.db, h.err = db, err
 	close(h.ready)
+	l.mu.Unlock()
+	closeEvicted(evicted)
+}
+
+type evictedDB struct {
+	id core.TenantID
+	db *sql.DB
+}
+
+// evictLocked removes idle handles beyond the limit. l.mu must be held.
+func (l *LRU) evictLocked() []evictedDB {
+	var evicted []evictedDB
+	for len(l.tenants) > l.max && l.idle.Len() > 0 {
+		old := l.idle.Remove(l.idle.Back()).(*handle)
+		old.elem = nil
+		// An idle handle may still be opening if every caller gave up; open() requeues it.
+		select {
+		case <-old.ready:
+			delete(l.tenants, old.id)
+			evicted = append(evicted, evictedDB{old.id, old.db})
+		default:
+		}
+	}
+	return evicted
+}
+
+func closeEvicted(evicted []evictedDB) {
+	for _, e := range evicted {
+		if e.db == nil {
+			continue
+		}
+		if err := e.db.Close(); err != nil {
+			slog.Error("store: close evicted tenant database", "tenant", string(e.id), "err", err)
+		}
+	}
 }
 
 func (l *LRU) release(h *handle) {
 	l.mu.Lock()
 	h.refs--
-	var evicted []*sql.DB
+	var evicted []evictedDB
 	if h.refs == 0 && l.tenants[h.id] == h && !l.closed {
 		h.elem = l.idle.PushFront(h)
-		for len(l.tenants) > l.max && l.idle.Len() > 0 {
-			old := l.idle.Remove(l.idle.Back()).(*handle)
-			old.elem = nil
-			// An idle handle may still be opening if every caller gave up.
-			select {
-			case <-old.ready:
-				delete(l.tenants, old.id)
-				evicted = append(evicted, old.db)
-			default:
-			}
-		}
+		evicted = l.evictLocked()
 	}
 	l.mu.Unlock()
-	for _, db := range evicted {
-		if db != nil {
-			db.Close()
-		}
-	}
+	closeEvicted(evicted)
 }
 
 // SyncTenant records a tenant in the engine.db registry.
