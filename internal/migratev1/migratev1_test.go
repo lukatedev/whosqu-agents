@@ -226,7 +226,7 @@ func TestUpgradeHome_ConvertsEngineAndTenantsAndSkipsSymlinks(t *testing.T) {
 	}
 	mv(agentDB, filepath.Join(string(srcHome), "agents", "shop", "agent.db"))
 	mv(engineDB, srcHome.EngineDB())
-	if err := os.WriteFile(filepath.Join(string(srcHome), "agents", "shop", "agent.yaml"), []byte("name: Shop\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(string(srcHome), "agents", "shop", "agent.yaml"), []byte(minimalLegacyYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(string(srcHome), "agents", "shop", "files", "a.txt"), []byte("a"), 0o600); err != nil {
@@ -343,6 +343,9 @@ func TestMigrateV1_CorruptSourceIsRejected(t *testing.T) {
 	}
 }
 
+// minimalLegacyYAML is the smallest valid legacy agent.yaml.
+const minimalLegacyYAML = "name: Shop\ntimezone: UTC\nprofiles:\n  customer:\n    public: true\n    models: [gemini/gemini-2.5-flash]\n"
+
 func legacyHome(t *testing.T) config.Home {
 	t.Helper()
 	home := config.Home(t.TempDir())
@@ -360,6 +363,9 @@ func legacyHome(t *testing.T) config.Home {
 		if err := os.WriteFile(to, b, 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(string(home), "agents", "shop", "agent.yaml"), []byte(minimalLegacyYAML), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	return home
 }
