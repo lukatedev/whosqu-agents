@@ -40,13 +40,18 @@ print(f"- Measured window: {meta['window_s']} s of steady load, then a drain per
 print("- Engine overhead = turn latency minus (model calls of that turn x simulated latency). It includes queueing for the model slots, so it grows when the engine is saturated.")
 print("- Queue depth = messages delivered and not yet answered, sampled every 250 ms (mean / max).")
 print("- CPU = process CPU time in the window as a percentage of one core (the scope allows at most 200). RSS = peak resident set (`VmHWM`) of the whole run, including provisioning and startup.")
-print("- Errors = delivery errors + reply timeouts (a reply that never arrived within window + drain). A run with no result file is recorded as a failure (OOM kill under `MemoryMax=4G`).")
+print("- Errors = delivery errors + reply timeouts (a reply that never arrived within window + drain). If the engine is not ready after the startup timeout (10 minutes) the cell is aborted and recorded as a failure with its startup time. A cell with no result file at all (the process was killed; exit 137 is the cgroup OOM killer at `MemoryMax=4G`) is recorded as a failure too.")
 print()
 print("## Results")
 print()
 print("| Agents | Provider delay | Startup | RSS peak | CPU (% of 1 core) | Offered msg/s | Throughput msg/s | p50 / p95 / p99 latency (ms) | Engine overhead p50 / p95 (ms) | Queue mean / max | Errors | Notes |")
 print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
 for r in rows:
+    if r.get("error") and not r.get("turns_completed_in_window"):
+        st = f"{r['startup_sec']:.0f} s" if r.get("startup_sec") else "-"
+        rss = f"{r['rss_peak_mb']:.0f} MB" if r.get("rss_peak_mb") else "-"
+        print(f"| {r['agents']} | {r['provider_delay_ms']} ms | {st} | {rss} | - | - | - | - | - | - | - | **FAILED**: {r['error']} |")
+        continue
     if "turns_completed_in_window" not in r:
         print(f"| {r['agents']} | {r['provider_delay_ms']} ms | - | - | - | - | - | - | - | - | - | **FAILED**: {r.get('error','')} |")
         continue
@@ -64,6 +69,12 @@ for r in rows:
         f"| {r['queue_depth_mean']:.1f} / {r['queue_depth_max']} | {errs} | {'; '.join(notes)} |"
     )
 print()
+findings = os.path.join(run, "run-notes.md")
+if os.path.exists(findings):
+    print("## Findings of this run")
+    print()
+    print(open(findings).read().strip())
+    print()
 print("Raw JSON for this run: `" + run + "/` (one file per cell, plus `meta.json`).")
 print()
 print("## Caveats")
@@ -74,4 +85,4 @@ print("- The Python brain (embeddings, llama-server) is excluded: RAG is off and
 print("- Consent notice, handoff and outbound rate limits are off or set very high so the engine, not a limiter, is measured. Plans and budgets are effectively unlimited.")
 print("- Customers are closed-loop: offered load falls when the engine slows down. Throughput below offered load with growing queue means saturation.")
 print("- The engine runs at most 8 model calls at once (`LLMSlots` default). With a slow model that caps throughput at about 8 / (latency x calls per turn) turns per second regardless of CPU; see the 2500 ms rows.")
-print("- One run per cell on a laptop-class CPU shared with other processes; treat small differences as noise.")
+print("- One run per cell on a laptop-class CPU that was not idle (a desktop session and other tools were running, load average about 7 on 8 threads before the run); treat small differences as noise. The confinement limits the harness to two cores, but the other processes still compete for memory bandwidth and caches.")
