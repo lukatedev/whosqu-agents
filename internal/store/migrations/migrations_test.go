@@ -67,8 +67,16 @@ func TestMigrations_ApplyFreshSQLiteAndEnforceFKRestrict(t *testing.T) {
 	engineDB := openFreshSQLite(t, "engine.db")
 	applyAll(t, engineDB, engineFiles)
 
-	if _, err := engineDB.Exec(`INSERT INTO tenants (id, name, paused, plan, created_at) VALUES ('acme', 'Acme Shop', 0, 'starter', 1000)`); err != nil {
+	if _, err := engineDB.Exec(`INSERT INTO tenants (id, name, paused, plan, timezone, lead, created_at) VALUES ('acme', 'Acme Shop', 0, 'starter', 'America/Bogota', 1, 1000)`); err != nil {
 		t.Fatalf("insert tenant: %v", err)
+	}
+	var tz string
+	var lead int
+	if err := engineDB.QueryRow(`SELECT timezone, lead FROM tenants WHERE id = 'acme'`).Scan(&tz, &lead); err != nil || tz != "America/Bogota" || lead != 1 {
+		t.Fatalf("tenant timezone/lead = %q/%d, err %v", tz, lead, err)
+	}
+	if _, err := engineDB.Exec(`INSERT INTO tenants (id, name, lead, created_at) VALUES ('second', 'Second', 1, 1000)`); err == nil {
+		t.Fatalf("expected a second lead tenant to be rejected")
 	}
 	// admin_tokens scope/role CHECK: scoped studio token requires tenant_id; unscoped forbids it.
 	if _, err := engineDB.Exec(`INSERT INTO admin_tokens (id, name, hash, role, scope, tenant_id, created_at) VALUES ('tok-bad', 'bad', X'01', 'studio', 'tenant', NULL, 1000)`); err == nil {

@@ -7,8 +7,11 @@ CREATE TABLE tenants (
   name       TEXT NOT NULL,
   paused     INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
   plan       TEXT NOT NULL DEFAULT '',
+  timezone   TEXT NOT NULL DEFAULT 'UTC', -- IANA
+  lead       INTEGER NOT NULL DEFAULT 0 CHECK (lead IN (0, 1)), -- at most one per engine
   created_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX tenants_one_lead ON tenants(lead) WHERE lead = 1;
 
 CREATE TABLE admin_tokens (
   id         TEXT PRIMARY KEY,
