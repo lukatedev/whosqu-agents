@@ -96,7 +96,8 @@ func fixtureTenant(t *testing.T, store fixtureStore, name core.TenantID, cfg bud
 
 func gatewayFixture(t *testing.T, tenant TenantConfig, resolver ext.TenantSecretResolver, ref string, price Price) *Service {
 	t.Helper()
-	s, err := New(Config{Tenants: map[core.TenantID]TenantConfig{"sample": tenant}, Secrets: resolver, Prices: map[string]Price{ref: price}})
+	s, err := New(Config{Tenants: map[core.TenantID]TenantConfig{"sample": tenant}, Secrets: resolver, Prices: map[string]Price{ref: price},
+		AllowLoopbackEndpoints: true})
 	if err != nil {
 		t.Fatal(err)
 	}

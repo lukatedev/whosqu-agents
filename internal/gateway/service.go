@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -35,6 +37,10 @@ type Config struct {
 	LocalEmbedders    map[string]ext.Embedder
 	Fair              *limits.Fair
 	GroundingCooldown time.Duration
+	Logger            *slog.Logger // Nil uses slog.Default. Never receives secrets or message content.
+	// AllowLoopbackEndpoints lets built-in providers dial loopback addresses
+	// (for example a local Ollama). By default every dial is SSRF-guarded.
+	AllowLoopbackEndpoints bool
 }
 
 type profileKey struct {
@@ -53,6 +59,8 @@ type Service struct {
 	hooks          map[ext.HookStage][]ext.Hook
 	fair           *limits.Fair
 	cooldown       time.Duration
+	log            *slog.Logger
+	client         *http.Client
 	mu             sync.Mutex
 	groundingUntil map[profileKey]time.Time
 }
@@ -61,7 +69,11 @@ func New(cfg Config) (*Service, error) {
 	s := &Service{tenants: make(map[core.TenantID]TenantConfig), profiles: make(map[profileKey]core.Profile),
 		providers: make(map[core.TenantID]map[string]ProviderSpec), prices: maps.Clone(cfg.Prices), local: maps.Clone(cfg.LocalEmbedders),
 		secrets: cfg.Secrets, factories: make(map[string]ext.ProviderFactory), hooks: make(map[ext.HookStage][]ext.Hook),
-		fair: cfg.Fair, cooldown: cfg.GroundingCooldown, groundingUntil: make(map[profileKey]time.Time)}
+		fair: cfg.Fair, cooldown: cfg.GroundingCooldown, groundingUntil: make(map[profileKey]time.Time),
+		log: cfg.Logger, client: &http.Client{Transport: httpx.Transport(cfg.AllowLoopbackEndpoints)}}
+	if s.log == nil {
+		s.log = slog.Default()
+	}
 	if s.prices == nil {
 		s.prices = DefaultPrices()
 	}
@@ -166,7 +178,7 @@ func (s *Service) Generate(ctx context.Context, req ext.ModelRequest) (ext.Model
 	consumed := false
 	for _, ref := range chain {
 		if err := ctx.Err(); err != nil {
-			return ext.ModelResponse{}, err
+			return ext.ModelResponse{}, errors.Join(append([]error{err}, failures...)...)
 		}
 		if seen[ref] {
 			continue
@@ -191,22 +203,23 @@ func (s *Service) Generate(ctx context.Context, req ext.ModelRequest) (ext.Model
 		}
 		key := profileKey{req.Identity.Tenant, req.Identity.Profile}
 		if release == nil {
-			release, err = s.fair.Acquire(ctx, req.Identity)
+			release, err = s.acquire(ctx, req.Identity, req.Timeout)
 			if err != nil {
 				return ext.ModelResponse{}, err
 			}
 		}
 		attempt, cancel := httpx.Timeout(ctx, req.Timeout)
-		response, sent, err := s.generate(attempt, profile, call, name, model, price, !consumed)
+		response, err := s.generate(attempt, profile, call, name, model, price, &consumed)
 		cancel()
-		consumed = consumed || sent
 		if err == nil {
 			return response, nil
 		}
+		var ae *accountingError
 		var pe *ext.ProviderError
-		if !errors.As(err, &pe) || !pe.Retryable {
+		if errors.As(err, &ae) || !errors.As(err, &pe) || !continuesChain(pe) {
 			return ext.ModelResponse{}, err
 		}
+		s.logAttempt(req.Identity, ref, pe)
 		if call.Grounding && pe.Status == 429 {
 			s.mu.Lock()
 			s.groundingUntil[key] = time.Now().Add(s.cooldown)
@@ -220,22 +233,116 @@ func (s *Service) Generate(ctx context.Context, req ext.ModelRequest) (ext.Model
 	return ext.ModelResponse{}, errors.Join(failures...)
 }
 
-func (s *Service) generate(ctx context.Context, profile core.Profile, req ext.ModelRequest, name, model string, price Price, consume bool) (ext.ModelResponse, bool, error) {
+// accountingError marks a failed budget operation. It stops the fallback
+// chain but keeps the cause chain intact for errors.Is and errors.As.
+type accountingError struct{ err error }
+
+func (e *accountingError) Error() string { return "account model result: " + e.err.Error() }
+func (e *accountingError) Unwrap() error { return e.err }
+
+// ErrQueueTimeout reports that a call waited for a concurrency slot until its
+// own timeout elapsed. It is wrapped in a retryable ProviderError.
+var ErrQueueTimeout = errors.New("timed out waiting for a model concurrency slot")
+
+// continuesChain reports whether a provider failure should fall through to the
+// next model. Dead credentials, retired models, quota and unbuildable
+// providers must not take the whole profile down while a fallback exists.
+func continuesChain(pe *ext.ProviderError) bool {
+	if pe.Retryable || pe.NeverSent {
+		return true
+	}
+	switch pe.Status {
+	case 401, 403, 404, 429:
+		return true
+	}
+	if d, ok := httpx.DetailOf(pe); ok && httpx.ModelUnavailableCode(d.Code) {
+		return true
+	}
+	return false
+}
+
+func (s *Service) logAttempt(id core.Identity, ref string, pe *ext.ProviderError) {
+	attrs := []any{"tenant", string(id.Tenant), "profile", string(id.Profile), "model", ref,
+		"status", pe.Status, "retryable", pe.Retryable, "never_sent", pe.NeverSent}
+	if d, ok := httpx.DetailOf(pe); ok {
+		if d.Code != "" {
+			attrs = append(attrs, "code", d.Code)
+		}
+		if d.Label != "" {
+			attrs = append(attrs, "label", d.Label)
+		}
+		if d.RetryAfter > 0 {
+			attrs = append(attrs, "retry_after", d.RetryAfter.String())
+		}
+	}
+	s.log.Warn("model attempt failed, trying next model", attrs...)
+}
+
+// acquire waits for a concurrency slot no longer than the call's own timeout.
+func (s *Service) acquire(ctx context.Context, id core.Identity, timeout time.Duration) (func(), error) {
+	wait, cancel := httpx.Timeout(ctx, timeout)
+	defer cancel()
+	release, err := s.fair.Acquire(wait, id)
+	switch {
+	case err == nil:
+		return release, nil
+	case errors.Is(err, limits.ErrBusy):
+		return nil, &ext.ProviderError{Provider: "gateway", NeverSent: true, Retryable: true, Err: err}
+	case ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded):
+		return nil, &ext.ProviderError{Provider: "gateway", NeverSent: true, Retryable: true, Err: ErrQueueTimeout}
+	}
+	return nil, err
+}
+
+// refund returns the plan's AI request when the model was never called.
+func (s *Service) refund(ctx context.Context, t TenantConfig, id core.Identity) bool {
+	if err := t.Plan.RefundAI(ctx, id); err != nil {
+		s.log.Error("plan AI request refund failed", "tenant", string(id.Tenant), "profile", string(id.Profile), "error", err.Error())
+		return false
+	}
+	return true
+}
+
+// account settles a reservation. A paid response is never dropped because
+// accounting failed: the estimate is charged instead and the failure logged.
+func (s *Service) account(ctx context.Context, id core.Identity, r *budget.Reservation, usage core.Usage, price Price,
+	searches int, callErr error) (released bool, err error) {
+	released, err = finish(ctx, r, usage, price, searches, callErr)
+	if err == nil {
+		return released, nil
+	}
+	s.log.Error("budget settlement failed", "tenant", string(id.Tenant), "profile", string(id.Profile),
+		"reservation", r.Key(), "error", err.Error())
+	if callErr != nil {
+		return false, &accountingError{err: errors.Join(err, callErr)}
+	}
+	fresh, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if cerr := r.ChargeEstimate(fresh); cerr != nil {
+		// The reservation stays open and keeps counting until the sweeper
+		// charges it, which is fail-closed.
+		s.log.Error("budget estimate charge failed; reservation left open for the sweeper",
+			"tenant", string(id.Tenant), "reservation", r.Key(), "error", cerr.Error())
+	}
+	return false, nil
+}
+
+func (s *Service) generate(ctx context.Context, profile core.Profile, req ext.ModelRequest, name, model string, price Price, consumed *bool) (ext.ModelResponse, error) {
 	id := req.Identity
 	event := ext.Event{Stage: ext.StagePreModel, Identity: id, Profile: profile, ModelReq: &req}
 	taint, err := s.checkHooks(ctx, event)
 	if err != nil {
-		return ext.ModelResponse{}, false, err
+		return ext.ModelResponse{}, err
 	}
 	provider, err := s.provider(ctx, id, name)
 	if err != nil {
-		return ext.ModelResponse{}, false, err
+		return ext.ModelResponse{}, err
 	}
 	// Reserve using encoded bytes as a conservative input bound and the
 	// requested maximum including any provider reasoning.
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return ext.ModelResponse{}, false, err
+		return ext.ModelResponse{}, err
 	}
 	estimate := core.Usage{InputTokens: len(payload), OutputTokens: req.MaxOutputTokens}
 	searches := 0
@@ -245,32 +352,39 @@ func (s *Service) generate(ctx context.Context, profile core.Profile, req ext.Mo
 	t := s.tenants[id.Tenant]
 	r, err := reserve(ctx, t, profile, id, req.Models[0], req.Purpose, price, estimate, searches, req.Timeout)
 	if err != nil {
-		return ext.ModelResponse{}, false, err
+		return ext.ModelResponse{}, err
 	}
-	if consume {
+	consumedHere := false
+	if !*consumed {
 		if err := t.Plan.ConsumeAI(ctx, id); err != nil {
-			return ext.ModelResponse{}, false, errors.Join(err, finish(ctx, r, core.Usage{}, price, 0,
-				&ext.ProviderError{NeverSent: true}))
+			_, ferr := finish(ctx, r, core.Usage{}, price, 0, &ext.ProviderError{NeverSent: true})
+			return ext.ModelResponse{}, errors.Join(err, ferr)
 		}
+		*consumed, consumedHere = true, true
 	}
 	call := req
 	call.Models = []string{model}
 	response, callErr := provider.Generate(ctx, call)
-	if err := finish(ctx, r, response.Usage, price, response.SearchQueries, callErr); err != nil {
+	released, err := s.account(ctx, id, r, response.Usage, price, response.SearchQueries, callErr)
+	if released && consumedHere && s.refund(ctx, t, id) {
+		// The model was never really used, so the request is not spent.
+		*consumed = false
+	}
+	if err != nil {
 		// A failed accounting operation must stop fallback.
-		return ext.ModelResponse{}, true, fmt.Errorf("account model result: %v", errors.Join(callErr, err))
+		return ext.ModelResponse{}, err
 	}
 	if callErr != nil {
-		return ext.ModelResponse{}, true, callErr
+		return ext.ModelResponse{}, callErr
 	}
 	response.Model = req.Models[0]
 	event.Stage = ext.StagePostModel
 	event.ModelRes = &response
 	event.Tainted = taint || len(response.Sources) > 0
 	if _, err := s.checkHooks(ctx, event); err != nil {
-		return ext.ModelResponse{}, true, err
+		return ext.ModelResponse{}, err
 	}
-	return response, true, nil
+	return response, nil
 }
 
 func (s *Service) groundingReady(id core.Identity) bool {
@@ -308,7 +422,11 @@ func (s *Service) Embed(ctx context.Context, req ext.EmbedRequest) (ext.EmbedRes
 	} else if !priced || price.Input <= 0 {
 		return ext.EmbedResponse{}, fmt.Errorf("%w: %s", ErrPrice, req.Model)
 	}
-	release, err := s.fair.Acquire(ctx, req.Identity)
+	if req.Timeout <= 0 {
+		// Embedding calls are short; do not let a hung provider hold a slot for the generation default.
+		req.Timeout = time.Minute
+	}
+	release, err := s.acquire(ctx, req.Identity, req.Timeout)
 	if err != nil {
 		return ext.EmbedResponse{}, err
 	}
@@ -346,14 +464,19 @@ func (s *Service) Embed(ctx context.Context, req ext.EmbedRequest) (ext.EmbedRes
 		return ext.EmbedResponse{}, err
 	}
 	if err := t.Plan.ConsumeAI(ctx, req.Identity); err != nil {
-		return ext.EmbedResponse{}, errors.Join(err, finish(ctx, r, core.Usage{}, price, 0, &ext.ProviderError{NeverSent: true}))
+		_, ferr := finish(ctx, r, core.Usage{}, price, 0, &ext.ProviderError{NeverSent: true})
+		return ext.EmbedResponse{}, errors.Join(err, ferr)
 	}
 	response, callErr := embed(ctx)
 	if callErr == nil && response.Usage == (core.Usage{}) {
 		response.Usage = estimate
 	}
-	if err := finish(ctx, r, response.Usage, price, 0, callErr); err != nil {
-		return ext.EmbedResponse{}, errors.Join(err, callErr)
+	released, err := s.account(ctx, req.Identity, r, response.Usage, price, 0, callErr)
+	if released {
+		s.refund(ctx, t, req.Identity)
+	}
+	if err != nil {
+		return ext.EmbedResponse{}, err
 	}
 	if callErr != nil {
 		return ext.EmbedResponse{}, callErr
@@ -388,39 +511,41 @@ func reserve(ctx context.Context, t TenantConfig, p core.Profile, id core.Identi
 		budget.Restriction{DailyMicroUSD: cap, OwnerReservePercent: max(reservePercent, p.OwnerReservePercent)})
 }
 
-func finish(ctx context.Context, r *budget.Reservation, usage core.Usage, price Price, searches int, callErr error) error {
+// finish settles or releases the reservation. released reports that the
+// reservation was released without charge, meaning the model was not used.
+func finish(ctx context.Context, r *budget.Reservation, usage core.Usage, price Price, searches int, callErr error) (released bool, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if usage != (core.Usage{}) {
 		cost, err := price.cost(usage, searches)
 		if err != nil {
-			return errors.Join(err, r.ChargeEstimate(ctx))
+			return false, errors.Join(err, r.ChargeEstimate(ctx))
 		}
-		return r.Settle(ctx, usage, cost)
+		return false, r.Settle(ctx, usage, cost)
 	}
 	if callErr != nil {
 		var pe *ext.ProviderError
 		if errors.As(callErr, &pe) {
 			switch pe.Status {
 			case 400, 401, 403, 404, 405, 413, 415, 422, 429:
-				return r.Release(ctx)
+				return true, r.Release(ctx)
 			}
 			if pe.NeverSent {
-				return r.Release(ctx)
+				return true, r.Release(ctx)
 			}
 		}
 	}
 	if searches > 0 {
 		cost, err := price.cost(usage, searches)
 		if err != nil {
-			return errors.Join(err, r.ChargeEstimate(ctx))
+			return false, errors.Join(err, r.ChargeEstimate(ctx))
 		}
 		if err := r.Settle(ctx, usage, cost); err != nil {
-			return err
+			return false, err
 		}
-		return errors.New("provider reported search without token usage")
+		return false, errors.New("provider reported search without token usage")
 	}
-	return r.ChargeEstimate(ctx)
+	return false, r.ChargeEstimate(ctx)
 }
 
 var _ ext.Gateway = (*Service)(nil)

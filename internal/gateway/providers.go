@@ -31,6 +31,20 @@ func (f providerFactory) New(_ context.Context, cfg ext.ProviderConfig) (ext.Pro
 	return f.build(cfg.BaseURL, cfg.APIKey, nil), nil
 }
 
+// withClient returns the factory bound to the service's SSRF-guarded client.
+func (f providerFactory) withClient(c *http.Client) ext.ProviderFactory {
+	return boundFactory{f, c}
+}
+
+type boundFactory struct {
+	providerFactory
+	client *http.Client
+}
+
+func (f boundFactory) New(_ context.Context, cfg ext.ProviderConfig) (ext.Provider, error) {
+	return f.build(cfg.BaseURL, cfg.APIKey, f.client), nil
+}
+
 // BuiltinFactories returns the built-in extension factories in registration order.
 func BuiltinFactories() []ext.ProviderFactory {
 	// Map entries and public registration share the same constructors.
@@ -53,8 +67,11 @@ func (s *Service) provider(ctx context.Context, id core.Identity, name string) (
 		return nil, &ext.ProviderError{Provider: name, NeverSent: true, Err: errors.New("unknown provider kind")}
 	}
 	purpose := ext.PurposeProviderCustom
-	if _, builtin := factory.(providerFactory); builtin && spec.BaseURL == "" {
-		purpose = ext.PurposeProviderBuiltin
+	if builtin, ok := factory.(providerFactory); ok {
+		if spec.BaseURL == "" {
+			purpose = ext.PurposeProviderBuiltin
+		}
+		factory = builtin.withClient(s.client)
 	}
 	key, err := s.secrets.SecretFor(ctx, id.Tenant, purpose, spec.SecretRef)
 	if err != nil || key == "" {
