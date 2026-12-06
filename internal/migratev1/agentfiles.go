@@ -125,8 +125,9 @@ func convertTenantFiles(ctx context.Context, srcDir string, dstHome config.Home,
 	}
 	sort.Strings(providers)
 	res, err := convertAgentConfigOpts(id, legacy, providers, convertOptions{
-		Plan:         opts.Plans[id],
-		DropProfiles: opts.DropProfiles[id],
+		Plan:          opts.Plans[id],
+		DropProfiles:  opts.DropProfiles[id],
+		EnableConsent: opts.EnableConsent[id],
 	})
 	if err != nil {
 		return core.Tenant{}, err

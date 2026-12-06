@@ -596,6 +596,10 @@ type HomeOptions struct {
 	// DropProfiles removes the named profiles (and routes/jobs targeting them) from the
 	// converted config of each tenant while keeping all database rows intact (--drop-profile <tenant>/<profile>).
 	DropProfiles map[core.TenantID][]string
+	// EnableConsent sets consent.enabled to true in the converted runtime.yaml for each
+	// named tenant when its legacy agent.yaml defines both consent.version and consent.notice
+	// (--enable-consent <tenant>). Fails if either consent.version or consent.notice is absent.
+	EnableConsent map[core.TenantID]bool
 }
 
 // ParsePlanFlag parses a --plan "<tenant>=<plan>" flag value.
@@ -630,6 +634,18 @@ func ParseDropProfileFlag(spec string) (core.TenantID, string, error) {
 	return tid, profile, nil
 }
 
+// ParseEnableConsentFlag parses an --enable-consent "<tenant>" flag value.
+func ParseEnableConsentFlag(spec string) (core.TenantID, error) {
+	if spec == "" {
+		return "", fmt.Errorf("migratev1: --enable-consent %q must be a tenant id", spec)
+	}
+	tid := core.TenantID(spec)
+	if !core.ValidTenantID(tid) {
+		return "", fmt.Errorf("migratev1: --enable-consent %q: invalid tenant id %q", spec, spec)
+	}
+	return tid, nil
+}
+
 func validateHomeOptions(opts HomeOptions) error {
 	for tid, plan := range opts.Plans {
 		if !core.ValidTenantID(tid) {
@@ -647,6 +663,11 @@ func validateHomeOptions(opts HomeOptions) error {
 			if !config.ValidID(p) {
 				return fmt.Errorf("migratev1: invalid profile id %q for tenant %s", p, tid)
 			}
+		}
+	}
+	for tid := range opts.EnableConsent {
+		if !core.ValidTenantID(tid) {
+			return fmt.Errorf("migratev1: invalid tenant id %q in EnableConsent", tid)
 		}
 	}
 	return nil
@@ -715,7 +736,7 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 	if err != nil && !(opts.AllowMissing && errors.Is(err, fs.ErrNotExist)) {
 		return reports, fmt.Errorf("migratev1: legacy agents directory: %w", err)
 	}
-	// Validate --plan and --drop-profile tenant IDs against agents/ before creating any output.
+	// Validate --plan, --drop-profile and --enable-consent tenant IDs against agents/ before creating any output.
 	knownTenants := map[core.TenantID]bool{}
 	for _, e := range entries {
 		id := core.TenantID(e.Name())
@@ -732,6 +753,14 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 	for _, tid := range sortedTenantKeys(opts.DropProfiles) {
 		if !knownTenants[tid] {
 			optErrs = append(optErrs, fmt.Errorf("migratev1: --drop-profile references unknown tenant %q", tid))
+		}
+	}
+	for _, tid := range sortedTenantKeys(opts.EnableConsent) {
+		if !opts.EnableConsent[tid] {
+			continue
+		}
+		if !knownTenants[tid] {
+			optErrs = append(optErrs, fmt.Errorf("migratev1: --enable-consent references unknown tenant %q", tid))
 		}
 	}
 	if len(optErrs) > 0 {

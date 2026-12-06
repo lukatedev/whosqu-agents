@@ -722,8 +722,10 @@ func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
 	dryRun := fs.Bool("dry-run", false, "")
 	var planFlags stringSliceFlag
 	var dropFlags stringSliceFlag
+	var consentFlags stringSliceFlag
 	fs.Var(&planFlags, "plan", "")
 	fs.Var(&dropFlags, "drop-profile", "")
+	fs.Var(&consentFlags, "enable-consent", "")
 	if err := fs.Parse(args[1:]); err != nil || *src == "" || fs.NArg() != 0 {
 		return errUsage
 	}
@@ -746,6 +748,14 @@ func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
 		}
 		drops[tid] = append(drops[tid], prof)
 	}
+	enableConsent := map[core.TenantID]bool{}
+	for _, raw := range consentFlags {
+		tid, err := migratev1.ParseEnableConsentFlag(raw)
+		if err != nil {
+			return err
+		}
+		enableConsent[tid] = true
+	}
 	absSrc, err := filepath.Abs(*src)
 	if err != nil {
 		return err
@@ -755,6 +765,7 @@ func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
 		LegacyIdentity: os.Getenv("WHOSQU_AGE_IDENTITY"),
 		Plans:          plans,
 		DropProfiles:   drops,
+		EnableConsent:  enableConsent,
 	}
 	if mkPath := secrets.MasterKeyPath(); mkPath != "" {
 		if opts.MasterKey, err = secrets.LoadMasterKey(mkPath, c.home); err != nil {
