@@ -311,6 +311,27 @@ func NewSubjectHandler(name string) *SubjectHandler {
 	return &SubjectHandler{name: name}
 }
 
+// ExportOpsSnapshot returns a copy of the recorded Export calls.
+func (h *SubjectHandler) ExportOpsSnapshot() []SubjectOp {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.ExportOps)
+}
+
+// EraseOpsSnapshot returns a copy of the recorded Erase calls.
+func (h *SubjectHandler) EraseOpsSnapshot() []SubjectOp {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.EraseOps)
+}
+
+// MergeOpsSnapshot returns a copy of the recorded Merge calls.
+func (h *SubjectHandler) MergeOpsSnapshot() []SubjectOp {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.MergeOps)
+}
+
 // Name returns the handler name.
 func (h *SubjectHandler) Name() string { return h.name }
 
@@ -379,9 +400,14 @@ func (c *Channel) Name() string { return c.name }
 // Account returns the channel account identifier.
 func (c *Channel) Account() string { return c.account }
 
-// Inject queues an inbound message to be delivered by Run.
-func (c *Channel) Inject(msg core.InboundMessage) {
-	c.inbound <- msg
+// Inject queues an inbound message to be delivered by Run, or returns ctx.Err() if ctx ends first.
+func (c *Channel) Inject(ctx context.Context, msg core.InboundMessage) error {
+	select {
+	case c.inbound <- msg:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // PutBlob registers attachment bytes returned by Fetch for ref.
