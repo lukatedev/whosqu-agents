@@ -37,6 +37,7 @@ Other linked indirect modules carry Apache-2.0, MIT, BSD or ISC-style licences (
 
 ## Notes
 
+- `go mod tidy` is owned by R0 and the orchestrator. Later packages may only import modules already listed in `go.mod` and must not prune `require` entries (a package-local tidy would drop modules other packages still need).
 - `cron`: use `ParseStandard` with `CRON_TZ=`; import `time/tzdata` if the host may lack zone data.
 - `ssrf`: attach `Guardian.Safe` to `net.Dialer.Control`. Defaults allow only ports 80 and 443; loopback, private, link-local, CGNAT and IPv4-mapped loopback are blocked.
 - `bubblewrap`: if `bwrap --ro-bind / / true` fails on the host kernel (for example due to restricted user namespaces), stdio MCP and parser routes must remain switched OFF rather than running unisolated.
