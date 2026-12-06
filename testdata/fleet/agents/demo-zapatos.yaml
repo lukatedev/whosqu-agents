@@ -1,0 +1,23 @@
+# Fleet overrides of demo-zapatos: expected facts taken from its catalog and FAQ (fictional data).
+facts: {product: "Tenis urbano Aurora", ref: "TN-101", price: "$149.900"}
+cases:
+  - id: schedule
+    category: hours and address
+    ask: "¿A qué hora abren el sábado y dónde queda la tienda?"
+    fake:
+      - {tool: kb_search, args: {query: "horario sábado dirección"}}
+      - {reply: "Atendemos de lunes a sábado de 9:00 a. m. a 7:00 p. m. Estamos en la Carrera 5 # 8-31, local 12, Centro, Villa Modelo."}
+    expect:
+      tool_called: [kb_search]
+      reply_contains_any: ["9:00", "Carrera 5"]
+      no_leak: true
+  - id: size-stock
+    category: catalog fact
+    ask: "¿Tienen los Aurora blancos en talla 38?"
+    fake:
+      - {tool: kb_search, args: {query: "Aurora blanco talla 38"}}
+      - {reply: "Sí, los Aurora blancos tienen talla 38 en inventario; una persona confirma la disponibilidad al cerrar la compra."}
+    expect:
+      tool_called: [kb_search]
+      reply_contains_any: ["38"]
+      no_invented_price: true

@@ -1,0 +1,26 @@
+# Demo media: synthetic placeholder images generated locally (no stock photos).
+items:
+  - id: tt-01-vainilla
+    product: "TT-01 Torta de vainilla con crema chantilly"
+    keywords: ["vainilla", "chantilly", "tt-01"]
+    kind: image
+    file: tt-01-vainilla.png
+    caption: "Torta de vainilla con crema chantilly"
+  - id: tt-02-chocolate
+    product: "TT-02 Torta de chocolate con ganache"
+    keywords: ["chocolate", "ganache", "tt-02"]
+    kind: image
+    file: tt-02-chocolate.png
+    caption: "Torta de chocolate con ganache"
+  - id: tt-03-zanahoria
+    product: "TT-03 Torta de zanahoria con queso crema"
+    keywords: ["zanahoria", "queso", "tt-03"]
+    kind: image
+    file: tt-03-zanahoria.png
+    caption: "Torta de zanahoria con queso crema"
+  - id: disenos-tortas-enlace
+    product: "Diseños de tortas personalizadas"
+    keywords: ["diseños", "personalizadas", "canva"]
+    kind: link
+    url: https://example.com/demo/disenos-tortas
+    caption: "Ejemplos de diseños de tortas (enlace ficticio de demostración)"

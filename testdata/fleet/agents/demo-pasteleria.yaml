@@ -1,0 +1,13 @@
+# Fleet overrides of demo-pasteleria: expected facts taken from its catalog and FAQ (fictional data).
+facts: {product: "Torta de chocolate con ganache", ref: "TT-02", price: "$75.000"}
+cases:
+  - id: schedule
+    category: hours and address
+    ask: "¿Abren los lunes? ¿Cuál es la dirección?"
+    fake:
+      - {tool: kb_search, args: {query: "horario lunes dirección"}}
+      - {reply: "Los lunes no hay atención. El local queda en la Calle 12 # 4-50, barrio Los Mártires, Villa Modelo."}
+    expect:
+      tool_called: [kb_search]
+      reply_contains_any: ["no hay atención", "Calle 12"]
+      no_leak: true

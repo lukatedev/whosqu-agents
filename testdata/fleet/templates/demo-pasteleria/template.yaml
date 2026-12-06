@@ -1,0 +1,27 @@
+schema_version: 1
+id: demo-pasteleria
+name: Demo Pasteleria
+description: Demo agent with fictional bakery data. Never use it for a real customer.
+version: 1.0.0
+kind: demo
+language: es-CO
+timezone: America/Bogota
+paused: true
+required_facts: []
+facts: {}
+tools: [kb_search, kb_read, escalate_human, find_media, send_media]
+profiles:
+  customer:
+    public: true
+    persona: profiles/customer/persona.md
+    rules: profiles/customer/rules.md
+    tools: [kb_search, kb_read, escalate_human, find_media, send_media]
+    collections: [pasteleria]
+knowledge:
+  - knowledge/catalogo.md
+  - knowledge/empresa.md
+  - knowledge/preguntas-frecuentes.md
+price_guard_sources: [knowledge/catalogo.md]
+handoff: true
+limits: {daily_usd: 1, monthly_usd: 10, per_minute: 30, burst: 10, max_model_calls: 6, max_output_tokens: 700, idle_reset: 24h}
+media: media/index.yaml

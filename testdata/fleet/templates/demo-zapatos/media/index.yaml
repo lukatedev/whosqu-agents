@@ -1,0 +1,38 @@
+# Demo media: synthetic placeholder images generated locally (no stock photos).
+items:
+  - id: tn-101-aurora-blanco
+    product: "TN-101 Tenis urbano Aurora"
+    keywords: ["aurora", "blanco", "tn-101"]
+    kind: image
+    file: tn-101-aurora-blanco.png
+    caption: "Tenis urbano Aurora, blanco"
+  - id: tn-101-aurora-negro
+    product: "TN-101 Tenis urbano Aurora"
+    keywords: ["aurora", "negro", "tn-101"]
+    kind: image
+    file: tn-101-aurora-negro.png
+    caption: "Tenis urbano Aurora, negro"
+  - id: tn-205-veloz-gris
+    product: "TN-205 Tenis deportivo Veloz"
+    keywords: ["veloz", "gris", "tn-205"]
+    kind: image
+    file: tn-205-veloz-gris.png
+    caption: "Tenis deportivo Veloz, gris"
+  - id: zf-110-cartagena-negro
+    product: "ZF-110 Mocasín de cuero Cartagena"
+    keywords: ["cartagena", "mocasin", "negro", "zf-110"]
+    kind: image
+    file: zf-110-cartagena-negro.png
+    caption: "Mocasín de cuero Cartagena, negro"
+  - id: tn-205-veloz-video
+    product: "TN-205 Tenis deportivo Veloz"
+    keywords: ["veloz", "tn-205"]
+    kind: video
+    file: tn-205-veloz-video.mp4
+    caption: "Video de los tenis Veloz (demostración)"
+  - id: catalogo-zapatos-enlace
+    product: "Catálogo general de zapatos"
+    keywords: ["catalogo", "diseños", "canva"]
+    kind: link
+    url: https://example.com/demo/catalogo-zapatos
+    caption: "Catálogo de diseños de la zapatería (enlace ficticio de demostración)"
