@@ -7,16 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/audit"
+	"github.com/lukatedev/whosqu-agents/internal/brainclient"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/rag"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/internal/store"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -28,13 +32,14 @@ const maxBodyBytes = 1 << 20 // 1 MiB
 // EngineAPI is the subset of *engine.Engine consumed by the Admin server.
 type EngineAPI interface {
 	Store() *store.LRU
+	KnowledgeBase(context.Context, core.TenantID) (*rag.DB, []core.Profile, func(), error)
 	Home() config.Home
 	Subjects() *assemble.SubjectRegistry
 	Health(ctx context.Context) engine.HealthReport
 	ListTenants() []core.TenantID
 	TenantSnapshot(id core.TenantID) (config.TenantConfig, engine.RuntimeConfig, bool)
 	Reload(ctx context.Context, id core.TenantID) error
-	RemoveAgent(ctx context.Context, id core.TenantID) error
+	RemoveAgent(ctx context.Context, id core.TenantID, cleanup ...func() error) error
 	SetGlobalPause(ctx context.Context, paused bool) error
 	GlobalPaused(ctx context.Context) (bool, error)
 	TenantPauseState(ctx context.Context, id core.TenantID) (engine.PauseState, error)
@@ -58,6 +63,7 @@ type Options struct {
 	Plans       ext.PlanCatalog
 	KeyVerifier KeyVerifier
 	Redact      func(string) string
+	Log         *slog.Logger
 }
 
 // Server serves the loopback Admin JSON API.
@@ -109,6 +115,10 @@ func New(o Options) (*Server, error) {
 	redact := o.Redact
 	if redact == nil {
 		redact = audit.Redact
+	}
+	o.Redact = redact
+	if o.Log == nil {
+		o.Log = slog.Default()
 	}
 	al, err := audit.NewAdmin(db, redact)
 	if err != nil {
@@ -217,6 +227,8 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 		rawTok := bearerToken(r)
 		p, ok, err := Authenticate(r.Context(), s.engineDB, rawTok)
 		if err != nil {
+			s.logFailure(pattern, Principal{}, err)
+			s.auditDecision(r.Context(), Principal{}, pattern, "auth", http.StatusInternalServerError)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failure"})
 			return
 		}
@@ -231,14 +243,14 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 		if hasAgentParam {
 			agentID := r.PathValue("agent")
 			if p.Scope == ScopeTenant && string(p.TenantID) != agentID {
-				s.auditDecision(r.Context(), p, pattern, r.URL.Path, false)
+				s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusNotFound)
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 				return
 			}
 		}
 
 		if !rolePermitted(roles, p, hasAgentParam, pattern) {
-			s.auditDecision(r.Context(), p, pattern, r.URL.Path, false)
+			s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusForbidden)
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
@@ -250,25 +262,32 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 				return
 			}
 			if roles == "studio-unscoped" && !p.IsUnscopedStudio() {
-				s.auditDecision(r.Context(), p, pattern, r.URL.Path, false)
+				s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusForbidden)
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 				return
 			}
 		}
 
-		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		limit := int64(maxBodyBytes)
+		if pattern == "POST /v1/agents/{agent}/kb/upload" {
+			limit = maxKBUploadBody
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
 		res, herr := fn(r)
 		if herr != nil {
 			code, msg := classifyError(herr)
-			if r.Method != http.MethodGet || auditReads {
-				s.auditDecision(r.Context(), p, pattern, r.URL.Path, false)
+			if code >= http.StatusInternalServerError {
+				s.logFailure(pattern, p, herr)
+			}
+			if code >= http.StatusInternalServerError || r.Method != http.MethodGet || auditReads {
+				s.auditDecision(r.Context(), p, pattern, r.URL.Path, code)
 			}
 			writeJSON(w, code, map[string]string{"error": msg})
 			return
 		}
 		if r.Method != http.MethodGet || auditReads {
-			s.auditDecision(r.Context(), p, pattern, r.URL.Path, true)
+			s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusOK)
 		}
 		if res == nil {
 			res = map[string]bool{"ok": true}
@@ -302,25 +321,35 @@ func (s *Server) auditAuthFailure(ctx context.Context, action string) {
 	}
 	s.lastFailAudit = now
 	s.failMu.Unlock()
-	_ = s.adminAudit.Record(ctx, audit.AdminEvent{
-		Action:   action,
-		Target:   "auth",
-		Decision: core.Deny.String(),
-	})
+	s.auditDecision(ctx, Principal{}, action, "auth", http.StatusUnauthorized)
 }
 
-func (s *Server) auditDecision(ctx context.Context, p Principal, action, target string, allow bool) {
-	dec := core.Deny.String()
-	if allow {
-		dec = core.Allow.String()
+func (s *Server) logFailure(action string, p Principal, err error) {
+	s.opts.Log.Error("admin request failed", "route", action, "token_id", p.TokenID,
+		"role", p.Role, "error", s.opts.Redact(err.Error()))
+}
+
+func (s *Server) auditDecision(ctx context.Context, p Principal, action, target string, code int) {
+	dec, result := core.Deny.String(), "denied"
+	switch {
+	case code < http.StatusBadRequest:
+		dec, result = core.Allow.String(), "ok"
+	case code >= http.StatusInternalServerError:
+		result = "error"
 	}
-	_ = s.adminAudit.Record(ctx, audit.AdminEvent{
+	// Keep the decision schema stable while recording request outcomes in the
+	// hash-chained target field.
+	target += " result=" + result + " status=" + strconv.Itoa(code)
+	if err := s.adminAudit.Record(context.WithoutCancel(ctx), audit.AdminEvent{
 		TokenID:  p.TokenID,
 		Role:     p.Role,
 		Action:   action,
 		Target:   target,
 		Decision: dec,
-	})
+	}); err != nil {
+		s.opts.Log.Error("admin audit record failed", "route", action, "token_id", p.TokenID,
+			"status", code, "error", s.opts.Redact(err.Error()))
+	}
 }
 
 func bearerToken(r *http.Request) string {
@@ -335,6 +364,10 @@ func decodeJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		var sizeErr *http.MaxBytesError
+		if errors.As(err, &sizeErr) {
+			return errStatus(http.StatusRequestEntityTooLarge, "request body too large")
+		}
 		return errStatus(http.StatusBadRequest, "invalid JSON: "+err.Error())
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
@@ -356,13 +389,15 @@ func classifyError(err error) (int, string) {
 		return ae.status, ae.msg
 	}
 	switch {
-	case errors.Is(err, core.ErrNotFound), errors.Is(err, assemble.ErrSubjectNotFound):
+	case errors.Is(err, engine.ErrKBUnavailable), errors.Is(err, brainclient.ErrUnavailable):
+		return http.StatusServiceUnavailable, "knowledge base backend unavailable"
+	case errors.Is(err, core.ErrNotFound), errors.Is(err, assemble.ErrSubjectNotFound), errors.Is(err, rag.ErrNotFound):
 		return http.StatusNotFound, "not found"
-	case errors.Is(err, core.ErrPermissionDenied), errors.Is(err, engine.ErrPausedByStudio):
+	case errors.Is(err, core.ErrPermissionDenied), errors.Is(err, engine.ErrPausedByStudio), errors.Is(err, rag.ErrForbidden):
 		return http.StatusForbidden, err.Error()
-	case errors.Is(err, core.ErrInvalidArgs), errors.Is(err, core.ErrInvalidIdentity), errors.Is(err, config.ErrInvalidID):
+	case errors.Is(err, core.ErrInvalidArgs), errors.Is(err, core.ErrInvalidIdentity), errors.Is(err, config.ErrInvalidID), errors.Is(err, rag.ErrInvalid), errors.Is(err, brainclient.ErrBadRequest):
 		return http.StatusBadRequest, err.Error()
-	case errors.Is(err, core.ErrConflict):
+	case errors.Is(err, core.ErrConflict), errors.Is(err, engine.ErrLifecycleBusy), errors.Is(err, store.ErrTenantBusy):
 		return http.StatusConflict, err.Error()
 	default:
 		return http.StatusInternalServerError, "internal error"

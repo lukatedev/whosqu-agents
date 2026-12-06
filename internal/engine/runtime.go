@@ -99,6 +99,7 @@ type runtime struct {
 	workCtx    context.Context
 	workCancel context.CancelFunc
 	wg         sync.WaitGroup
+	pumpOnce   sync.Once
 
 	wakeIn  chan struct{}
 	wakeOut chan struct{}
@@ -233,54 +234,50 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		gw = gwSvc
 	}
 
-	// Optional pluggable embedder (local brain Unix sock OR hosted via Gateway).
+	tenantLog := e.opts.Log.With("tenant", string(tid))
+	var brain *brainclient.UnixClient
+	if e.opts.Brain != nil {
+		brain, err = e.opts.Brain.Client(ctx, gw, nil)
+		if err != nil {
+			tenantLog.Warn("brain client unavailable", "error", e.redact(err))
+		}
+	}
+
+	// Optional pluggable embedder (local brain Unix socket or hosted Gateway).
 	var embedder ext.Embedder
 	if rtCfg.Embeddings.Model != "" && rtCfg.Embeddings.Dim > 0 {
 		kind := rtCfg.Embeddings.Kind
 		if kind == "" {
 			kind = "hosted"
 		}
-		var localClient *brainclient.UnixClient
-		if kind == "local" && e.opts.Brain != nil {
-			if c, err := e.opts.Brain.Client(ctx, gw, nil); err == nil {
-				localClient = c
-			}
-		}
-		if emb, err := brainclient.NewEmbedder(brainclient.EmbeddingConfig{
-			Kind:  kind,
-			Model: rtCfg.Embeddings.Model,
-			Dim:   rtCfg.Embeddings.Dim,
-		}, localClient, gw); err == nil {
-			embedder = emb
+		embedder, err = brainclient.NewEmbedder(brainclient.EmbeddingConfig{
+			Kind: kind, Model: rtCfg.Embeddings.Model, Dim: rtCfg.Embeddings.Dim,
+		}, brain, gw)
+		if err != nil {
+			tenantLog.Warn("embedder unavailable", "error", e.redact(err))
 		}
 	}
 
 	memDB, err := memory.New(memory.Config{
-		DB:       db,
-		Tenant:   tid,
-		Profiles: profiles,
-		Embedder: embedder,
-		Quota:    memoryQuotaAdapter{enf: planEnf},
+		DB: db, Tenant: tid, Profiles: profiles, Embedder: embedder,
+		Quota: memoryQuotaAdapter{enf: planEnf},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("engine: memory %s: %w", tid, err)
 	}
 
 	var ragDB *rag.DB
-	if e.opts.Brain != nil {
-		// Connect lazily through a brain proxy so RAG works when brain is available.
-		if bc, err := e.opts.Brain.Client(ctx, gw, nil); err == nil {
-			if rdb, err := rag.New(rag.Config{
-				DB:       db,
-				Tenant:   tid,
-				Dir:      dir,
-				Profiles: profiles,
-				Brain:    bc,
-				Embedder: embedder,
-			}); err == nil {
-				_ = rdb.SyncACL(ctx)
-				ragDB = rdb
-			}
+	if brain != nil {
+		rdb, err := rag.New(rag.Config{
+			DB: db, Tenant: tid, Dir: dir, Profiles: profiles, Brain: brain, Embedder: embedder,
+		})
+		if err == nil {
+			err = rdb.SyncACL(ctx)
+		}
+		if err != nil {
+			tenantLog.Warn("knowledge base unavailable", "error", e.redact(err))
+		} else {
+			ragDB = rdb
 		}
 	}
 
@@ -345,17 +342,18 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 
 	// Scheduler with mandatory CurrentTrust and OnExhausted -> outbox owner alert.
 	sched, err := scheduler.New(scheduler.Config{
-		DB:       db,
-		Tenant:   tid,
-		Timezone: tCfg.Tenant.Timezone,
-		Paused: func(ctx context.Context) bool {
-			ps, err := e.TenantPauseState(ctx, tid)
-			return err != nil || ps.Effective()
-		},
+		DB:           db,
+		Tenant:       tid,
+		Timezone:     tCfg.Tenant.Timezone,
+		Paused:       rt.isPaused,
 		CurrentTrust: rt.resolveCurrentTrust,
 		OnExhausted: func(ctx context.Context, job scheduler.Job, attempts int) {
-			_ = rt.SendAlert(ctx, fmt.Sprintf("job-exhausted:%s:%d", job.ID, attempts),
-				fmt.Sprintf("Scheduled job %s (%s) failed %d consecutive times for tenant %s", job.ID, job.Kind, attempts, tid))
+			rt.recordAudit(ctx, rt.systemIdentity(), "job_exhausted", core.Deny,
+				fmt.Sprintf("job %s (%s) exhausted after %d attempts", job.ID, job.Kind, attempts))
+			if err := rt.SendAlert(ctx, fmt.Sprintf("job-exhausted:%s:%d", job.ID, attempts),
+				fmt.Sprintf("Scheduled job %s (%s) failed %d consecutive times for tenant %s", job.ID, job.Kind, attempts, tid)); err != nil {
+				rt.log.Warn("job exhaustion alert incomplete", "job", job.ID)
+			}
 		},
 	})
 	if err != nil {
@@ -374,6 +372,8 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		}
 		if of, err := outbound.NewFiles(e.opts.Home, tid, rtCfg.Outbound.Files.Dirs, maxBytes, outGuard); err == nil {
 			outFiles = of
+		} else {
+			rt.log.Warn("outbound files unavailable", "error", e.redact(err))
 		}
 	}
 	var accounts []builtin.Account
@@ -449,7 +449,11 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		},
 		Limits: rtCfg.Subagent,
 	}); err == nil {
-		_ = reg.Register(del.Tool())
+		if err := reg.Register(del.Tool()); err != nil {
+			rt.log.Warn("delegate tool unavailable", "error", e.redact(err))
+		}
+	} else {
+		rt.log.Warn("subagent unavailable", "error", e.redact(err))
 	}
 
 	// Open operator-pinned MCP servers (under bubblewrap for stdio).
@@ -469,13 +473,17 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		} else {
 			rt.mcpMgr = mgr
 			for _, tl := range mgr.Tools() {
-				_ = reg.Register(tl)
+				if err := reg.Register(tl); err != nil {
+					rt.log.Warn("MCP tool registration failed", "error", e.redact(err))
+				}
 			}
 		}
 	}
 	// Register extra tools from extensions.
 	for _, tl := range e.opts.ExtraTools {
-		_ = reg.Register(tl)
+		if err := reg.Register(tl); err != nil {
+			rt.log.Warn("extension tool registration failed", "error", e.redact(err))
+		}
 	}
 	rt.registry = reg
 
@@ -531,7 +539,9 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		}
 		if h, err := agentjob.Handler(ajCfg); err == nil {
 			sched.Register(scheduler.KindAgentPrompt, h)
-			_ = agentjob.Sync(ctx, sched, ajCfg)
+			if err := agentjob.Sync(ctx, sched, ajCfg); err != nil {
+				rt.log.Warn("agent job sync failed", "error", e.redact(err))
+			}
 		}
 	}
 
@@ -556,6 +566,8 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		Log: rt.log,
 	}); err == nil {
 		rt.mediaProc = mp
+	} else {
+		rt.log.Warn("inbound media processor unavailable", "error", e.redact(err))
 	}
 
 	// Budget Sweep at startup (charged expired open reservations).
@@ -563,23 +575,31 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		rt.log.Warn("startup budget sweep had errors", "error", e.redact(err))
 	}
 
-	// Start background pumps.
+	// This slot owns the tenant queues. Recover abandoned claims before
+	// starting any pumps, including when a new runtime replaces one on reload.
+	if err := errors.Join(rt.inbox.Recover(ctx), rt.outbox.Recover(ctx), rt.outbox.RecoverAlerts(ctx)); err != nil {
+		rt.log.Error("tenant queue recovery failed", "error", e.redact(err))
+		return nil, fmt.Errorf("engine: recover queues for %s: %w", tid, err)
+	}
+
 	rt.workCtx, rt.workCancel = context.WithCancel(e.base)
 	rt.pumpCtx, rt.pumpCancel = context.WithCancel(e.base)
 
-	rt.wg.Add(4)
-	go func() { defer rt.wg.Done(); rt.dispatchLoop() }()
-	go func() { defer rt.wg.Done(); rt.outboxLoop() }()
-	go func() {
-		defer rt.wg.Done()
-		rt.scheduler.Run(rt.pumpCtx, func(err error) {
-			rt.log.Warn("scheduler tick error", "error", e.redact(err))
-		})
-	}()
-	go func() { defer rt.wg.Done(); rt.maintenanceLoop() }()
-
 	ok = true
 	return rt, nil
+}
+
+func (rt *runtime) start() {
+	rt.pumpOnce.Do(func() {
+		rt.wg.Go(rt.dispatchLoop)
+		rt.wg.Go(rt.outboxLoop)
+		rt.wg.Go(func() {
+			rt.scheduler.Run(rt.pumpCtx, func(err error) {
+				rt.log.Warn("scheduler tick error", "error", rt.e.redact(err))
+			})
+		})
+		rt.wg.Go(rt.maintenanceLoop)
+	})
 }
 
 func (rt *runtime) close(grace time.Duration) {
@@ -617,7 +637,10 @@ func (rt *runtime) maintenanceLoop() {
 	}
 	backfillTick := time.NewTicker(backfillInterval)
 	defer backfillTick.Stop()
-	lastPurge := time.Now()
+	var lastPurge time.Time
+	if rt.purgeAudit(rt.pumpCtx) {
+		lastPurge = rt.now()
+	}
 
 	for {
 		select {
@@ -627,25 +650,36 @@ func (rt *runtime) maintenanceLoop() {
 			if _, err := rt.budget.Sweep(rt.pumpCtx); err != nil && rt.pumpCtx.Err() == nil {
 				rt.log.Warn("periodic budget sweep failed", "error", rt.e.redact(err))
 			}
-			if time.Since(lastPurge) >= 24*time.Hour {
-				lastPurge = time.Now()
-				_, _ = rt.audit.Purge(rt.pumpCtx, lastPurge.AddDate(0, 0, -rt.rtCfg.Memory.AuditDays))
+			if rt.now().Sub(lastPurge) >= 24*time.Hour && rt.purgeAudit(rt.pumpCtx) {
+				lastPurge = rt.now()
 			}
 		case <-backfillTick.C:
 			if rt.embedder != nil && !rt.isPaused(rt.pumpCtx) {
-				for pid, pc := range rt.tCfg.Profiles {
+				for _, pc := range rt.tCfg.Profiles {
 					if pc.Profile.Kind == core.ProfileOwner || len(rt.tCfg.Profiles) == 1 {
 						id, err := core.NewIdentity(rt.tenant, pc.Profile, "job:backfill", core.TrustOwner, core.OriginJob, "", "")
 						if err == nil {
-							_, _ = rt.memory.Backfill(rt.pumpCtx, id)
+							_, err = rt.memory.Backfill(rt.pumpCtx, id)
 						}
-						_ = pid
+						if err != nil && rt.pumpCtx.Err() == nil {
+							rt.log.Warn("memory backfill failed", "error", rt.e.redact(err))
+						}
 						break
 					}
 				}
 			}
 		}
 	}
+}
+
+func (rt *runtime) purgeAudit(ctx context.Context) bool {
+	deleted, err := rt.audit.Purge(ctx, rt.now().AddDate(0, 0, -rt.rtCfg.Memory.AuditDays))
+	if err != nil {
+		rt.log.Warn("audit retention purge failed", "error", rt.e.redact(err))
+		return false
+	}
+	rt.log.Debug("audit retention purge complete", "deleted", deleted)
+	return true
 }
 
 func (rt *runtime) resolveCurrentTrust(ctx context.Context, profile core.ProfileID, principal core.PrincipalID) (core.Trust, error) {
@@ -684,15 +718,17 @@ func (rt *runtime) runReminderJob(ctx context.Context, id core.Identity, job sch
 	var p struct {
 		Message string `json:"message"`
 	}
-	_ = json.Unmarshal(job.Payload, &p)
+	if err := json.Unmarshal(job.Payload, &p); err != nil {
+		return fmt.Errorf("%w: invalid reminder payload: %w", scheduler.ErrPermanent, err)
+	}
 	if strings.TrimSpace(p.Message) == "" {
-		return nil
+		return fmt.Errorf("%w: empty reminder message", scheduler.ErrPermanent)
 	}
 	var ch, acct, chatID string
 	err := rt.db.QueryRowContext(ctx, `SELECT channel, account, chat_id FROM conversations WHERE id = ? AND profile_id = ?`,
 		string(id.Conversation), string(id.Profile)).Scan(&ch, &acct, &chatID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return fmt.Errorf("%w: reminder conversation missing", scheduler.ErrPermanent)
 	}
 	if err != nil {
 		return err
@@ -741,6 +777,9 @@ func (rt *runtime) lookupVerifiedPhone(ctx context.Context, p core.PrincipalID) 
 
 func (rt *runtime) isPaused(ctx context.Context) bool {
 	ps, err := rt.e.TenantPauseState(ctx, rt.tenant)
+	if err != nil && ctx.Err() == nil {
+		rt.log.Warn("tenant pause check failed", "error", rt.e.redact(err))
+	}
 	return err != nil || ps.Effective()
 }
 
@@ -748,12 +787,14 @@ func (rt *runtime) recordAudit(ctx context.Context, id core.Identity, stage stri
 	if id.Tenant == "" {
 		id.Tenant = rt.tenant
 	}
-	_ = rt.audit.Record(ctx, audit.Event{
+	if err := rt.audit.Record(ctx, audit.Event{
 		Identity: id,
 		Stage:    stage,
 		Decision: decision,
 		Reason:   reason,
-	})
+	}); err != nil {
+		rt.log.Error("audit record failed", "stage", stage, "error", rt.e.redact(err))
+	}
 }
 
 // ensureContactAuditSalt ensures every contact has a 16-byte random
@@ -900,8 +941,10 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 		return err
 	}
 	if started {
-		_ = e.rt.SendAlert(ctx, fmt.Sprintf("handoff:%s", id.Conversation),
-			fmt.Sprintf("Escalamiento en %s (%s): %s — %s", e.rt.tenant, id.Profile, reason, summary))
+		if err := e.rt.SendAlert(ctx, fmt.Sprintf("handoff:%s", id.Conversation),
+			fmt.Sprintf("Escalamiento en %s (%s): %s — %s", e.rt.tenant, id.Profile, reason, summary)); err != nil {
+			e.rt.log.Warn("handoff alert incomplete", "conversation", id.Conversation)
+		}
 	}
 	return nil
 }

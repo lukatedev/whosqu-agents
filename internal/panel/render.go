@@ -16,6 +16,7 @@ type agentCard struct {
 }
 
 type dashboardData struct {
+	CanOnboard   bool
 	Brand        string
 	Accent       string
 	CSRF         string
@@ -25,13 +26,14 @@ type dashboardData struct {
 }
 
 type agentViewData struct {
-	Brand    string
-	Accent   string
-	CSRF     string
-	AgentID  string
-	Business config.Business
-	Tones    []string
-	Notice   string
+	Studio, CanOnboard bool
+	Brand              string
+	Accent             string
+	CSRF               string
+	AgentID            string
+	Business           config.Business
+	Tones              []string
+	Notice             string
 }
 
 type loginData struct {
@@ -49,12 +51,12 @@ body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-
 header { background: var(--card); border-bottom: 1px solid var(--border); padding: .85rem 1rem; }
 .bar { max-width: 1200px; margin: 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
 .brand { font-weight: 700; font-size: 1.1rem; color: var(--accent); text-decoration: none; }
-nav { display: flex; align-items: center; gap: .75rem; }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 main { max-width: 1200px; margin: 1.25rem auto; padding: 0 1rem 2rem; }
 .grid { display: grid; grid-template-columns: 1fr; gap: 1rem; }
 @media (min-width: 760px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (min-width: 1120px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.15rem; }
+.card { min-width: 0; overflow-wrap: anywhere; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.15rem; }
 h1 { font-size: 1.4rem; margin: 0 0 1rem; }
 h2 { font-size: 1.1rem; margin: 0 0 .5rem; }
 label { display: block; font-weight: 600; margin: .75rem 0 .25rem; }
@@ -68,6 +70,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .alert { padding: .75rem 1rem; border-radius: 8px; margin-bottom: 1rem; background: #fdecec; color: var(--danger); border: 1px solid #f5c2c0; }
 .ok { background: #e8f2ee; color: var(--accent); border-color: #b7d7cb; }
 .muted { color: var(--muted); font-size: .92rem; }
+.narrow { max-width: 40rem; }
+.check { display: flex; align-items: center; gap: .5rem; min-height: 44px; }
+.check input { width: 1.25rem; height: 1.25rem; min-height: 0; }
+.log-list { display: grid; gap: .75rem; list-style: none; padding: 0; }
+
 `
 
 var (
@@ -104,6 +111,7 @@ var (
 </div></header>
 <main id="main">
   <h1>Agents</h1>
+  {{if .CanOnboard}}<p><a class="btn" href="/panel/onboarding">Add agent</a></p>{{end}}
   {{if not .Agents}}<p class="muted">No agents configured.</p>{{end}}
   <div class="grid">
   {{range .Agents}}
@@ -126,7 +134,17 @@ var (
 </div></header>
 <main id="main" style="max-width:780px">
   <h1>Agent: {{.AgentID}}</h1>
-  {{if .Notice}}<p class="alert ok" role="status">Updated ({{.Notice}}).</p>{{end}}
+  {{if .Studio}}
+  <nav class="actions" aria-label="Agent operations">
+    <a class="btn secondary" href="/panel/agents/{{.AgentID}}/contacts">Contacts</a>
+    <a class="btn secondary" href="/panel/agents/{{.AgentID}}/keys">Provider keys</a>
+    <a class="btn secondary" href="/panel/agents/{{.AgentID}}/approvals">Approvals</a>
+    <a class="btn secondary" href="/panel/agents/{{.AgentID}}/logs">Logs</a>
+    {{if .CanOnboard}}<a class="btn secondary" href="/panel/agents/{{.AgentID}}/onboarding">Onboarding</a>{{end}}
+  </nav>
+  {{end}}
+  {{if eq .Notice "reload-required"}}<p class="alert" role="status">Profile saved. The engine could not reload it.</p>
+  {{else if .Notice}}<p class="alert ok" role="status">Updated ({{.Notice}}).</p>{{end}}
   <section class="card" style="margin-bottom:1rem">
     <h2>Service control</h2>
     <div class="actions">

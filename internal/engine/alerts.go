@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -16,6 +17,7 @@ func (rt *runtime) SendAlert(ctx context.Context, keySuffix, text string) error 
 		return nil
 	}
 	id := rt.systemIdentity()
+	var failures []error
 	for i, d := range rt.rtCfg.Alerts.Destinations {
 		key := fmt.Sprintf("%s%s:%d", outbox.AlertPrefix, keySuffix, i)
 		msg := core.OutboundMessage{
@@ -27,10 +29,11 @@ func (rt *runtime) SendAlert(ctx context.Context, keySuffix, text string) error 
 			Text:           text,
 		}
 		if err := rt.send(ctx, id, msg); err != nil {
-			return err
+			rt.log.Warn("owner alert enqueue failed", "outbox_key", key, "error", rt.e.redact(err))
+			failures = append(failures, fmt.Errorf("alert destination %d: %w", i, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // AlertTest queues a synthetic owner alert for operational verification.

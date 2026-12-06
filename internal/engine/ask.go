@@ -85,12 +85,22 @@ func (e *Engine) AskOwner(ctx context.Context, tenant core.TenantID, question st
 	if _, err := rt.db.ExecContext(ctx, `INSERT INTO agent_state (key, value) VALUES (?, '')`, questionKey+code); err != nil {
 		return "", err
 	}
+	finish := func(sendErr error) (string, error) {
+		if sendErr == nil {
+			return code, nil
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, err := rt.db.ExecContext(cleanup, `DELETE FROM agent_state WHERE key IN (?, ?)`,
+			questionKey+code, pollStatePrefix+askKeyPrefix+code)
+		return "", errors.Join(sendErr, err)
+	}
 	d := rt.rtCfg.Alerts.Destinations[0]
 	key := askKeyPrefix + code
 	id := rt.systemIdentity()
 	if len(options) > 0 && pollChannel(d.Channel) {
 		qText := fmt.Sprintf("[%s] %s", code, question)
-		return code, rt.askOwnerPoll(ctx, id, d.Channel, d.Account, d.Chat, key, qText, options, rt.now().Add(pollTTL))
+		return finish(rt.askOwnerPoll(ctx, id, d.Channel, d.Account, d.Chat, key, qText, options, rt.now().Add(pollTTL)))
 	}
 	text := fmt.Sprintf("Pregunta [%s]\n\n%s\n\nResponda: #%s su respuesta", code, question, code)
 	if len(options) > 0 {
@@ -102,14 +112,14 @@ func (e *Engine) AskOwner(ctx context.Context, tenant core.TenantID, question st
 		fmt.Fprintf(&b, "\nResponda: #%s su respuesta", code)
 		text = b.String()
 	}
-	return code, rt.send(ctx, id, core.OutboundMessage{
+	return finish(rt.send(ctx, id, core.OutboundMessage{
 		TenantID:       tenant,
 		IdempotencyKey: key,
 		Channel:        d.Channel,
 		Account:        d.Account,
 		ChatID:         d.Chat,
 		Text:           text,
-	})
+	}))
 }
 
 // OwnerSendSpool is the confined directory under agents/<tenant>/owner-send.

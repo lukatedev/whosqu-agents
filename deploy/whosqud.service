@@ -10,6 +10,7 @@ Group=whosqu
 UMask=0077
 Environment=GOMEMLIMIT=256MiB
 Environment=WHOSQU_HOME=/var/lib/whosqu-agents
+Environment=WHOSQU_BRAIN_DIR=/opt/whosqu-agents/brain
 Environment=WHOSQU_ADMIN_ADDR=127.0.0.1:7878
 LoadCredential=whosqu-master-key:/etc/whosqu-agents/master.key
 ExecStart=/usr/local/bin/whosqu run --admin ${WHOSQU_ADMIN_ADDR}

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,7 +23,9 @@ var version = "dev"
 
 var errUsage = errors.New("invalid command; run \"whosqu help\"")
 
-const usageText = `usage: whosqu [--home DIR] <command>
+const usageText = `usage: whosqu [--home DIR] [--admin LOOPBACK_URL] <command>
+
+Admin API commands use WHOSQU_ADMIN_TOKEN. The default URL is http://127.0.0.1:7878.
 
   run [--admin ADDR|off] [--panel ADDR|off] [--allow-channel-errors]
                                    start the engine, loopback admin API, and panel
@@ -67,6 +70,7 @@ func execute(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	global := flag.NewFlagSet("whosqu", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
 	global.StringVar(&homeDir, "home", "", "")
+	adminURL := global.String("admin", "http://127.0.0.1:7878", "")
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(out, usageText)
@@ -111,7 +115,7 @@ func execute(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 		return err
 	}
 
-	cli := &cliApp{home: home, in: in, out: out}
+	cli := &cliApp{home: home, in: in, out: out, adminURL: *adminURL, adminToken: os.Getenv("WHOSQU_ADMIN_TOKEN")}
 	switch args[0] {
 	case "run":
 		return cli.cmdRun(ctx, args[1:])
@@ -151,15 +155,22 @@ func execute(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 		return cli.cmdAsk(ctx, args[1:])
 	case "status":
 		return cli.cmdStatus(ctx)
+	case "logs", "usage", "report":
+		return cli.cmdAdminView(ctx, args[0], args[1:])
+	case "approve":
+		return cli.cmdApprove(ctx, args[1:])
 	default:
 		return errUsage
 	}
 }
 
 type cliApp struct {
-	home config.Home
-	in   io.Reader
-	out  io.Writer
+	home        config.Home
+	in          io.Reader
+	out         io.Writer
+	adminURL    string
+	adminToken  string
+	adminClient *http.Client
 }
 
 func (c *cliApp) cmdRun(ctx context.Context, args []string) error {

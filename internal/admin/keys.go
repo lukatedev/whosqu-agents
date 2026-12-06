@@ -40,6 +40,9 @@ func (s *Server) handleListKeys(r *http.Request) (any, error) {
 // can never pollute global or cross-tenant redaction state!).
 func (s *Server) handlePutKey(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
+	if s.opts.KeyVerifier == nil {
+		return nil, errStatus(http.StatusNotImplemented, "key verification unavailable")
+	}
 	if !core.ValidTenantID(tid) {
 		return nil, core.ErrNotFound
 	}
@@ -63,12 +66,8 @@ func (s *Server) handlePutKey(r *http.Request) (any, error) {
 	}
 
 	// Verify BEFORE taking any per-tenant lock and BEFORE storing in the vault!
-	if s.opts.KeyVerifier != nil {
-		if err := s.opts.KeyVerifier(r.Context(), provider, key); err != nil {
-			// Ephemeral request-scoped redaction: never echo the submitted key.
-			msg := strings.ReplaceAll(err.Error(), key, "[REDACTED]")
-			return nil, errStatus(http.StatusBadGateway, "key verification failed: "+msg)
-		}
+	if err := s.opts.KeyVerifier(r.Context(), provider, key); err != nil {
+		return nil, errStatus(http.StatusBadGateway, "provider could not verify key")
 	}
 
 	unlock, err := s.lockTenant(tid)
@@ -84,6 +83,9 @@ func (s *Server) handlePutKey(r *http.Request) (any, error) {
 
 func (s *Server) handleVerifyKey(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
+	if s.opts.KeyVerifier == nil {
+		return nil, errStatus(http.StatusNotImplemented, "key verification unavailable")
+	}
 	if s.opts.Vaults == nil {
 		return nil, errStatus(http.StatusServiceUnavailable, "vault unavailable")
 	}
@@ -97,11 +99,8 @@ func (s *Server) handleVerifyKey(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, core.ErrNotFound
 	}
-	if s.opts.KeyVerifier != nil {
-		if err := s.opts.KeyVerifier(r.Context(), provider, val); err != nil {
-			msg := strings.ReplaceAll(err.Error(), val, "[REDACTED]")
-			return nil, errStatus(http.StatusBadGateway, "verification failed: "+msg)
-		}
+	if err := s.opts.KeyVerifier(r.Context(), provider, val); err != nil {
+		return nil, errStatus(http.StatusBadGateway, "provider could not verify key")
 	}
 	return map[string]any{"provider": provider, "verified": true}, nil
 }

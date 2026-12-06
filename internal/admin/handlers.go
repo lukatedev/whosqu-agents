@@ -85,8 +85,11 @@ func (s *Server) handlePutBusiness(r *http.Request) (any, error) {
 	if err := writeTenantFileAtomic(s.opts.Home, tid, "business.json", data); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
+	if message := s.reloadSaved(r, tid); message != "" {
+		return struct {
+			config.Business
+			ReloadError string `json:"reload_error"`
+		}{biz, message}, nil
 	}
 	return biz, nil
 }
@@ -104,7 +107,7 @@ func (s *Server) handleLogs(r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer rel()
-	rows, err := db.QueryContext(r.Context(), `SELECT id, at, profile_id, principal_hmac, stage, model, tool, decision, reason, error
+	rows, err := db.QueryContext(r.Context(), `SELECT id, at, profile_id, COALESCE(principal_hmac, ''), stage, COALESCE(model, ''), COALESCE(tool, ''), decision, COALESCE(reason, ''), COALESCE(error, '')
 		FROM audit_log ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -259,8 +262,11 @@ func (s *Server) handlePutBudget(r *http.Request) (any, error) {
 	if err := saveRuntimeYAML(s.opts.Home, tid, rc); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
+	if message := s.reloadSaved(r, tid); message != "" {
+		return struct {
+			engine.BudgetSpec
+			ReloadError string `json:"reload_error"`
+		}{rc.Budget, message}, nil
 	}
 	return rc.Budget, nil
 }
@@ -385,95 +391,6 @@ func (s *Server) handleDecideApproval(r *http.Request) (any, error) {
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
 	return app, nil
-}
-
-func (s *Server) handleListKB(r *http.Request) (any, error) {
-	tid := core.TenantID(r.PathValue("agent"))
-	db, rel, err := s.openTenantDB(r.Context(), tid)
-	if err != nil {
-		return nil, err
-	}
-	defer rel()
-	rows, err := db.QueryContext(r.Context(), `SELECT d.id, c.name, d.title, d.status, d.updated_at
-		FROM kb_documents d JOIN kb_collections c ON c.id = d.collection_id ORDER BY d.updated_at DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	type doc struct {
-		ID         string `json:"id"`
-		Collection string `json:"collection"`
-		Title      string `json:"title"`
-		Status     string `json:"status"`
-		UpdatedAt  int64  `json:"updated_at"`
-	}
-	out := []doc{}
-	for rows.Next() {
-		var d doc
-		if err := rows.Scan(&d.ID, &d.Collection, &d.Title, &d.Status, &d.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return map[string]any{"documents": out}, rows.Err()
-}
-
-func (s *Server) handleIngestKB(r *http.Request) (any, error) {
-	return map[string]any{"status": "queued", "ai_eval_required": true}, nil
-}
-
-// handleUploadKB writes a validated file into agents/<tenant>/inbox/<collection>/
-// and keeps AI-assisted ingestion semantics (a document whose generated tests
-// fail remains status="draft").
-func (s *Server) handleUploadKB(r *http.Request) (any, error) {
-	tid := core.TenantID(r.PathValue("agent"))
-	unlock, err := s.lockTenant(tid)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	var body struct {
-		Collection string `json:"collection"`
-		Filename   string `json:"filename"`
-		Content    string `json:"content"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		return nil, err
-	}
-	if !config.ValidID(body.Collection) || body.Filename == "" || strings.Contains(body.Filename, "/") || strings.Contains(body.Filename, "..") {
-		return nil, errStatus(http.StatusBadRequest, "invalid collection or filename")
-	}
-	rel := "inbox/" + body.Collection + "/" + body.Filename
-	root, err := s.opts.Home.OpenTenantRoot(tid)
-	if err != nil {
-		return nil, core.ErrNotFound
-	}
-	_ = root.Mkdir("inbox", 0o700)
-	_ = root.Mkdir("inbox/"+body.Collection, 0o700)
-	root.Close()
-	if err := writeTenantFileAtomic(s.opts.Home, tid, rel, []byte(body.Content)); err != nil {
-		return nil, err
-	}
-	return map[string]any{"status": "draft", "path": rel, "ai_eval_required": true}, nil
-}
-
-func (s *Server) handleDeleteKB(r *http.Request) (any, error) {
-	tid := core.TenantID(r.PathValue("agent"))
-	docID := r.PathValue("document")
-	db, rel, err := s.openTenantDB(r.Context(), tid)
-	if err != nil {
-		return nil, err
-	}
-	defer rel()
-	res, err := db.ExecContext(r.Context(), `DELETE FROM kb_documents WHERE id = ?`, docID)
-	if err != nil {
-		return nil, err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return nil, core.ErrNotFound
-	}
-	return map[string]bool{"deleted": true}, nil
 }
 
 func (s *Server) handleListConversations(r *http.Request) (any, error) {

@@ -1,7 +1,9 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -33,7 +35,11 @@ func (s *Server) handleStatus(r *http.Request) (any, error) {
 		}
 		rep.Tenants = filtered
 	}
-	return rep, nil
+	return struct {
+		engine.HealthReport
+		Role  string `json:"role"`
+		Scope string `json:"scope"`
+	}{rep, p.Role, p.Scope}, nil
 }
 
 func (s *Server) handleGlobalPause(r *http.Request) (any, error) {
@@ -68,11 +74,13 @@ func (s *Server) handleListAgents(r *http.Request) (any, error) {
 		Plan     string `json:"plan"`
 		Paused   bool   `json:"paused"`
 		Profiles int    `json:"profiles"`
+		Error    string `json:"error,omitempty"`
 	}
 	out := make([]agentSummary, 0, len(ids))
 	for _, id := range ids {
 		a, err := s.opts.Home.LoadAgent(id)
 		if err != nil {
+			out = append(out, agentSummary{ID: string(id), Error: "configuration could not be loaded"})
 			continue
 		}
 		paused := false
@@ -127,21 +135,18 @@ func (s *Server) handleCreateAgent(r *http.Request) (any, error) {
 	if _, err := s.opts.Home.LoadAgent(tid); err == nil {
 		return nil, errStatus(http.StatusConflict, "agent already exists")
 	}
-	if err := s.opts.Home.InitTenant(tid, "customer"); err != nil {
-		return nil, err
-	}
 	yamlDoc := fmt.Sprintf("name: %q\ntimezone: %q\nplan: %q\nprofiles:\n  customer:\n    kind: public\n",
 		body.Name, body.Timezone, body.Plan)
 	if _, err := config.ParseAgent(tid, []byte(yamlDoc)); err != nil {
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
+	if err := s.opts.Home.InitTenant(tid, "customer"); err != nil {
+		return nil, err
+	}
 	if err := writeTenantFileAtomic(s.opts.Home, tid, "agent.yaml", []byte(yamlDoc)); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
-	}
-	return map[string]any{"id": body.ID, "name": body.Name, "plan": body.Plan}, nil
+	return s.reloadAfterWrite(r, tid, map[string]any{"id": body.ID, "name": body.Name, "plan": body.Plan}), nil
 }
 
 // handleGetAgent returns ONLY a safe masked summary (never raw agent.yaml or
@@ -165,7 +170,10 @@ func (s *Server) handleGetAgent(r *http.Request) (any, error) {
 	}
 	var paused engine.PauseState
 	if s.opts.Engine != nil {
-		paused, _ = s.opts.Engine.TenantPauseState(r.Context(), tid)
+		paused, err = s.opts.Engine.TenantPauseState(r.Context(), tid)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return map[string]any{
 		"id":       string(a.Tenant.ID),
@@ -177,9 +185,9 @@ func (s *Server) handleGetAgent(r *http.Request) (any, error) {
 	}, nil
 }
 
-// handleDeleteAgent is studio-unscoped ONLY: revokes all tenant tokens, stops
-// the tenant runtime, deletes engine.db rows (tenants + support_requests), and
-// removes the tenant directory cleanly without leaking host paths in the response.
+// handleDeleteAgent stops the tenant before evicting its database and
+// removing tenant data. The staged directory remains available for a retry
+// if the filesystem removal fails after the database transaction commits.
 func (s *Server) handleDeleteAgent(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
 	unlock, err := s.lockTenant(tid)
@@ -192,25 +200,115 @@ func (s *Server) handleDeleteAgent(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, core.ErrNotFound
 	}
-	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
-		return nil, core.ErrNotFound
+	staged := filepath.Join(filepath.Dir(dir), ".deleting-"+string(tid))
+	_, err = os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(staged); errors.Is(err, fs.ErrNotExist) {
+			return nil, core.ErrNotFound
+		} else if err != nil {
+			return nil, err
+		}
+		if err := deleteTenantRows(r.Context(), s.engineDB, tid); err != nil {
+			return nil, err
+		}
+		if err := os.RemoveAll(staged); err != nil {
+			return nil, err
+		}
+		return map[string]any{"deleted": string(tid)}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() error {
+		if s.opts.Engine != nil {
+			release, err := s.opts.Engine.Store().ReserveTenantRemoval(tid)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
+		return finishTenantRemoval(r.Context(), s.engineDB, tid, dir, staged)
 	}
 	if s.opts.Engine != nil {
-		_ = s.opts.Engine.RemoveAgent(r.Context(), tid)
+		err = s.opts.Engine.RemoveAgent(r.Context(), tid, cleanup)
+	} else {
+		err = cleanup()
 	}
-	if err := RevokeTenantTokens(r.Context(), s.engineDB, tid); err != nil {
-		return nil, err
-	}
-	if _, err := s.engineDB.ExecContext(r.Context(), `DELETE FROM support_requests WHERE tenant_id = ?`, string(tid)); err != nil {
-		return nil, err
-	}
-	if _, err := s.engineDB.ExecContext(r.Context(), `DELETE FROM tenants WHERE id = ?`, string(tid)); err != nil {
-		return nil, err
-	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"deleted": string(tid)}, nil
+}
+
+func finishTenantRemoval(ctx context.Context, db *sql.DB, tid core.TenantID, dir, staged string) error {
+	if _, err := os.Lstat(staged); err == nil {
+		return core.ErrConflict
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(dir, staged); err != nil {
+		return err
+	}
+	if err := deleteTenantRows(ctx, db, tid); err != nil {
+		return errors.Join(err, os.Rename(staged, dir))
+	}
+	if err := os.RemoveAll(staged); err != nil {
+		return err
+	}
+	return nil
+}
+
+func deleteTenantRows(ctx context.Context, db *sql.DB, tenant core.TenantID) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_schema AS tbl
+		WHERE type = 'table' AND EXISTS (
+			SELECT 1 FROM pragma_table_info(tbl.name) WHERE name = 'tenant_id'
+		)`)
+	if err != nil {
+		return err
+	}
+	var tables []string
+	for rows.Next() {
+		var table string
+		if err := rows.Scan(&table); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		tables = append(tables, table)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, table := range tables {
+		identifier := `"` + strings.ReplaceAll(table, `"`, `""`) + `"`
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+identifier+" WHERE tenant_id = ?", tenant); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tenants WHERE id = ?`, tenant); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Server) reloadAfterWrite(r *http.Request, id core.TenantID, result map[string]any) map[string]any {
+	if message := s.reloadSaved(r, id); message != "" {
+		result["reload_error"] = message
+	}
+	return result
+}
+
+func (s *Server) reloadSaved(r *http.Request, id core.TenantID) string {
+	if s.opts.Engine != nil {
+		if err := s.opts.Engine.Reload(r.Context(), id); err != nil {
+			s.logFailure(r.Pattern, principalFrom(r), err)
+			return "Configuration saved. The engine could not reload it."
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleReloadAgent(r *http.Request) (any, error) {
@@ -279,10 +377,7 @@ func (s *Server) handlePutConfig(r *http.Request) (any, error) {
 	if err := writeTenantFileAtomic(s.opts.Home, tid, "agent.yaml", []byte(body.YAML)); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
-	}
-	return map[string]bool{"ok": true}, nil
+	return s.reloadAfterWrite(r, tid, map[string]any{"ok": true}), nil
 }
 
 func (s *Server) handleListProfiles(r *http.Request) (any, error) {
@@ -330,13 +425,21 @@ func (s *Server) handlePutProfile(r *http.Request) (any, error) {
 	if profs == nil {
 		profs = map[string]any{}
 	}
-	profs[pid] = map[string]any{
-		"kind":        body.Kind,
-		"tools":       body.Tools,
-		"collections": body.Collections,
-		"channels":    body.Channels,
-		"models":      body.Models,
+	profile, _ := profs[pid].(map[string]any)
+	if profile == nil {
+		profile = map[string]any{}
 	}
+	if body.Kind != "" {
+		profile["kind"] = body.Kind
+	}
+	for key, value := range map[string][]string{
+		"tools": body.Tools, "collections": body.Collections, "channels": body.Channels, "models": body.Models,
+	} {
+		if value != nil {
+			profile[key] = value
+		}
+	}
+	profs[pid] = profile
 	doc["profiles"] = profs
 	out, err := yaml.Marshal(doc)
 	if err != nil {
@@ -348,10 +451,7 @@ func (s *Server) handlePutProfile(r *http.Request) (any, error) {
 	if err := writeTenantFileAtomic(s.opts.Home, tid, "agent.yaml", out); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
-	}
-	return map[string]bool{"ok": true}, nil
+	return s.reloadAfterWrite(r, tid, map[string]any{"ok": true}), nil
 }
 
 func (s *Server) handleDeleteProfile(r *http.Request) (any, error) {
@@ -385,10 +485,7 @@ func (s *Server) handleDeleteProfile(r *http.Request) (any, error) {
 	if err := writeTenantFileAtomic(s.opts.Home, tid, "agent.yaml", out); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
-	}
-	return map[string]bool{"ok": true}, nil
+	return s.reloadAfterWrite(r, tid, map[string]any{"ok": true}), nil
 }
 
 func (s *Server) handleListRoutes(r *http.Request) (any, error) {
@@ -422,10 +519,7 @@ func (s *Server) handleAddRoute(r *http.Request) (any, error) {
 	if err := saveRuntimeYAML(s.opts.Home, tid, rc); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
-	}
-	return map[string]any{"routes": rc.Routes}, nil
+	return s.reloadAfterWrite(r, tid, map[string]any{"routes": rc.Routes}), nil
 }
 
 func (s *Server) handleDeleteRoute(r *http.Request) (any, error) {
@@ -450,10 +544,7 @@ func (s *Server) handleDeleteRoute(r *http.Request) (any, error) {
 	if err := saveRuntimeYAML(s.opts.Home, tid, rc); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
-	}
-	return map[string]any{"routes": rc.Routes}, nil
+	return s.reloadAfterWrite(r, tid, map[string]any{"routes": rc.Routes}), nil
 }
 
 func (s *Server) handleListChannels(r *http.Request) (any, error) {
@@ -510,10 +601,7 @@ func (s *Server) handlePutChannel(r *http.Request) (any, error) {
 	if err := saveRuntimeYAML(s.opts.Home, tid, rc); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
-	}
-	return map[string]bool{"ok": true}, nil
+	return s.reloadAfterWrite(r, tid, map[string]any{"ok": true}), nil
 }
 
 func (s *Server) handleDeleteChannel(r *http.Request) (any, error) {
@@ -539,10 +627,7 @@ func (s *Server) handleDeleteChannel(r *http.Request) (any, error) {
 	if err := saveRuntimeYAML(s.opts.Home, tid, rc); err != nil {
 		return nil, err
 	}
-	if s.opts.Engine != nil {
-		_ = s.opts.Engine.Reload(r.Context(), tid)
-	}
-	return map[string]bool{"ok": true}, nil
+	return s.reloadAfterWrite(r, tid, map[string]any{"ok": true}), nil
 }
 
 func saveRuntimeYAML(home config.Home, tid core.TenantID, rc engine.RuntimeConfig) error {

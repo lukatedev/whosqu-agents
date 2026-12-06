@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
+	"os"
 	"slices"
 	"time"
 
@@ -29,10 +31,12 @@ var ErrLifecycleBusy = errors.New("engine: lifecycle operation in progress")
 // func so atomic reload can preserve unchanged wa-bridge connections without
 // dropping them.
 type liveChannel struct {
-	spec   ChannelSpec
-	ch     ext.Channel
-	cancel context.CancelFunc
-	done   chan struct{}
+	spec           ChannelSpec
+	outboundChats  []string
+	consentVersion string
+	ch             ext.Channel
+	cancel         context.CancelFunc
+	done           chan struct{}
 }
 
 func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtCfg RuntimeConfig, preserve map[channelKey]*liveChannel) (map[channelKey]*liveChannel, map[channelKey]string, error) {
@@ -50,14 +54,7 @@ func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtC
 	}
 	// Prepare durable OutboxProgress & audit logger wrapper for channels.
 	progress := &lazyOutboxProgress{store: e.store}
-	var chanAudit audit.Logger
-	if db, rel, err := e.store.Tenant(ctx, tid); err == nil {
-		if al, aerr := audit.New(db, tid, e.tenantRedactor(tid)); aerr == nil {
-			chanAudit = &lazyAuditLogger{store: e.store, tenant: tid, redact: e.tenantRedactor(tid)}
-			_ = al
-		}
-		rel()
-	}
+	chanAudit := &lazyAuditLogger{store: e.store, tenant: tid, redact: e.tenantRedactor(tid)}
 	outGuard := channels.OutboundGuard{
 		Root:   dir,
 		Key:    e.handleKey,
@@ -71,7 +68,10 @@ func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtC
 		key := channelKey{tenant: tid, kind: spec.Type, account: spec.Account}
 		// Preserve unchanged live wa-bridge channels across atomic reload so the
 		// WhatsApp bridge connection is NEVER dropped on config reload!
-		if prev, ok := preserve[key]; ok && spec.Type == wabridge.Kind && channelSpecEqual(prev.spec, spec) {
+		chats := rtCfg.OutboundChats(spec)
+		slices.Sort(chats)
+		if prev, ok := preserve[key]; ok && spec.Type == wabridge.Kind && channelSpecEqual(prev.spec, spec) &&
+			prev.consentVersion == rtCfg.Consent.Version && slices.Equal(prev.outboundChats, chats) {
 			built[key] = prev
 			continue
 		}
@@ -83,7 +83,7 @@ func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtC
 			outGuard,
 			openDB,
 			chanAudit,
-			rtCfg.OutboundChats(spec),
+			chats,
 			e.opts.Log.With("tenant", string(tid), "channel", spec.Type),
 		)
 		optIn := assemble.ConsentOptIn{Tenant: tid, Version: rtCfg.Consent.Version}
@@ -106,13 +106,19 @@ func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtC
 			e.opts.Log.Error("channel unavailable", "tenant", string(tid), "channel", spec.Type, "error", failed[key])
 			continue
 		}
-		// Register wa-bridge SubjectHandler for Ley 1581 erasure.
-		if wb, ok := ch.(*wabridge.Channel); ok && e.subjects != nil {
-			e.subjects.Register(wb.Subject())
-		}
-		built[key] = &liveChannel{spec: spec, ch: ch}
+		built[key] = &liveChannel{spec: spec, ch: ch, outboundChats: chats, consentVersion: rtCfg.Consent.Version}
 	}
 	return built, failed, nil
+}
+
+func (e *Engine) registerBridgeSubjects(tid core.TenantID, channels map[channelKey]*liveChannel) {
+	var handlers []ext.SubjectHandler
+	for _, live := range channels {
+		if wb, ok := live.ch.(*wabridge.Channel); ok {
+			handlers = append(handlers, wb.Subject())
+		}
+	}
+	e.subjects.SetTenantHandlers(tid, handlers...)
 }
 
 func (e *Engine) channelFactories(deps channels.Deps, optIn assemble.ConsentOptIn) map[string]ext.ChannelFactory {
@@ -191,6 +197,10 @@ func (e *Engine) Reload(ctx context.Context, id core.TenantID) error {
 	if err != nil {
 		return err
 	}
+	if len(failed) > 0 {
+		closeNewChannels(built, existing)
+		return fmt.Errorf("engine: %d channel(s) failed to build on reload", len(failed))
+	}
 	if err := e.store.SyncTenant(ctx, tCfg.Tenant); err != nil {
 		closeNewChannels(built, existing)
 		return err
@@ -229,6 +239,14 @@ func (e *Engine) Reload(ctx context.Context, id core.TenantID) error {
 	}
 	e.agents[id] = newS
 	e.mapsMu.Unlock()
+	e.registerBridgeSubjects(id, built)
+	e.statusMu.Lock()
+	for k, ch := range existing {
+		if built[k] != ch {
+			delete(e.chanErr, k)
+		}
+	}
+	e.statusMu.Unlock()
 
 	// Start receivers for newly built channels if engine is running.
 	if e.isRunning() {
@@ -243,11 +261,10 @@ func (e *Engine) Reload(ctx context.Context, id core.TenantID) error {
 			wake(rt.wakeIn)
 			wake(rt.wakeOut)
 			rel()
+		} else {
+			e.opts.Log.Error("tenant reload warm-up failed", "tenant", string(id), "error", e.redact(err))
+			return err
 		}
-	}
-
-	if len(failed) > 0 {
-		return fmt.Errorf("engine: %d channel(s) failed to build on reload", len(failed))
 	}
 	return nil
 }
@@ -268,21 +285,45 @@ func (e *Engine) ReloadAll(ctx context.Context) error {
 }
 
 // RemoveAgent stops and unloads a tenant from the running engine (used by admin DELETE /agents/{agent}).
-func (e *Engine) RemoveAgent(ctx context.Context, id core.TenantID) error {
+func (e *Engine) RemoveAgent(ctx context.Context, id core.TenantID, cleanup ...func() error) error {
 	if !e.lifecycle.TryLock() {
 		return ErrLifecycleBusy
 	}
 	defer e.lifecycle.Unlock()
 
-	e.mapsMu.Lock()
+	e.mapsMu.RLock()
 	oldSlot := e.agents[id]
-	delete(e.agents, id)
-	var oldChans []*liveChannel
+	oldChans := map[channelKey]*liveChannel{}
 	for k, lc := range e.chans {
 		if k.tenant == id {
-			oldChans = append(oldChans, lc)
-			delete(e.chans, k)
+			oldChans[k] = lc
 		}
+	}
+	e.mapsMu.RUnlock()
+
+	if oldSlot != nil {
+		oldSlot.drainRuntime(e.opts.Grace)
+	}
+	for _, lc := range oldChans {
+		stopLiveChannel(lc)
+	}
+	for _, lc := range oldChans {
+		if wb, ok := lc.ch.(*wabridge.Channel); ok {
+			db, release, err := e.store.Tenant(ctx, id)
+			if err != nil {
+				return err
+			}
+			err = wb.ForgetTenant(ctx, id, db)
+			release()
+			if err != nil {
+				return fmt.Errorf("engine: forget bridge identities: %w", err)
+			}
+		}
+	}
+	e.mapsMu.Lock()
+	delete(e.agents, id)
+	for k := range oldChans {
+		delete(e.chans, k)
 	}
 	for k := range e.failed {
 		if k.tenant == id {
@@ -290,12 +331,18 @@ func (e *Engine) RemoveAgent(ctx context.Context, id core.TenantID) error {
 		}
 	}
 	e.mapsMu.Unlock()
-
-	for _, lc := range oldChans {
-		stopLiveChannel(lc)
+	e.statusMu.Lock()
+	for k := range e.chanErr {
+		if k.tenant == id {
+			delete(e.chanErr, k)
+		}
 	}
-	if oldSlot != nil {
-		oldSlot.drainRuntime(e.opts.Grace)
+	e.statusMu.Unlock()
+	e.subjects.SetTenantHandlers(id)
+	for _, fn := range cleanup {
+		if err := fn(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -398,12 +445,27 @@ func TenantIDs(home config.Home) ([]core.TenantID, error) {
 	if home == "" {
 		return nil, nil
 	}
-	entries, err := config.NewLoader(home)
-	if err != nil && entries == nil {
+	root, err := os.OpenRoot(string(home))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
-	snap := entries.Current()
-	ids := snap.TenantIDs()
-	slices.Sort(ids)
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), "agents")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ids []core.TenantID
+	for _, entry := range entries {
+		id := core.TenantID(entry.Name())
+		if entry.IsDir() && core.ValidTenantID(id) {
+			ids = append(ids, id)
+		}
+	}
 	return ids, nil
 }

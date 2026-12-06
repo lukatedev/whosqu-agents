@@ -147,6 +147,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /panel", s.handleDashboard)
 	s.mux.HandleFunc("GET /panel/", s.handleDashboard)
 	s.mux.HandleFunc("GET /panel/agents/{agent}", s.handleAgentView)
+	s.mux.HandleFunc("GET /panel/agents/{agent}/{screen}", s.operationsPage)
+	s.mux.HandleFunc("POST /panel/agents/{agent}/{screen}", s.operationsSubmit)
+	s.mux.HandleFunc("GET /panel/agents/{agent}/contacts/{contact}/export", s.contactDownload)
+	s.mux.HandleFunc("GET /panel/{screen}", s.operationsPage)
+	s.mux.HandleFunc("POST /panel/{screen}", s.operationsSubmit)
 	s.mux.HandleFunc("POST /panel/agents/{agent}/pause", s.handleAgentPause)
 	s.mux.HandleFunc("POST /panel/agents/{agent}/resume", s.handleAgentResume)
 	s.mux.HandleFunc("POST /panel/agents/{agent}/business", s.handleAgentBusiness)
@@ -190,20 +195,42 @@ func (s *Server) isSecureRequest(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	for _, pfx := range s.opts.TrustedProxies {
-		if pfx.Contains(addr) {
-			return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
-		}
-	}
-	return false
+	return s.trustedProxy(addr) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
 	}
-	return host
+	peer, err := netip.ParseAddr(host)
+	if err != nil || !s.trustedProxy(peer) {
+		return host
+	}
+	// A trusted proxy appends to the chain. Walk from the socket peer and
+	// stop at the first untrusted hop so an incoming header cannot pick the
+	// address that is rate limited.
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			break
+		}
+		peer = addr
+		if !s.trustedProxy(addr) {
+			break
+		}
+	}
+	return peer.String()
+}
+
+func (s *Server) trustedProxy(ip netip.Addr) bool {
+	for _, prefix := range s.opts.TrustedProxies {
+		if prefix.Contains(ip) || prefix.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) allowLoginAttempt(ip string) bool {
@@ -544,6 +571,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		CSRF:         se.csrf,
 		GlobalPaused: st.GlobalPaused,
 		SandboxOK:    st.SandboxOK,
+		CanOnboard:   se.role == "studio" && se.scope == "unscoped",
 		Agents:       rows,
 	})
 }
@@ -567,14 +595,22 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent not found", http.StatusNotFound)
 		return
 	}
+	if !panelAPIOK(w, code, nil) {
+		return
+	}
 	var biz config.Business
-	_ = json.Unmarshal(bizData, &biz)
+	if err := json.Unmarshal(bizData, &biz); err != nil {
+		http.Error(w, "Invalid business profile response.", http.StatusBadGateway)
+		return
+	}
 	s.renderAgent(w, agentViewData{
-		CSRF:     se.csrf,
-		AgentID:  agentID,
-		Business: biz,
-		Tones:    config.ValidTones(),
-		Notice:   r.URL.Query().Get("notice"),
+		CSRF:       se.csrf,
+		AgentID:    agentID,
+		Business:   biz,
+		Studio:     se.role == "studio",
+		CanOnboard: se.role == "studio" && se.scope == "unscoped",
+		Tones:      config.ValidTones(),
+		Notice:     r.URL.Query().Get("notice"),
 	})
 }
 
@@ -631,10 +667,17 @@ func (s *Server) handleAgentBusiness(w http.ResponseWriter, r *http.Request) {
 	if biz.Tone == "" {
 		biz.Tone = "formal"
 	}
-	code, _, err := s.callAdmin(r.Context(), se.token, http.MethodPut, "/v1/agents/"+agentID+"/business", biz)
+	code, data, err := s.callAdmin(r.Context(), se.token, http.MethodPut, "/v1/agents/"+agentID+"/business", biz)
 	if err != nil || code >= 400 {
 		http.Error(w, "failed to save business profile", http.StatusBadRequest)
 		return
 	}
-	http.Redirect(w, r, "/panel/agents/"+agentID+"?notice=saved", http.StatusSeeOther)
+	var result struct {
+		ReloadError string `json:"reload_error"`
+	}
+	notice := "saved"
+	if json.Unmarshal(data, &result) == nil && result.ReloadError != "" {
+		notice = "reload-required"
+	}
+	http.Redirect(w, r, "/panel/agents/"+agentID+"?notice="+notice, http.StatusSeeOther)
 }

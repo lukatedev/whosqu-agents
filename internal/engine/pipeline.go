@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -218,27 +219,33 @@ func (rt *runtime) dispatch(ctx context.Context) error {
 }
 
 func (rt *runtime) processItem(ctx context.Context, it bus.Item, itemIDs []string) {
-	if ctx.Err() != nil {
-		return
-	}
 	each := func(f func(string) error) {
 		for _, id := range itemIDs {
-			if err := f(id); err != nil && ctx.Err() == nil {
-				rt.log.Error("inbox state update failed", "error", rt.e.redact(err))
+			if err := f(id); err != nil {
+				rt.log.Error("inbox state update failed", "inbox_id", id, "error", rt.e.redact(err))
 			}
 		}
 	}
-	if rt.isPaused(ctx) {
-		each(func(id string) error { return rt.inbox.Release(ctx, id) })
+	release := func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		each(func(id string) error { return rt.inbox.Release(cleanup, id) })
+	}
+	if ctx.Err() != nil || rt.isPaused(ctx) {
+		release()
 		return
 	}
 	if blocked, err := rt.inbox.Blocked(ctx, it.ID); err != nil || blocked {
-		each(func(id string) error { return rt.inbox.Release(ctx, id) })
+		if err != nil {
+			rt.log.Warn("inbox block check failed", "inbox_id", it.ID, "error", rt.e.redact(err))
+		}
+		release()
 		return
 	}
 	retryLater, err := rt.handle(ctx, it)
 	switch {
 	case ctx.Err() != nil:
+		release()
 	case err == nil && !retryLater:
 		each(func(id string) error { return rt.inbox.Done(ctx, id) })
 	default:
@@ -311,11 +318,19 @@ func (rt *runtime) handle(ctx context.Context, it bus.Item) (retryLater bool, er
 		if key != "" && opt != "" {
 			if strings.HasPrefix(key, askKeyPrefix) {
 				code := strings.TrimPrefix(key, askKeyPrefix)
-				_, _ = rt.db.ExecContext(ctx, `UPDATE agent_state SET value = ? WHERE key = ? AND value = ''`, opt, questionKey+code)
+				if _, err := rt.db.ExecContext(ctx, `UPDATE agent_state SET value = ? WHERE key = ? AND value = ''`, opt, questionKey+code); err != nil {
+					return true, err
+				}
 			} else if strings.HasPrefix(key, approvalPollPrefix) {
 				aid := strings.TrimPrefix(key, approvalPollPrefix)
 				approve := strings.EqualFold(opt, "Ejecutar") || strings.EqualFold(opt, "Aprobar") || strings.EqualFold(opt, "Approve")
-				_, _ = rt.approvals.DecideOwner(ctx, aid, id.Principal, core.OriginDirect, approve)
+				if _, err := rt.approvals.DecideOwner(ctx, aid, id.Principal, core.OriginDirect, approve); err != nil {
+					if terminalApprovalError(err) {
+						rt.recordAudit(ctx, id, "approval", core.Deny, "owner poll decision rejected")
+						return false, nil
+					}
+					return true, err
+				}
 				wake(rt.wakeIn)
 			}
 		}
@@ -334,7 +349,8 @@ func (rt *runtime) handle(ctx context.Context, it bus.Item) (retryLater bool, er
 				rt.recordAudit(ctx, id, "approval", core.Deny, "group chat approval rejected")
 				return false, nil
 			}
-			if errors.Is(err, hitl.ErrNotFound) || errors.Is(err, hitl.ErrExpired) || errors.Is(err, hitl.ErrNotPending) || errors.Is(err, hitl.ErrNotApprover) {
+			if terminalApprovalError(err) {
+				rt.recordAudit(ctx, id, "approval", core.Deny, "approval decision rejected")
 				return false, nil
 			}
 			return true, err
@@ -361,30 +377,34 @@ func (rt *runtime) handle(ctx context.Context, it bus.Item) (retryLater bool, er
 	// 6. Public consent gate (Ley 1581) if configured.
 	if pc.Profile.Kind == core.ProfilePublic && rt.rtCfg.Consent.Enabled && rt.rtCfg.Consent.Version != "" {
 		c, err := rt.router.Consent(ctx, m.Principal)
-		if err == nil && c.Required(pc.Profile, rt.rtCfg.Consent.Version) {
-			if rt.matchesConsentAccept(msg.Text) {
-				if err := rt.router.RecordConsent(ctx, m.Principal, rt.rtCfg.Consent.Version, true); err != nil {
-					return true, err
-				}
-				_ = rt.send(ctx, id, core.OutboundMessage{
-					TenantID:       rt.tenant,
-					IdempotencyKey: "consent-ok:" + it.ID,
-					Channel:        msg.Channel,
-					Account:        msg.Account,
-					ChatID:         msg.ChatID,
-					Text:           "Gracias. ¿En qué podemos ayudarte?",
-				})
-				return false, nil
+		if err != nil {
+			return true, err
+		}
+		if c.Required(pc.Profile, rt.rtCfg.Consent.Version) {
+			accept := rt.matchesConsentAccept(msg.Text)
+			key := "consent-ask:" + it.ID
+			text := rt.consentNotice()
+			if accept {
+				key = "consent-ok:" + it.ID
+				text = "Gracias. ¿En qué podemos ayudarte?"
 			}
-			notice := rt.consentNotice()
-			_ = rt.send(ctx, id, core.OutboundMessage{
+			// Queue the acknowledgment before recording acceptance so a
+			// failed enqueue leaves the incoming acceptance retryable.
+			if err := rt.send(ctx, id, core.OutboundMessage{
 				TenantID:       rt.tenant,
-				IdempotencyKey: "consent-ask:" + it.ID,
+				IdempotencyKey: key,
 				Channel:        msg.Channel,
 				Account:        msg.Account,
 				ChatID:         msg.ChatID,
-				Text:           notice,
-			})
+				Text:           text,
+			}); err != nil {
+				return true, err
+			}
+			if accept {
+				if err := rt.router.RecordConsent(ctx, m.Principal, rt.rtCfg.Consent.Version, true); err != nil {
+					return true, err
+				}
+			}
 			return false, nil
 		}
 	}
@@ -399,8 +419,8 @@ func (rt *runtime) handle(ctx context.Context, it bus.Item) (retryLater bool, er
 	} else if active {
 		// Record user message into transcript but do not run the model while a human owns the chat.
 		id.Conversation = convID
-		_ = rt.ctxMgr.Append(ctx, id, userMessageFromInbound(msg, id.Trust), id.Trust == core.TrustUntrusted)
-		return false, nil
+		err := rt.ctxMgr.Append(ctx, id, userMessageFromInbound(msg, id.Trust), id.Trust == core.TrustUntrusted)
+		return err != nil, err
 	}
 
 	// 8. Open turn, append user message, and run loop.
@@ -432,6 +452,19 @@ func (rt *runtime) handle(ctx context.Context, it bus.Item) (retryLater bool, er
 	return rt.runTurn(ctx, id, pc.Profile, msg, turn.ID)
 }
 
+func terminalApprovalError(err error) bool {
+	return errors.Is(err, hitl.ErrNotFound) || errors.Is(err, hitl.ErrExpired) ||
+		errors.Is(err, hitl.ErrNotPending) || errors.Is(err, hitl.ErrNotApprover)
+}
+
+func (rt *runtime) setTurnState(ctx context.Context, id core.TurnID, state session.State, note string) error {
+	if err := rt.sessions.SetState(ctx, id, state, rt.e.tenantRedactor(rt.tenant)(note)); err != nil {
+		rt.log.Error("turn state update failed", "turn", id, "state", state, "error", rt.e.redact(err))
+		return err
+	}
+	return nil
+}
+
 func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Profile, msg core.InboundMessage, turnID core.TurnID) (bool, error) {
 	ctx = context.WithValue(ctx, runtimeContextKey{}, rt.e)
 	res, err := rt.loop.Run(ctx, loop.Turn{
@@ -443,13 +476,17 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 	})
 	var susp *loop.SuspendedError
 	if errors.As(err, &susp) {
-		_ = rt.sessions.SetState(ctx, turnID, session.WaitingApproval, susp.ApprovalID)
+		if err := rt.setTurnState(ctx, turnID, session.WaitingApproval, susp.ApprovalID); err != nil {
+			return true, err
+		}
 		rt.notifyApprovalPending(ctx, id, msg, susp.ApprovalID)
 		return false, nil
 	}
 	if err != nil {
-		_ = rt.sessions.SetState(ctx, turnID, session.Failed, err.Error())
-		return true, err
+		if ctx.Err() != nil {
+			return true, err
+		}
+		return true, errors.Join(err, rt.setTurnState(ctx, turnID, session.Failed, err.Error()))
 	}
 
 	replyText := extractAssistantText(res.Reply)
@@ -462,9 +499,9 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 			}
 			next, rerr := rh(ctx, id, replyText)
 			if rerr != nil {
-				rt.recordAudit(ctx, id, "reply_hook", core.Deny, rerr.Error())
-				_ = rt.sessions.SetState(ctx, turnID, session.Failed, "reply hook failed: "+rerr.Error())
-				return false, fmt.Errorf("engine: reply hook failed closed: %w", rerr)
+				rt.recordAudit(ctx, id, "reply_hook", core.Deny, rt.e.tenantRedactor(rt.tenant)(rerr.Error()))
+				stateErr := rt.setTurnState(ctx, turnID, session.Failed, "reply hook failed: "+rerr.Error())
+				return false, errors.Join(fmt.Errorf("engine: reply hook failed closed: %w", rerr), stateErr)
 			}
 			replyText = next
 		}
@@ -479,18 +516,17 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 				Text:           replyText,
 			}
 			if err := rt.send(ctx, id, outMsg); err != nil {
-				_ = rt.sessions.SetState(ctx, turnID, session.Failed, err.Error())
-				return false, err
+				return false, errors.Join(err, rt.setTurnState(ctx, turnID, session.Failed, err.Error()))
 			}
 		}
 	}
-	_ = rt.sessions.SetState(ctx, turnID, session.Done, "")
-	return false, nil
+	return false, rt.setTurnState(ctx, turnID, session.Done, "")
 }
 
 func (rt *runtime) notifyApprovalPending(ctx context.Context, id core.Identity, msg core.InboundMessage, approvalID string) {
 	pending, err := rt.approvals.Pending(ctx)
 	if err != nil {
+		rt.log.Error("approval notification lookup failed", "approval", approvalID, "error", rt.e.redact(err))
 		return
 	}
 	idx := slices.IndexFunc(pending, func(a hitl.Approval) bool { return a.ID == approvalID })
@@ -501,18 +537,22 @@ func (rt *runtime) notifyApprovalPending(ctx context.Context, id core.Identity, 
 	prompt := hitl.FormatPrompt(a)
 	// Send approval prompt to owner alert destinations if configured, else to direct chat.
 	if rt.rtCfg.Alerts != nil && len(rt.rtCfg.Alerts.Destinations) > 0 {
-		_ = rt.SendAlert(ctx, "approval:"+a.ID, prompt)
+		if err := rt.SendAlert(ctx, "approval:"+a.ID, prompt); err != nil {
+			rt.log.Warn("approval alert incomplete", "approval", approvalID)
+		}
 		return
 	}
 	if msg.GroupID == "" && msg.Channel != "" && msg.ChatID != "" {
-		_ = rt.send(ctx, id, core.OutboundMessage{
+		if err := rt.send(ctx, id, core.OutboundMessage{
 			TenantID:       rt.tenant,
 			IdempotencyKey: "approval-prompt:" + a.ID,
 			Channel:        msg.Channel,
 			Account:        msg.Account,
 			ChatID:         msg.ChatID,
 			Text:           prompt,
-		})
+		}); err != nil {
+			rt.log.Warn("approval notification enqueue failed", "approval", approvalID, "error", rt.e.redact(err))
+		}
 	}
 }
 
@@ -522,24 +562,45 @@ func (rt *runtime) resumeWaiting(ctx context.Context) error {
 		return err
 	}
 	for _, t := range waiting {
-		// Check if the approval for this turn has been decided.
+		fail := func(reason string) {
+			rt.log.Warn("approval turn cannot resume", "turn", t.ID, "reason", reason)
+			_ = rt.setTurnState(ctx, t.ID, session.Failed, reason)
+		}
+		warn := func(reason string, err error) {
+			rt.log.Warn("approval turn delayed", "turn", t.ID, "reason", reason, "error", rt.e.redact(err))
+		}
 		var state string
 		err := rt.db.QueryRowContext(ctx, `SELECT state FROM approvals WHERE turn_id = ? ORDER BY created_at DESC LIMIT 1`, string(t.ID)).Scan(&state)
-		if err != nil || state == "pending" {
+		if errors.Is(err, sql.ErrNoRows) {
+			fail("approval missing")
+			continue
+		}
+		if err != nil {
+			warn("approval lookup failed", err)
+			continue
+		}
+		if state == "pending" {
 			continue
 		}
 		var ch, acct, chatID, groupID, profileID, principalID string
 		err = rt.db.QueryRowContext(ctx, `SELECT channel, account, chat_id, group_id, profile_id, principal_id FROM conversations WHERE id = ?`,
 			string(t.Conversation)).Scan(&ch, &acct, &chatID, &groupID, &profileID, &principalID)
+		if errors.Is(err, sql.ErrNoRows) {
+			fail("conversation missing")
+			continue
+		}
 		if err != nil {
+			warn("conversation lookup failed", err)
 			continue
 		}
 		pc, ok := rt.tCfg.Profiles[core.ProfileID(profileID)]
 		if !ok {
+			fail("profile removed")
 			continue
 		}
 		trust, err := rt.resolveCurrentTrust(ctx, pc.Profile.ID, core.PrincipalID(principalID))
 		if err != nil {
+			warn("trust lookup failed", err)
 			continue
 		}
 		origin := core.OriginDirect
@@ -548,11 +609,14 @@ func (rt *runtime) resumeWaiting(ctx context.Context) error {
 		}
 		id, err := core.NewIdentity(rt.tenant, pc.Profile, core.PrincipalID(principalID), trust, origin, t.Conversation, t.ID)
 		if err != nil {
+			fail("invalid conversation identity")
 			continue
 		}
 		msg := core.InboundMessage{Channel: ch, Account: acct, ChatID: chatID, GroupID: groupID}
 		rt.submit(chatKey(msg), "resume:"+string(t.ID), func() {
-			_, _ = rt.runTurn(rt.workCtx, id, pc.Profile, msg, t.ID)
+			if _, err := rt.runTurn(rt.workCtx, id, pc.Profile, msg, t.ID); err != nil {
+				warn("resumed turn failed", err)
+			}
 		})
 	}
 	return nil
@@ -575,47 +639,113 @@ func (rt *runtime) outboxLoop() {
 	}
 }
 
+const (
+	outboxLease       = 2 * time.Minute
+	outboxSendTimeout = 20 * time.Second
+	// Channel multipart progress starts at zero. This reserved index records
+	// the platform ID after the whole message has been sent.
+	outboxDeliveryPiece = 1<<31 - 1
+)
+
 func (rt *runtime) flushOutbox(ctx context.Context) {
-	deliver := func(items []outbox.Item) {
-		for _, it := range items {
+	drain := func(claim func(context.Context, int, time.Duration) ([]outbox.Item, error), alert bool) {
+		for range 20 {
 			if ctx.Err() != nil {
 				return
 			}
-			ch := rt.e.channel(channelKey{tenant: rt.tenant, kind: it.Message.Channel, account: it.Message.Account})
-			if ch == nil {
-				var retryAt time.Time
-				if it.Attempts < outbox.MaxClaimAttempts {
-					retryAt = rt.now().Add(rt.backoff(it.Attempts))
-				}
-				_ = rt.outbox.Fail(ctx, it.ID, "channel unavailable", retryAt)
-				continue
-			}
-			// Always attach the outbox ID for durable multi-piece resume.
-			sendCtx := channels.WithOutboxID(ctx, it.ID)
-			platID, err := ch.Send(sendCtx, it.Message)
+			// Claim one item at a time so queued items do not age in a
+			// batch behind a slow send.
+			deadline := time.Now().Add(outboxLease)
+			items, err := claim(ctx, 1, outboxLease)
 			if err != nil {
-				var retryAt time.Time
-				if !errors.Is(err, channels.ErrPermanent) && it.Attempts < outbox.MaxClaimAttempts {
-					retryAt = rt.now().Add(rt.backoff(it.Attempts))
-				}
-				_ = rt.outbox.Fail(ctx, it.ID, rt.e.redact(err), retryAt)
-				continue
+				rt.log.Warn("outbox claim failed", "alert", alert, "error", rt.e.redact(err))
+				return
 			}
-			_ = rt.outbox.Sent(ctx, it.ID, platID)
-			if it.Message.Poll != nil && platID != "" {
-				rt.bindPollPlatformID(ctx, it.Message.IdempotencyKey, platID)
+			if len(items) == 0 {
+				return
 			}
+			rt.deliverOutboxItem(ctx, items[0], deadline, alert)
 		}
 	}
-	// Alerts are delivered even while paused.
-	if alerts, err := rt.outbox.ClaimAlerts(ctx, 20, 2*time.Minute); err == nil && len(alerts) > 0 {
-		deliver(alerts)
-	}
+	drain(rt.outbox.ClaimAlerts, true)
 	if !rt.isPaused(ctx) {
-		if msgs, err := rt.outbox.ClaimMessages(ctx, 20, 2*time.Minute); err == nil && len(msgs) > 0 {
-			deliver(msgs)
+		drain(rt.outbox.ClaimMessages, false)
+	}
+}
+
+func (rt *runtime) deliverOutboxItem(ctx context.Context, it outbox.Item, deadline time.Time, alert bool) {
+	deadline = deadline.Add(-5 * time.Second)
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
+		return
+	}
+	platformID, delivered, err := rt.outbox.Done(ctx, rt.tenant, it.ID, outboxDeliveryPiece)
+	if err != nil {
+		rt.failOutboxItem(ctx, it, alert, err)
+		return
+	}
+	if !delivered {
+		ch := rt.e.channel(channelKey{tenant: rt.tenant, kind: it.Message.Channel, account: it.Message.Account})
+		if ch == nil {
+			rt.failOutboxItem(ctx, it, alert, errors.New("channel unavailable"))
+			return
+		}
+		sendCtx, cancel := context.WithDeadline(channels.WithOutboxID(ctx, it.ID),
+			minTime(deadline, time.Now().Add(outboxSendTimeout)))
+		if sendCtx.Err() == nil {
+			platformID, err = ch.Send(sendCtx, it.Message)
+		} else {
+			err = sendCtx.Err()
+		}
+		cancel()
+		if err != nil {
+			rt.failOutboxItem(ctx, it, alert, err)
+			return
 		}
 	}
+
+	// The platform has accepted the message. Finish saving the delivery even
+	// if the pump was stopped for reload while Send was returning.
+	finalizeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), minTime(deadline, time.Now().Add(5*time.Second)))
+	defer cancel()
+	if !delivered && platformID != "" {
+		if err := rt.outbox.Mark(finalizeCtx, rt.tenant, it.ID, outboxDeliveryPiece, platformID); err != nil {
+			rt.log.Error("outbox delivery progress write failed", "outbox_id", it.ID, "error", rt.e.redact(err))
+		}
+	}
+	if it.Message.Poll != nil {
+		if err := rt.bindPollPlatformID(finalizeCtx, it.Message.IdempotencyKey, platformID); err != nil {
+			rt.log.Error("outbox poll binding failed", "outbox_id", it.ID, "error", rt.e.redact(err))
+			rt.failOutboxItem(finalizeCtx, it, alert, err)
+			return
+		}
+	}
+	if err := rt.outbox.Sent(finalizeCtx, it.ID, platformID); err != nil {
+		rt.log.Error("outbox sent state write failed", "outbox_id", it.ID, "error", rt.e.redact(err))
+	}
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func (rt *runtime) failOutboxItem(ctx context.Context, it outbox.Item, alert bool, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	var retryAt time.Time
+	if !errors.Is(err, channels.ErrPermanent) && it.Attempts < outbox.MaxClaimAttempts {
+		retryAt = rt.now().Add(rt.backoff(it.Attempts))
+	}
+	reason := rt.e.redact(err)
+	if failErr := rt.outbox.Fail(ctx, it.ID, reason, retryAt); failErr != nil {
+		rt.log.Error("outbox failure state write failed", "outbox_id", it.ID, "error", rt.e.redact(failErr))
+	} else if alert && retryAt.IsZero() {
+		rt.log.Error("owner alert dead-lettered", "outbox_id", it.ID, "error", reason)
+	}
+	rt.log.Warn("outbox delivery failed", "outbox_id", it.ID, "alert", alert, "error", reason)
 }
 
 func (rt *runtime) matchesConsentAccept(text string) bool {

@@ -20,6 +20,9 @@ import (
 // ErrClosed is returned by a closed store.
 var ErrClosed = errors.New("store: closed")
 
+// ErrTenantBusy means the tenant DB is in use or reserved for deletion.
+var ErrTenantBusy = errors.New("store: tenant busy")
+
 // DefaultMaxOpen is the number of tenant databases kept open.
 const DefaultMaxOpen = 16
 
@@ -32,6 +35,7 @@ type LRU struct {
 
 	mu      sync.Mutex
 	tenants map[core.TenantID]*handle
+	blocked map[core.TenantID]bool
 	idle    *list.List // unreferenced handles, most recently used first
 	closed  bool
 }
@@ -60,7 +64,7 @@ func NewLRU(ctx context.Context, home config.Home, maxOpen int) (*LRU, error) {
 		return nil, err
 	}
 	return &LRU{home: home, engine: engine, max: maxOpen,
-		tenants: map[core.TenantID]*handle{}, idle: list.New()}, nil
+		tenants: map[core.TenantID]*handle{}, blocked: map[core.TenantID]bool{}, idle: list.New()}, nil
 }
 
 // Engine returns engine.db.
@@ -76,6 +80,10 @@ func (l *LRU) Tenant(ctx context.Context, id core.TenantID) (*sql.DB, func(), er
 	if l.closed {
 		l.mu.Unlock()
 		return nil, nil, ErrClosed
+	}
+	if l.blocked[id] {
+		l.mu.Unlock()
+		return nil, nil, ErrTenantBusy
 	}
 	h := l.tenants[id]
 	opener := h == nil
@@ -188,6 +196,47 @@ func (l *LRU) release(h *handle) {
 	}
 	l.mu.Unlock()
 	closeEvicted(evicted)
+}
+
+// ReserveTenantRemoval evicts the tenant handle and blocks any new borrows
+// until release. A referenced or still-opening database is left untouched.
+func (l *LRU) ReserveTenantRemoval(id core.TenantID) (func(), error) {
+	l.mu.Lock()
+	if l.closed || l.blocked[id] {
+		l.mu.Unlock()
+		return nil, ErrTenantBusy
+	}
+	h := l.tenants[id]
+	if h != nil {
+		select {
+		case <-h.ready:
+		default:
+			l.mu.Unlock()
+			return nil, ErrTenantBusy
+		}
+		if h.refs != 0 || h.elem == nil {
+			l.mu.Unlock()
+			return nil, ErrTenantBusy
+		}
+	}
+	l.blocked[id] = true
+	if h != nil {
+		l.idle.Remove(h.elem)
+		delete(l.tenants, id)
+	}
+	l.mu.Unlock()
+	release := func() {
+		l.mu.Lock()
+		delete(l.blocked, id)
+		l.mu.Unlock()
+	}
+	if h != nil {
+		if err := h.db.Close(); err != nil {
+			release()
+			return nil, err
+		}
+	}
+	return release, nil
 }
 
 // SyncTenant records a tenant in the engine.db registry.

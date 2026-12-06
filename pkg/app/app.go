@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -230,7 +231,10 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 	}
 
 	tmplReg := templates.NewRegistry(assemble.CompiledToolCatalog{Extra: extraToolNames}, tmplSources...)
-	_, _ = tmplReg.Reload(ctx)
+	if _, err := tmplReg.Reload(ctx); err != nil {
+		b.log.Error("template startup failed", "error", err)
+		return nil, fmt.Errorf("app: load templates: %w", err)
+	}
 
 	brainSup, err := assemble.NewBrainSupervisor(assemble.BrainConfig{
 		Home: home,
@@ -268,10 +272,13 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 	}
 
 	admSrv, err := admin.New(admin.Options{
-		Home:   home,
-		Engine: eng,
-		Vaults: vaults,
-		Plans:  plans,
+		Home:        home,
+		Engine:      eng,
+		Vaults:      vaults,
+		Plans:       plans,
+		KeyVerifier: admin.ProviderKeyVerifier(),
+		Redact:      eng.Redact,
+		Log:         b.log,
 	})
 	if err != nil {
 		_ = eng.Close()
@@ -320,72 +327,72 @@ func (i *Instance) Vaults() *secrets.Vaults          { return i.vaults }
 
 // Run starts the engine and optional loopback Admin API / Panel HTTP servers
 // until ctx is cancelled, then performs graceful shutdown.
-func (i *Instance) Run(ctx context.Context) error {
+func (i *Instance) Run(ctx context.Context) (err error) {
+	defer func() { err = errors.Join(err, i.Close()) }()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type endpoint struct {
+		name     string
+		server   *http.Server
+		listener net.Listener
+	}
+	var endpoints []endpoint
+	for _, cfg := range []struct {
+		name, address string
+		handler       http.Handler
+	}{
+		{"admin", i.adminAddr, i.adminSrv},
+		{"panel", i.panelAddr, i.panelSrv},
+	} {
+		if cfg.address == "" || cfg.address == "off" {
+			continue
+		}
+		listener, err := admin.ListenLoopback(cfg.address)
+		if err != nil {
+			return fmt.Errorf("app: listen for %s: %w", cfg.name, err)
+		}
+		defer listener.Close()
+		endpoints = append(endpoints, endpoint{
+			name:     cfg.name,
+			listener: listener,
+			server: &http.Server{
+				Handler:           cfg.handler,
+				ReadHeaderTimeout: 5 * time.Second,
+				ReadTimeout:       30 * time.Second,
+				IdleTimeout:       60 * time.Second,
+			},
+		})
+	}
+
 	var wg sync.WaitGroup
-	errCh := make(chan error, 3)
-
-	if i.adminAddr != "" && i.adminAddr != "off" {
-		ln, err := admin.ListenLoopback(i.adminAddr)
-		if err != nil {
-			return err
-		}
-		srv := &http.Server{
-			Handler:           i.adminSrv,
-			ReadHeaderTimeout: 5 * time.Second,
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-ctx.Done()
-			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = srv.Shutdown(sctx)
-		}()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
+	errs := make(chan error, len(endpoints))
+	for _, ep := range endpoints {
+		wg.Go(func() {
+			if err := ep.server.Serve(ep.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				i.log.Error("HTTP server stopped", "server", ep.name, "error", err)
+				errs <- fmt.Errorf("app: serve %s: %w", ep.name, err)
+				cancel()
 			}
-		}()
+		})
 	}
 
-	if i.panelAddr != "" && i.panelAddr != "off" {
-		ln, err := admin.ListenLoopback(i.panelAddr)
-		if err != nil {
-			return err
+	runErr := i.engine.Run(ctx)
+	cancel()
+	var shutdownErrs []error
+	shutdownCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	for _, ep := range endpoints {
+		if err := ep.server.Shutdown(shutdownCtx); err != nil {
+			shutdownErrs = append(shutdownErrs, fmt.Errorf("app: shut down %s: %w", ep.name, errors.Join(err, ep.server.Close())))
 		}
-		srv := &http.Server{
-			Handler:           i.panelSrv,
-			ReadHeaderTimeout: 5 * time.Second,
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-ctx.Done()
-			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = srv.Shutdown(sctx)
-		}()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
-			}
-		}()
 	}
-
-	engErr := i.engine.Run(ctx)
 	wg.Wait()
-	_ = i.Close()
-
-	select {
-	case err := <-errCh:
-		return errors.Join(engErr, err)
-	default:
-		return engErr
+	close(errs)
+	for err := range errs {
+		shutdownErrs = append(shutdownErrs, err)
 	}
+	return errors.Join(runErr, errors.Join(shutdownErrs...))
 }
 
 // Close releases engine, brain supervisor, and store resources.

@@ -40,12 +40,13 @@ type SubjectRegistry struct {
 	home     config.Home
 	engineDB *sql.DB
 
-	mu        sync.Mutex
-	extra     []ext.SubjectHandler
-	locks     map[string]*sync.Mutex // per-(tenant, principal) erasure lock
-	locksMu   sync.Mutex
-	outDirs   func(core.TenantID) ([]string, []core.ProfileID)
-	mergedKey string
+	mu          sync.Mutex
+	extra       []ext.SubjectHandler
+	tenantExtra map[core.TenantID]map[string]ext.SubjectHandler
+	locks       map[string]*sync.Mutex // per-(tenant, principal) erasure lock
+	locksMu     sync.Mutex
+	outDirs     func(core.TenantID) ([]string, []core.ProfileID)
+	mergedKey   string
 }
 
 // NewSubjectRegistry constructs the unified Ley 1581 SubjectRegistry.
@@ -53,12 +54,13 @@ type SubjectRegistry struct {
 // <outbound>/<SenderDir> files are also removed on erasure.
 func NewSubjectRegistry(home config.Home, engineDB *sql.DB, outDirs func(core.TenantID) ([]string, []core.ProfileID), extra ...ext.SubjectHandler) *SubjectRegistry {
 	return &SubjectRegistry{
-		home:      home,
-		engineDB:  engineDB,
-		extra:     slices.Clone(extra),
-		locks:     map[string]*sync.Mutex{},
-		outDirs:   outDirs,
-		mergedKey: "merged-from:",
+		home:        home,
+		engineDB:    engineDB,
+		extra:       slices.Clone(extra),
+		tenantExtra: map[core.TenantID]map[string]ext.SubjectHandler{},
+		locks:       map[string]*sync.Mutex{},
+		outDirs:     outDirs,
+		mergedKey:   "merged-from:",
 	}
 }
 
@@ -70,6 +72,21 @@ func (r *SubjectRegistry) Register(h ext.SubjectHandler) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.extra = append(r.extra, h)
+}
+
+// SetTenantHandlers atomically replaces the channel handlers for one tenant.
+func (r *SubjectRegistry) SetTenantHandlers(tenant core.TenantID, handlers ...ext.SubjectHandler) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(handlers) == 0 {
+		delete(r.tenantExtra, tenant)
+		return
+	}
+	byName := make(map[string]ext.SubjectHandler, len(handlers))
+	for _, h := range handlers {
+		byName[h.Name()] = h
+	}
+	r.tenantExtra[tenant] = byName
 }
 
 func (r *SubjectRegistry) lockContact(tenant core.TenantID, p core.PrincipalID) func() {
@@ -187,6 +204,9 @@ func (r *SubjectRegistry) migrateInboundFiles(tenant core.TenantID, from, to cor
 func (r *SubjectRegistry) handlers(tenant core.TenantID) []ext.SubjectHandler {
 	r.mu.Lock()
 	extra := slices.Clone(r.extra)
+	for _, handler := range r.tenantExtra[tenant] {
+		extra = append(extra, handler)
+	}
 	r.mu.Unlock()
 
 	// Order matters:

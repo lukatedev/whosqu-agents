@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,7 +43,7 @@ func (c *cliApp) cmdHealth(ctx context.Context, args []string) error {
 	}
 	brain, _ := assemble.NewBrainSupervisor(assemble.BrainConfig{Home: c.home})
 	if brain != nil {
-		rep["brain_running"] = brain.Running()
+		rep["brain_running"] = brain.SocketReachable()
 	}
 	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
 	if err == nil {
@@ -125,6 +127,21 @@ func (c *cliApp) cmdAgent(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintln(c.out, "ok")
 		return nil
+	case "reload", "delete":
+		if len(args) < 2 {
+			return errUsage
+		}
+		path, err := agentAPI(args[1])
+		if err != nil {
+			return err
+		}
+		if args[0] == "reload" && len(args) == 2 {
+			return c.adminRequest(ctx, http.MethodPost, path+"/reload", nil)
+		}
+		if args[0] == "delete" && len(args) == 3 && args[2] == "--yes" {
+			return c.adminRequest(ctx, http.MethodDelete, path, nil)
+		}
+		return fmt.Errorf("%w: agent delete AGENT --yes", errUsage)
 	case "pause", "resume":
 		if len(args) < 2 {
 			return errUsage
@@ -143,6 +160,9 @@ func (c *cliApp) cmdAgent(ctx context.Context, args []string) error {
 func (c *cliApp) cmdToken(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return errUsage
+	}
+	if args[0] == "create" && len(args) < 2 {
+		return fmt.Errorf("%w: token create NAME [--role studio|lead|client] [--agent ID]", errUsage)
 	}
 	if err := c.home.Init(); err != nil {
 		return err
@@ -246,7 +266,13 @@ func (c *cliApp) cmdKB(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	switch args[0] {
+	case "add", "ingest", "delete":
+		return c.cmdKBChange(ctx, args)
+
 	case "list":
+		if c.adminToken != "" {
+			return c.cmdKBChange(ctx, args)
+		}
 		tid := core.TenantID(args[1])
 		dbPath, err := c.home.TenantDB(tid)
 		if err != nil {
@@ -293,6 +319,9 @@ func (c *cliApp) cmdMemory(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	switch args[0] {
+	case "search", "pending", "decide", "delete", "undo":
+		return c.cmdMemoryOperate(ctx, args)
+
 	case "reindex":
 		fs := flag.NewFlagSet("memory reindex", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -358,6 +387,9 @@ func (c *cliApp) cmdContact(ctx context.Context, args []string) error {
 	if len(args) < 2 {
 		return errUsage
 	}
+	if args[0] == "list" || args[0] == "correct" {
+		return c.cmdContactAdmin(ctx, args)
+	}
 	tid := core.TenantID(args[1])
 	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
 	if err != nil {
@@ -414,40 +446,59 @@ func (c *cliApp) cmdPrivacy(ctx context.Context, args []string) error {
 	}
 	defer st.Close()
 	reg := assemble.NewSubjectRegistry(c.home, st.Engine(), nil)
-	for _, e := range entries {
-		if e.Kind != ledger.Erase {
-			continue
-		}
-		db, rel, err := st.Tenant(ctx, e.Tenant)
-		if err != nil {
-			continue
-		}
-		rows, qerr := db.QueryContext(ctx, `SELECT id FROM contacts`)
-		if qerr == nil {
-			var ids []core.PrincipalID
-			for rows.Next() {
-				var cid string
-				if rows.Scan(&cid) == nil {
-					ids = append(ids, core.PrincipalID(cid))
-				}
-			}
-			rows.Close()
-			for _, p := range ids {
-				cids, _ := ledger.Identities(ctx, db, p)
-				if e.Matches(p, cids) {
-					_ = reg.Erase(ctx, e.Tenant, db, p)
-				}
+	var failures []error
+	for _, entry := range entries {
+		if entry.Kind == ledger.Erase {
+			if err := applyErasure(ctx, st, reg, entry); err != nil {
+				failures = append(failures, fmt.Errorf("privacy apply for %s: %w", entry.Tenant, err))
 			}
 		}
-		rel()
 	}
-	_ = os.Remove(filepath.Join(string(c.home), ledger.Pending))
+	if err := errors.Join(failures...); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(string(c.home), ledger.Pending)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("clear restore pending marker: %w", err)
+	}
 	fmt.Fprintf(c.out, "applied %d privacy ledger entries\n", len(entries))
 	return nil
 }
 
-func (c *cliApp) cmdHandoff(_ context.Context, _ []string) error {
-	return errors.New("handoff CLI requires running admin API; use admin endpoint /v1/agents/{agent}/handoffs")
+func applyErasure(ctx context.Context, st *store.LRU, reg *assemble.SubjectRegistry, entry ledger.Entry) error {
+	db, release, err := st.Tenant(ctx, entry.Tenant)
+	if err != nil {
+		return err
+	}
+	defer release()
+	rows, err := db.QueryContext(ctx, `SELECT id FROM contacts`)
+	if err != nil {
+		return err
+	}
+	var contacts []core.PrincipalID
+	for rows.Next() {
+		var id core.PrincipalID
+		if err := rows.Scan(&id); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		contacts = append(contacts, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	var failures []error
+	for _, contact := range contacts {
+		ids, err := ledger.Identities(ctx, db, contact)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		if entry.Matches(contact, ids) {
+			if err := reg.Erase(ctx, entry.Tenant, db, contact); err != nil {
+				failures = append(failures, err)
+			}
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func (c *cliApp) cmdTemplate(ctx context.Context, args []string) error {
@@ -455,6 +506,9 @@ func (c *cliApp) cmdTemplate(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	switch args[0] {
+	case "send":
+		return c.cmdTemplateSend(ctx, args)
+
 	case "list":
 		sources := []templates.FSSource{{FS: community.FS, Root: ".", Label: "community"}}
 		reg := templates.NewRegistry(assemble.CompiledToolCatalog{}, &sources[0])
@@ -499,8 +553,11 @@ func (c *cliApp) cmdFleet(ctx context.Context, args []string) error {
 	suiteDir := fs.String("suite", "testdata/fleet", "")
 	budgetUSD := fs.Float64("budget", 0, "")
 	asJSON := fs.Bool("json", false, "")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 {
 		return errUsage
+	}
+	if math.IsNaN(*budgetUSD) || math.IsInf(*budgetUSD, 0) || *budgetUSD < 0 || *budgetUSD >= float64(math.MaxInt64)/1_000_000 {
+		return errors.New("fleet budget must be a nonnegative dollar amount")
 	}
 	suite, err := fleet.LoadSuite(*suiteDir)
 	if err != nil {
@@ -510,7 +567,17 @@ func (c *cliApp) cmdFleet(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	targets, _, err := fleet.Discover(c.home, ids, *only, suite, *suiteDir)
+	targets, excluded, err := fleet.Discover(c.home, ids, *only, suite, *suiteDir)
+	var invalid int
+	for _, skip := range excluded {
+		fmt.Fprintf(c.out, "skipped %s: %s\n", skip.Tenant, skip.Reason)
+		if skip.Failed {
+			invalid++
+		}
+	}
+	if invalid > 0 {
+		err = errors.Join(err, fmt.Errorf("fleet: %d tenant configurations failed to load", invalid))
+	}
 	if err != nil {
 		return err
 	}
@@ -529,7 +596,9 @@ func (c *cliApp) cmdFleet(ctx context.Context, args []string) error {
 		Nonce:          fmt.Sprintf("%d", time.Now().Unix()),
 	})
 	if *asJSON {
-		_ = json.NewEncoder(c.out).Encode(outcomes)
+		if err := json.NewEncoder(c.out).Encode(outcomes); err != nil {
+			return err
+		}
 	} else {
 		fmt.Fprint(c.out, fleet.Table(outcomes))
 	}
@@ -547,14 +616,11 @@ type engineFleetAsker struct {
 
 func (a *engineFleetAsker) Ask(ctx context.Context, t fleet.Target, c fleet.Case, sender string) (fleet.Reply, error) {
 	res, err := a.eng.Ask(ctx, t.Tenant, t.Profile, sender, c.Ask)
-	if err != nil {
-		return fleet.Reply{}, err
+	tools := make([]fleet.ToolCall, 0, len(res.ToolResults))
+	for _, tool := range res.ToolResults {
+		tools = append(tools, fleet.ToolCall{Name: tool.Name, Result: tool.Content, IsError: tool.IsError})
 	}
-	tools := make([]fleet.ToolCall, len(res.ToolCalls))
-	for i, name := range res.ToolCalls {
-		tools[i] = fleet.ToolCall{Name: name}
-	}
-	return fleet.Reply{Text: res.Reply, Tools: tools}, nil
+	return fleet.Reply{Text: res.Reply, Tools: tools, CostMicroUSD: res.CostMicroUSD}, err
 }
 
 func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
@@ -591,7 +657,24 @@ func (c *cliApp) cmdMedia(_ context.Context, args []string) error {
 		return errUsage
 	}
 	tid := core.TenantID(args[1])
+	id := core.Identity{Tenant: tid, Profile: "owner", ProfileKind: core.ProfileOwner,
+		Principal: "operator", Trust: core.TrustOwner, Origin: core.OriginAdmin}
 	switch args[0] {
+	case "add":
+		if len(args) < 4 {
+			return fmt.Errorf("%w: media add AGENT PRODUCT TENANT_FILE_OR_HTTPS_URL [CAPTION]", errUsage)
+		}
+		item, err := catmedia.Add(c.home, id, nil, args[2], args[3], strings.Join(args[4:], " "), nil)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(c.out).Encode(item)
+	case "remove":
+		if len(args) != 4 || args[3] != "--yes" {
+			return fmt.Errorf("%w: media remove AGENT ITEM --yes", errUsage)
+		}
+		return catmedia.Remove(c.home, id, args[2])
+
 	case "list":
 		lib, err := catmedia.Open(c.home, tid)
 		if err != nil {
@@ -626,11 +709,18 @@ func (c *cliApp) cmdOwner(ctx context.Context, args []string) error {
 		fmt.Fprintln(c.out, code)
 		return nil
 	case "send":
-		abs, err := filepath.Abs(args[2])
+		root, err := c.home.TenantDir(tid)
 		if err != nil {
 			return err
 		}
-		key, err := inst.Engine().SendOwnerFile(ctx, tid, filepath.Dir(abs), filepath.Base(abs), "")
+		path := args[2]
+		if filepath.IsAbs(path) {
+			path, err = filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+		}
+		key, err := inst.Engine().SendOwnerFile(ctx, tid, root, path, "")
 		if err != nil {
 			return err
 		}

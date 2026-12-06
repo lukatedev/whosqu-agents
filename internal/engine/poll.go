@@ -141,8 +141,11 @@ func (rt *runtime) askClarificationPoll(ctx context.Context, id core.Identity, q
 	var ch, acct, chatID string
 	err := rt.db.QueryRowContext(ctx, `SELECT channel, account, chat_id FROM conversations WHERE id = ? AND profile_id = ? AND group_id = ''`,
 		string(id.Conversation), string(id.Profile)).Scan(&ch, &acct, &chatID)
-	if err != nil || !pollChannel(ch) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !pollChannel(ch)) {
 		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	data, err := json.Marshal(append([]string{question}, options...))
 	if err != nil {
@@ -154,17 +157,20 @@ func (rt *runtime) askClarificationPoll(ctx context.Context, id core.Identity, q
 
 // bindPollPlatformID links the platform message ID returned by Channel.Send to
 // the pollRecord originally stored under the outbox idempotency key.
-func (rt *runtime) bindPollPlatformID(ctx context.Context, idempotencyKey, platformID string) {
+func (rt *runtime) bindPollPlatformID(ctx context.Context, idempotencyKey, platformID string) error {
 	if platformID == "" || idempotencyKey == "" {
-		return
+		return errors.New("engine: missing poll platform ID or outbox key")
 	}
 	rt.pollMu.Lock()
 	defer rt.pollMu.Unlock()
 	rec, err := loadPoll(ctx, rt.db, idempotencyKey)
-	if err != nil || rec == nil {
-		return
+	if err != nil {
+		return err
 	}
-	_ = recordPoll(ctx, rt.db, platformID, *rec)
+	if rec == nil {
+		return errors.New("engine: poll metadata missing")
+	}
+	return recordPoll(ctx, rt.db, platformID, *rec)
 }
 
 // readOwnerVote validates an incoming poll vote against the stored poll:

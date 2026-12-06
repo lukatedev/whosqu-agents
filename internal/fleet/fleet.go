@@ -146,6 +146,7 @@ type Target struct {
 type Skip struct {
 	Tenant core.TenantID
 	Reason string
+	Failed bool
 }
 
 // Discover builds the targets of the given tenants: those with a ProfilePublic
@@ -159,7 +160,7 @@ func Discover(home config.Home, ids []core.TenantID, only string, suite Suite, s
 		}
 		cfg, err := home.LoadAgent(id)
 		if err != nil {
-			skipped = append(skipped, Skip{id, "configuration does not load: " + err.Error()})
+			skipped = append(skipped, Skip{Tenant: id, Reason: "configuration does not load: " + err.Error(), Failed: true})
 			continue
 		}
 		var prof *core.Profile
@@ -170,22 +171,28 @@ func Discover(home config.Home, ids []core.TenantID, only string, suite Suite, s
 			}
 		}
 		if prof == nil {
-			skipped = append(skipped, Skip{id, "no customer-facing profile"})
+			skipped = append(skipped, Skip{Tenant: id, Reason: "no customer-facing profile"})
 			continue
 		}
 		dir, err := home.TenantDir(id)
 		if err != nil {
 			return nil, nil, err
 		}
-		rtCfg, _ := engine.LoadRuntime(home, id)
-		t := Target{Tenant: id, Profile: prof.ID, Dir: dir}
+		rtCfg, err := engine.LoadRuntime(home, id)
+		if err != nil {
+			return nil, skipped, fmt.Errorf("fleet: %s runtime configuration: %w", id, err)
+		}
+		in, err := home.Instructions(id, prof.ID)
+		if err != nil {
+			return nil, skipped, fmt.Errorf("fleet: %s instructions: %w", id, err)
+		}
+		lib, err := catmedia.Open(home, id)
+		if err != nil {
+			return nil, skipped, fmt.Errorf("fleet: %s media: %w", id, err)
+		}
+		t := Target{Tenant: id, Profile: prof.ID, Dir: dir, Media: lib}
 		t.Catalog = readCatalog(home, id, rtCfg.PriceGuard.Sources)
-		if in, err := home.Instructions(id, prof.ID); err == nil {
-			t.Instructions = strings.Join([]string{in.GlobalRules, in.TenantRules, in.Persona, in.ProfileRules}, "\n\n")
-		}
-		if lib, err := catmedia.Open(home, id); err == nil {
-			t.Media = lib
-		}
+		t.Instructions = strings.Join([]string{in.GlobalRules, in.TenantRules, in.Persona, in.ProfileRules}, "\n\n")
 		t.Facts = DeriveFacts(t.Catalog)
 		var ov Override
 		for _, p := range []string{filepath.Join(suiteDir, "agents", string(id)+".yaml"), filepath.Join(dir, "fleet.yaml")} {
@@ -420,6 +427,8 @@ func Run(ctx context.Context, a Asker, targets []Target, o Options) []Outcome {
 			oc := Outcome{Tenant: t.Tenant, Case: c.ID, Reply: r.Text, Cost: r.CostMicroUSD}
 			if err != nil {
 				oc.Status, oc.Reasons = Fail, []string{"no answer: " + err.Error()}
+			} else if o.BudgetMicroUSD > 0 && spent > o.BudgetMicroUSD {
+				oc.Status, oc.Reasons = Fail, []string{"budget exceeded"}
 			} else if reasons := Evaluate(t, c, r); len(reasons) > 0 {
 				oc.Status, oc.Reasons = Fail, reasons
 			} else {

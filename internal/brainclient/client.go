@@ -75,6 +75,9 @@ type Config struct {
 	Socket    string
 	Key       []byte
 	Callbacks *Callbacks
+	// Acquire supplies the current process key and holds the process until the
+	// request finishes. Unmanaged clients supply Key instead.
+	Acquire func(context.Context) ([]byte, func(), error)
 	// Timeout bounds one brain request; zero means two minutes. Setup makes two
 	// sequential model callbacks and gets twice this time.
 	Timeout time.Duration
@@ -82,6 +85,7 @@ type Config struct {
 
 type UnixClient struct {
 	key       []byte
+	acquire   func(context.Context) ([]byte, func(), error)
 	http      *http.Client
 	callbacks *Callbacks
 	timeout   time.Duration
@@ -90,13 +94,14 @@ type UnixClient struct {
 var _ Client = (*UnixClient)(nil)
 
 func New(c Config) (*UnixClient, error) {
-	if !filepath.IsAbs(c.Socket) || len(c.Key) != 32 {
+	if !filepath.IsAbs(c.Socket) || (c.Acquire == nil && len(c.Key) != 32) {
 		return nil, errors.New("brain: absolute socket path and 32-byte key required")
 	}
 	if c.Timeout <= 0 {
 		c.Timeout = 2 * time.Minute
 	}
 	tr := &http.Transport{
+		IdleConnTimeout: 30 * time.Second,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			if err := checkSocket(c.Socket); err != nil {
 				return nil, err
@@ -105,7 +110,7 @@ func New(c Config) (*UnixClient, error) {
 			return dialer.DialContext(ctx, "unix", c.Socket)
 		},
 	}
-	return &UnixClient{key: bytes.Clone(c.Key), callbacks: c.Callbacks, timeout: c.Timeout, http: &http.Client{
+	return &UnixClient{key: bytes.Clone(c.Key), acquire: c.Acquire, callbacks: c.Callbacks, timeout: c.Timeout, http: &http.Client{
 		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -166,8 +171,17 @@ func (c *UnixClient) callWithin(ctx context.Context, limit time.Duration, id cor
 	if err != nil {
 		return err
 	}
+	key := c.key
+	if c.acquire != nil {
+		var release func()
+		key, release, err = c.acquire(ctx)
+		if err != nil {
+			return fmt.Errorf("brain: %w: %w", ErrUnavailable, err)
+		}
+		defer release()
+	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+sign(c.key, route, id.Tenant, raw))
+	req.Header.Set("Authorization", "Bearer "+sign(key, route, id.Tenant, raw))
 	res, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("brain: %w", err)

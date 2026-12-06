@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -121,6 +122,7 @@ type slot struct {
 	mu         sync.Mutex
 	rt         *runtime
 	refs       int
+	retiring   bool
 	refChanged chan struct{}
 	used       time.Time
 }
@@ -136,6 +138,7 @@ func newSlot(tCfg config.TenantConfig, rtCfg RuntimeConfig) *slot {
 
 func (s *slot) drainRuntime(grace time.Duration) {
 	s.mu.Lock()
+	s.retiring = true
 	for s.refs > 0 {
 		ch := s.refChanged
 		s.mu.Unlock()
@@ -274,6 +277,7 @@ func (e *Engine) loadInitial(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		e.registerBridgeSubjects(tid, built)
 		e.agents[tid] = newSlot(tCfg, rtCfg)
 		for k, lc := range built {
 			e.chans[k] = lc
@@ -346,11 +350,14 @@ func (e *Engine) tenantRedactor(tid core.TenantID) func(string) string {
 	return audit.Redact
 }
 
+// Redact removes sensitive data from engine-wide diagnostics.
+func (e *Engine) Redact(text string) string { return audit.Redact(text) }
+
 func (e *Engine) redact(err error) string {
 	if err == nil {
 		return ""
 	}
-	return audit.Redact(err.Error())
+	return e.Redact(err.Error())
 }
 
 func (e *Engine) acquireRuntime(ctx context.Context, id core.TenantID) (*runtime, func(), error) {
@@ -359,22 +366,24 @@ func (e *Engine) acquireRuntime(ctx context.Context, id core.TenantID) (*runtime
 		return nil, nil, core.ErrNotFound
 	}
 	s.mu.Lock()
-	if s.rt == nil {
+	if s.retiring {
 		s.mu.Unlock()
+		return nil, nil, ErrLifecycleBusy
+	}
+	if s.rt == nil {
 		rt, err := e.openRuntime(ctx, s)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, nil, err
 		}
-		s.mu.Lock()
-		if s.rt == nil {
-			s.rt = rt
-		} else {
-			go rt.close(time.Second)
-		}
+		s.rt = rt
 	}
 	s.refs++
 	s.used = time.Now()
 	rt := s.rt
+	if e.isRunning() {
+		rt.start()
+	}
 	s.mu.Unlock()
 
 	var once sync.Once
@@ -417,12 +426,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.mapsMu.RUnlock()
 
 	for _, tid := range tids {
-		if rt, rel, err := e.acquireRuntime(ctx, tid); err == nil {
-			_ = rt.inbox.Recover(ctx)
-			_ = rt.outbox.Recover(ctx)
-			_ = rt.outbox.RecoverAlerts(ctx)
-			wake(rt.wakeIn)
-			wake(rt.wakeOut)
+		if _, rel, err := e.acquireRuntime(ctx, tid); err == nil {
 			rel()
 		} else {
 			e.opts.Log.Error("tenant startup recovery failed", "tenant", string(tid), "error", e.redact(err))
@@ -434,9 +438,8 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.lifecycle.Unlock()
 	e.readyOnce.Do(func() { close(e.ready) })
 
-	defer e.Close()
 	<-ctx.Done()
-	return nil
+	return e.Close()
 }
 
 func (e *Engine) startChannelReceiver(ctx context.Context, tid core.TenantID, lc *liveChannel) {
@@ -444,25 +447,54 @@ func (e *Engine) startChannelReceiver(ctx context.Context, tid core.TenantID, lc
 	done := make(chan struct{})
 	lc.cancel = cancel
 	lc.done = done
+	key := channelKey{tenant: tid, kind: lc.ch.Name(), account: lc.ch.Account()}
+	setError := func(message string) {
+		e.statusMu.Lock()
+		defer e.statusMu.Unlock()
+		if message == "" {
+			delete(e.chanErr, key)
+		} else {
+			e.chanErr[key] = message
+		}
+	}
 	go func() {
 		defer close(done)
-		err := lc.ch.Run(cctx, func(hctx context.Context, msg core.InboundMessage) error {
-			// Engine stamps authoritative Channel and Account.
-			msg.Channel = lc.ch.Name()
-			msg.Account = lc.ch.Account()
-			rt, rel, err := e.acquireRuntime(hctx, tid)
-			if err != nil {
-				return err
+		backoff := 200 * time.Millisecond
+		for cctx.Err() == nil {
+			setError("")
+			started := time.Now()
+			err := lc.ch.Run(cctx, func(hctx context.Context, msg core.InboundMessage) error {
+				// Engine stamps authoritative Channel and Account.
+				msg.Channel = lc.ch.Name()
+				msg.Account = lc.ch.Account()
+				rt, rel, err := e.acquireRuntime(hctx, tid)
+				if err != nil {
+					return err
+				}
+				defer rel()
+				return rt.receive(hctx, msg)
+			})
+			if cctx.Err() != nil {
+				return
 			}
-			defer rel()
-			return rt.receive(hctx, msg)
-		})
-		if err != nil && cctx.Err() == nil {
-			key := channelKey{tenant: tid, kind: lc.ch.Name(), account: lc.ch.Account()}
-			e.statusMu.Lock()
-			e.chanErr[key] = e.redact(err)
-			e.statusMu.Unlock()
-			e.opts.Log.Error("channel receiver stopped", "tenant", string(tid), "channel", lc.ch.Name(), "error", e.redact(err))
+			if err == nil {
+				err = errors.New("channel receiver exited unexpectedly")
+			}
+			message := e.redact(err)
+			setError(message)
+			e.opts.Log.Warn("channel receiver stopped, restarting", "tenant", string(tid),
+				"channel", key.kind, "account", key.account, "error", message)
+			if time.Since(started) >= time.Minute {
+				backoff = 200 * time.Millisecond
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-cctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, 30*time.Second)
 		}
 	}()
 }
@@ -512,10 +544,12 @@ func (e *Engine) ReceiveDirect(ctx context.Context, tenant core.TenantID, msg co
 
 // AskResult is the output of Engine.Ask (used by whosqu ask and fleet test).
 type AskResult struct {
-	Reply     string     `json:"reply"`
-	ToolCalls []string   `json:"tool_calls"`
-	Usage     core.Usage `json:"usage"`
-	Escalated bool       `json:"escalated"`
+	Reply        string            `json:"reply"`
+	ToolCalls    []string          `json:"tool_calls"`
+	ToolResults  []core.ToolResult `json:"tool_results,omitempty"`
+	CostMicroUSD int64             `json:"cost_micro_usd"`
+	Usage        core.Usage        `json:"usage"`
+	Escalated    bool              `json:"escalated"`
 }
 
 // Ask runs one isolated turn against a tenant profile without delivering to an
@@ -561,33 +595,55 @@ func (e *Engine) Ask(ctx context.Context, tenant core.TenantID, profile core.Pro
 	if err := rt.ctxMgr.Append(ctx, id, userMessageFromInbound(msg, id.Trust), id.Trust == core.TrustUntrusted); err != nil {
 		return AskResult{}, err
 	}
+	var before, after int64
+	usageTotal := func(value *int64) error {
+		return rt.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(cost_micro_usd), 0) FROM usage
+			WHERE conversation_id = ?`, convID).Scan(value)
+	}
+	if err := usageTotal(&before); err != nil {
+		return AskResult{}, err
+	}
 	res, err := rt.loop.Run(ctx, loop.Turn{
 		Identity: id,
 		Profile:  pc.Profile,
 		Limits:   loop.Limits{MaxModelCalls: rt.rtCfg.Memory.MaxModelCalls},
 	})
-	if err != nil {
-		return AskResult{}, err
+	result := AskResult{Reply: extractAssistantText(res.Reply), Usage: res.Usage}
+	if usageErr := usageTotal(&after); usageErr != nil {
+		return result, errors.Join(err, usageErr)
 	}
-	// Collect tool calls executed in this turn from the write-ahead journal.
-	var called []string
-	rows, qerr := rt.db.QueryContext(ctx, `SELECT tool FROM tool_calls WHERE turn_id = ? ORDER BY started_at`, string(turn.ID))
-	if qerr == nil {
-		for rows.Next() {
-			var name string
-			if rows.Scan(&name) == nil {
-				called = append(called, name)
+	result.CostMicroUSD = after - before
+	if err != nil {
+		return result, err
+	}
+	rows, err := rt.db.QueryContext(ctx, `SELECT tool, state, result_json FROM tool_calls
+		WHERE turn_id = ? ORDER BY started_at, call_id`, turn.ID)
+	if err != nil {
+		return result, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, state string
+		var raw sql.NullString
+		if err := rows.Scan(&name, &state, &raw); err != nil {
+			return result, err
+		}
+		var tool core.ToolResult
+		if raw.Valid {
+			if err := json.Unmarshal([]byte(raw.String), &tool); err != nil {
+				return result, err
 			}
 		}
-		rows.Close()
+		tool.Name = name
+		tool.IsError = tool.IsError || state != string(loop.StateDone)
+		result.ToolCalls = append(result.ToolCalls, name)
+		result.ToolResults = append(result.ToolResults, tool)
 	}
-	esc, _ := rt.handoff.Active(ctx, convID)
-	return AskResult{
-		Reply:     extractAssistantText(res.Reply),
-		ToolCalls: called,
-		Usage:     res.Usage,
-		Escalated: esc,
-	}, nil
+	if err := rows.Err(); err != nil {
+		return result, err
+	}
+	result.Escalated, err = rt.handoff.Active(ctx, convID)
+	return result, err
 }
 
 // HealthReport summarizes engine, sandbox, MCP, channel, and tenant health.
@@ -596,6 +652,7 @@ type HealthReport struct {
 	GlobalPaused bool                        `json:"global_paused"`
 	SandboxOK    bool                        `json:"sandbox_ok"`
 	SandboxErr   string                      `json:"sandbox_error,omitempty"`
+	BrainRunning bool                        `json:"brain_running"`
 	Tenants      map[string]TenantHealthInfo `json:"tenants"`
 }
 
@@ -614,6 +671,7 @@ func (e *Engine) Health(ctx context.Context) HealthReport {
 	rep := HealthReport{
 		OK:           true,
 		GlobalPaused: gp,
+		BrainRunning: e.opts.Brain != nil && e.opts.Brain.Running(),
 		Tenants:      map[string]TenantHealthInfo{},
 	}
 	if err := sandbox.Probe(ctx); err != nil {
@@ -630,6 +688,9 @@ func (e *Engine) Health(ctx context.Context) HealthReport {
 	chans := maps.Clone(e.chans)
 	failed := maps.Clone(e.failed)
 	e.mapsMu.RUnlock()
+	e.statusMu.Lock()
+	receiverErrors := maps.Clone(e.chanErr)
+	e.statusMu.Unlock()
 	slices.Sort(tids)
 
 	for _, tid := range tids {
@@ -649,6 +710,11 @@ func (e *Engine) Health(ctx context.Context) HealthReport {
 				continue
 			}
 			label := k.kind + "/" + k.account
+			if reason := receiverErrors[k]; reason != "" {
+				info.Channels[label] = "restarting: " + reason
+				rep.OK = false
+				continue
+			}
 			if r, ok := lc.ch.(ext.Reporter); ok {
 				st := r.Status(ctx)
 				if st.Connected {
