@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	mrand "math/rand/v2"
 	"slices"
 	"strings"
@@ -42,6 +43,16 @@ type Config struct {
 	Lease    time.Duration // default 10 minutes
 	Poll     time.Duration // default 15 seconds
 	Now      func() time.Time
+
+	// CurrentTrust optionally re-resolves, at run time, the trust of the
+	// principal that created a job (for example after a demotion or removal).
+	// The job runs at min(stored trust, current trust); an error fails the run.
+	// It is only consulted for jobs created by a contact principal.
+	CurrentTrust func(ctx context.Context, profile core.ProfileID, principal core.PrincipalID) (core.Trust, error)
+	// OnExhausted is called (best effort) when a recurring job has failed
+	// maxAttempts consecutive runs, so the operator can be alerted (for example
+	// through an outbox alert). The job stays scheduled.
+	OnExhausted func(ctx context.Context, job Job, attempts int)
 }
 
 // DB is the Scheduler of one tenant over its jobs table.
@@ -102,6 +113,7 @@ type payload struct {
 	Trust        core.Trust          `json:"trust"`
 	ProfileKind  core.ProfileKind    `json:"profile_kind,omitempty"`
 	Conversation core.ConversationID `json:"conversation,omitempty"`
+	Tainted      bool                `json:"tainted,omitempty"`
 	Data         json.RawMessage     `json:"data,omitempty"`
 }
 
@@ -206,6 +218,7 @@ func (s *DB) insert(ctx context.Context, x execer, jobID string, id core.Identit
 		Trust:        id.EffectiveTrust(),
 		ProfileKind:  id.ProfileKind,
 		Conversation: id.Conversation,
+		Tainted:      job.Tainted,
 		Data:         job.Payload,
 	})
 	if err != nil {
@@ -362,6 +375,10 @@ func (s *DB) List(ctx context.Context, id core.Identity) ([]Job, error) {
 	var out []Job
 	for rows.Next() {
 		j, _, err := scan(rows)
+		if errors.Is(err, errBadPayload) {
+			slog.Error("scheduler: skipping job with unreadable payload", "job", j.ID)
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("scheduler: list: %w", err)
 		}
@@ -369,6 +386,9 @@ func (s *DB) List(ctx context.Context, id core.Identity) ([]Job, error) {
 	}
 	return out, rows.Err()
 }
+
+// errBadPayload marks a job row whose payload cannot be decoded.
+var errBadPayload = errors.New("scheduler: unreadable job payload")
 
 type scanner interface{ Scan(...any) error }
 
@@ -381,7 +401,7 @@ func scan(r scanner, extra ...any) (Job, payload, error) {
 		return j, p, err
 	}
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		return j, p, err
+		return j, p, fmt.Errorf("%w: %v", errBadPayload, err)
 	}
 	j.Payload, j.NextRun = p.Data, time.UnixMilli(next)
 	return j, p, nil
@@ -396,7 +416,7 @@ func (s *DB) Cancel(ctx context.Context, id core.Identity, jobID string) error {
 	if err != nil {
 		return fmt.Errorf("scheduler: cancel: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return ErrNotFound
 	}
 	return nil
@@ -413,20 +433,65 @@ func (s *DB) claim(ctx context.Context) (Job, payload, core.PrincipalID, int, bo
 	}
 	defer tx.Rollback()
 	now := s.cfg.Now()
-	j, p, err = scan(tx.QueryRowContext(ctx, `SELECT id, kind, profile_id, payload_json, cron, timezone, next_run_at,
-		IFNULL(contact_id, ''), attempts FROM jobs
-		WHERE state = 'active' AND next_run_at <= ? AND (lease_until IS NULL OR lease_until < ?) ORDER BY next_run_at, id LIMIT 1`,
-		now.UnixMilli(), now.UnixMilli()), &contact, &attempts)
-	if errors.Is(err, sql.ErrNoRows) {
-		return j, p, contact, 0, false, nil
+	var dead bool
+	for range 100 {
+		j, p, contact, attempts, dead, err = s.claimOne(ctx, tx, now)
+		if err != nil || !dead {
+			break
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && dead) {
+		return j, p, contact, 0, false, tx.Commit()
 	}
 	if err != nil {
 		return j, p, contact, 0, false, err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET lease_until = ? WHERE id = ?", now.Add(s.cfg.Lease).UnixMilli(), j.ID); err != nil {
+	return j, p, contact, attempts, true, tx.Commit()
+}
+
+// claimOne leases the next due job inside tx. dead reports that the row was
+// unreadable or exhausted and was dead-lettered, so the caller should look at
+// the next one instead of stalling every later job behind it.
+func (s *DB) claimOne(ctx context.Context, tx *sql.Tx, now time.Time) (j Job, p payload, contact core.PrincipalID, attempts int, dead bool, err error) {
+	j, p, err = scan(tx.QueryRowContext(ctx, `SELECT id, kind, profile_id, payload_json, cron, timezone, next_run_at,
+		IFNULL(contact_id, ''), attempts FROM jobs
+		WHERE state = 'active' AND next_run_at <= ? AND (lease_until IS NULL OR lease_until < ?) ORDER BY next_run_at, id LIMIT 1`,
+		now.UnixMilli(), now.UnixMilli()), &contact, &attempts)
+	if errors.Is(err, errBadPayload) {
+		slog.Error("scheduler: dead-lettering job with unreadable payload", "job", j.ID, "kind", j.Kind)
+		return j, p, contact, 0, true, s.deadLetter(ctx, tx, j.ID, "unreadable payload")
+	}
+	if err != nil {
 		return j, p, contact, 0, false, err
 	}
-	return j, p, contact, attempts, true, tx.Commit()
+	if _, ok := knownKinds[p.ProfileKind]; !ok {
+		slog.Error("scheduler: dead-lettering job with unknown profile kind", "job", j.ID, "kind", j.Kind)
+		return j, p, contact, 0, true, s.deadLetter(ctx, tx, j.ID, "unknown profile kind")
+	}
+	if j.Cron == "" && attempts >= maxAttempts {
+		// A one-shot that was claimed maxAttempts times without finishing keeps
+		// crashing the engine: stop retrying it.
+		slog.Error("scheduler: dead-lettering one-shot job that exceeded its attempts", "job", j.ID, "kind", j.Kind)
+		return j, p, contact, 0, true, s.deadLetter(ctx, tx, j.ID, "max attempts exceeded")
+	}
+	// The attempt is counted at claim, so a run that never reaches finish (crash)
+	// still counts.
+	attempts++
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET lease_until = ?, attempts = ? WHERE id = ?", now.Add(s.cfg.Lease).UnixMilli(), attempts, j.ID); err != nil {
+		return j, p, contact, 0, false, err
+	}
+	return j, p, contact, attempts, false, nil
+}
+
+func (s *DB) deadLetter(ctx context.Context, tx *sql.Tx, id, reason string) error {
+	_, err := tx.ExecContext(ctx, "UPDATE jobs SET state = 'dead', lease_until = NULL, error = ? WHERE id = ?", reason, id)
+	return err
+}
+
+// knownKinds lists the profile kinds a stored job may carry (including the
+// zero kind of engine jobs).
+var knownKinds = map[core.ProfileKind]struct{}{
+	"": {}, core.ProfileOwner: {}, core.ProfileStaff: {}, core.ProfileCustomer: {}, core.ProfilePublic: {},
 }
 
 // RunDue runs all due jobs one at a time and returns how many ran.
@@ -446,16 +511,42 @@ func (s *DB) RunDue(ctx context.Context) (int, error) {
 			principal = core.PrincipalID("job:" + j.ID)
 		}
 		clampedTrust := min(p.Trust, core.ProfileMaxTrust(p.ProfileKind))
-		runErr := s.run(ctx, core.Identity{
-			Tenant:       s.cfg.Tenant,
-			Profile:      j.Profile,
-			ProfileKind:  p.ProfileKind,
-			Principal:    principal,
-			Trust:        clampedTrust,
-			Origin:       core.OriginJob,
-			Conversation: p.Conversation,
-			Turn:         core.TurnID("job_" + rand.Text()),
-		}, j)
+		if p.Tainted {
+			// Created from a tainted turn: the stored prompt may be injected, so it
+			// runs fully untrusted (every external or sensitive call needs approval).
+			clampedTrust = core.TrustUntrusted
+		}
+		var runErr error
+		if contact != "" && s.cfg.CurrentTrust != nil {
+			cur, terr := s.cfg.CurrentTrust(ctx, j.Profile, contact)
+			if terr != nil {
+				runErr = fmt.Errorf("scheduler: trust check: %w", terr)
+			} else {
+				clampedTrust = min(clampedTrust, cur)
+			}
+		}
+		if runErr == nil {
+			runErr = s.run(ctx, core.Identity{
+				Tenant:       s.cfg.Tenant,
+				Profile:      j.Profile,
+				ProfileKind:  p.ProfileKind,
+				Principal:    principal,
+				Trust:        clampedTrust,
+				Origin:       core.OriginJob,
+				Conversation: p.Conversation,
+				Turn:         core.TurnID("job_" + rand.Text()),
+			}, j)
+		}
+		if runErr != nil && ctx.Err() != nil {
+			// Shutdown, not a failed run: give the attempt back and release the lease.
+			if _, err := s.cfg.DB.ExecContext(context.WithoutCancel(ctx), "UPDATE jobs SET lease_until = NULL, attempts = MAX(attempts - 1, 0) WHERE id = ?", j.ID); err != nil {
+				return ran, fmt.Errorf("scheduler: release: %w", err)
+			}
+			return ran, ctx.Err()
+		}
+		if runErr != nil {
+			slog.Error("scheduler: job failed", "job", j.ID, "kind", j.Kind, "attempts", attempts, "class", errClass(runErr))
+		}
 		if err := s.finish(context.WithoutCancel(ctx), j, attempts, runErr); err != nil {
 			return ran, fmt.Errorf("scheduler: finish: %w", err)
 		}
@@ -468,11 +559,14 @@ func (s *DB) run(ctx context.Context, id core.Identity, j Job) (err error) {
 	if h == nil {
 		return errors.New("no handler for this kind")
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(ctx, runningKey{}, true), s.cfg.Lease)
+	// The handler must stop before the lease expires, or a second poller could
+	// claim the same job while it is still running.
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, runningKey{}, true), s.cfg.Lease-min(s.cfg.Lease/10, 30*time.Second))
 	defer cancel()
 	defer func() {
-		if recover() != nil {
-			err = errors.New("job panicked")
+		if p := recover(); p != nil {
+			slog.Error("scheduler: job panicked", "job", j.ID, "kind", j.Kind, "panic_type", fmt.Sprintf("%T", p))
+			err = errJobPanicked
 		}
 	}()
 	return h(ctx, id, j)
@@ -487,9 +581,9 @@ func (s *DB) finish(ctx context.Context, j Job, attempts int, runErr error) erro
 	now := s.cfg.Now()
 	state, next, message := "active", j.NextRun, any(nil)
 	if runErr != nil {
-		attempts++
-		text := runErr.Error()
-		message = strings.ToValidUTF8(text[:min(len(text), 200)], "")
+		// attempts was already incremented at claim. Only a class is stored: the
+		// error text can carry message content.
+		message = "job failed: " + errClass(runErr)
 	} else {
 		attempts = 0
 	}
@@ -524,7 +618,29 @@ func (s *DB) finish(ctx context.Context, j Job, attempts int, runErr error) erro
 	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET lease_until = NULL, last_run_at = ? WHERE id = ?", now.UnixMilli(), j.ID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if runErr != nil && j.Cron != "" && attempts >= maxAttempts && attempts%maxAttempts == 0 && s.cfg.OnExhausted != nil {
+		s.cfg.OnExhausted(ctx, j, attempts)
+	}
+	return nil
+}
+
+var errJobPanicked = errors.New("job panicked")
+
+// errClass returns a short content-free class for a handler error.
+func errClass(err error) string {
+	switch {
+	case errors.Is(err, errJobPanicked):
+		return "panic"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return fmt.Sprintf("error:%T", err)
+	}
 }
 
 // Run polls for due jobs until ctx ends. onError receives scheduler-level errors.
@@ -532,8 +648,12 @@ func (s *DB) Run(ctx context.Context, onError func(error)) {
 	t := time.NewTicker(s.cfg.Poll)
 	defer t.Stop()
 	for {
-		if _, err := s.RunDue(ctx); err != nil && ctx.Err() == nil && onError != nil {
-			onError(err)
+		if _, err := s.RunDue(ctx); err != nil && ctx.Err() == nil {
+			if onError != nil {
+				onError(err)
+			} else {
+				slog.Error("scheduler: run due failed", "err", err)
+			}
 		}
 		select {
 		case <-ctx.Done():

@@ -39,6 +39,10 @@ type Job struct {
 	Cron     string // empty for a one-shot job
 	Timezone string // empty defaults to tenant timezone
 	NextRun  time.Time
+	// Tainted must be true when the job is created from a turn that saw untrusted
+	// content. Such a job later runs fully untrusted. Callers (the schedule tool)
+	// must set it; schedule tools should also be classified as sensitive writes.
+	Tainted bool
 }
 
 // Handler runs a job of one kind. Handlers cannot create new jobs (ErrRecursive).
