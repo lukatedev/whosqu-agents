@@ -258,8 +258,9 @@ type converted struct {
 }
 
 type convertOptions struct {
-	Plan         string
-	DropProfiles []string
+	Plan          string
+	DropProfiles  []string
+	EnableConsent bool
 }
 
 // keyRef returns the vault reference under which the legacy customer key of a provider is
@@ -682,7 +683,17 @@ func (c *conv) consent() error {
 		OptOut:  k.OptOut,
 		OptIn:   k.OptIn,
 	}
-	if k.Version != "" && !k.Enabled {
+	if c.opts.EnableConsent {
+		if strings.TrimSpace(k.Version) == "" || strings.TrimSpace(k.Notice) == "" {
+			return fmt.Errorf("enable-consent: tenant %s legacy agent.yaml requires both consent.version and consent.notice", c.id)
+		}
+		if !k.Enabled {
+			c.out.info = append(c.out.info, fmt.Sprintf("consent: enabled false -> true (version %q; --enable-consent)", k.Version))
+		} else {
+			c.out.info = append(c.out.info, fmt.Sprintf("consent: enabled true (version %q; --enable-consent)", k.Version))
+		}
+		c.rt.Consent.Enabled = true
+	} else if k.Version != "" && !k.Enabled {
 		c.skip("consent", fmt.Sprintf("version %q was set with enabled: false; v1 requires consent.enabled: true to enforce the consent notice (enable consent.enabled in runtime.yaml to keep the notice gate active)", k.Version))
 	}
 	if k.Notice != "" {

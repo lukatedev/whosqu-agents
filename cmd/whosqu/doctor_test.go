@@ -99,8 +99,8 @@ profiles:
 timezone: UTC
 plan: starter
 profiles:
-  owner:
-    kind: owner
+  staff:
+    kind: staff
     tools: [memory_search, web_search]
     unattended_search: true
 `
@@ -108,6 +108,34 @@ profiles:
 		rep := RunDoctor(t.Context(), home, true)
 		if !rep.HasFailures() {
 			t.Fatal("expected doctor --security to fail on unattended_search + sensitive tool")
+		}
+	})
+
+	t.Run("owner profile is exempt from rule of two with INFO line", func(t *testing.T) {
+		ownerYAML := `name: Owner Search
+timezone: UTC
+plan: starter
+profiles:
+  owner:
+    kind: owner
+    tools: [memory_search, web_search]
+    unattended_search: true
+`
+		home := setupHardenedHome(t, ownerYAML)
+		rep := RunDoctor(t.Context(), home, true)
+		for _, f := range rep.Findings {
+			if f.Area == "rule_of_two" && f.Level == "fail" {
+				t.Fatalf("owner profile must be exempt, got %+v", f)
+			}
+		}
+		found := false
+		for _, f := range rep.Findings {
+			if f.Area == "rule_of_two" && f.Level == "info" && strings.Contains(f.Message, "shop/owner") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing INFO line naming exempted owner profile: %+v", rep.Findings)
 		}
 	})
 

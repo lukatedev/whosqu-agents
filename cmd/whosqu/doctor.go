@@ -26,7 +26,7 @@ import (
 
 // DoctorFinding is one diagnostic line produced by whosqu doctor [--security].
 type DoctorFinding struct {
-	Level   string `json:"level"` // ok | warn | fail
+	Level   string `json:"level"` // ok | info | warn | fail
 	Area    string `json:"area"`
 	Message string `json:"message"`
 }
@@ -74,7 +74,7 @@ var unsafePublicTools = []string{
 	"schedule_task",
 }
 
-// sensitiveTools cannot be combined with UnattendedSearch (Rule of Two).
+// sensitiveTools cannot be combined with UnattendedSearch on non-owner profiles (Rule of Two).
 var sensitiveTools = []string{
 	"memory_save",
 	"memory_search",
@@ -194,6 +194,7 @@ func RunDoctor(ctx context.Context, home config.Home, security bool) DoctorRepor
 	}
 
 	// 7. Per-tenant checks.
+	var exemptedOwnerProfiles []string
 	agentsDir := filepath.Join(string(home), "agents")
 	entries, err := os.ReadDir(agentsDir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -267,9 +268,19 @@ func RunDoctor(ctx context.Context, home config.Home, security bool) DoctorRepor
 				}
 			}
 			if p.UnattendedSearch {
+				var sensitive []string
 				for _, tl := range p.Tools {
 					if isSensitiveTool(tl) {
-						rep.add("fail", "rule_of_two", "tenant %s profile %s combines unattended_search with sensitive tool %q", tid, p.ID, tl)
+						sensitive = append(sensitive, tl)
+					}
+				}
+				if len(sensitive) > 0 {
+					if p.Kind == core.ProfileOwner {
+						exemptedOwnerProfiles = append(exemptedOwnerProfiles, fmt.Sprintf("%s/%s", tid, p.ID))
+					} else {
+						for _, tl := range sensitive {
+							rep.add("fail", "rule_of_two", "tenant %s profile %s combines unattended_search with sensitive tool %q", tid, p.ID, tl)
+						}
 					}
 				}
 			}
@@ -326,6 +337,10 @@ func RunDoctor(ctx context.Context, home config.Home, security bool) DoctorRepor
 				_ = db.Close()
 			}
 		}
+	}
+
+	if len(exemptedOwnerProfiles) > 0 {
+		rep.add("info", "rule_of_two", "owner profiles exempted from unattended_search rule of two (owner accepted risk): %s", strings.Join(exemptedOwnerProfiles, ", "))
 	}
 
 	return rep

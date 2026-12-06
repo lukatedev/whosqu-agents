@@ -536,6 +536,81 @@ INSERT INTO proactive_sends (id, created_at, profile_id, principal_id, channel, 
 
 // Regression for Finding #10 & #15: consent-notice-only reported loudly, job
 // profile/target validation, and NaN/Inf USD budget rejection.
+func TestMigrateV1_EnableConsent(t *testing.T) {
+	const base = `name: Consent Shop
+timezone: UTC
+profiles:
+  customer:
+    public: true
+    models: [gemini/gemini-2.5-flash]
+`
+	t.Run("enables consent and reports it", func(t *testing.T) {
+		y := base + `consent:
+  version: v1
+  notice: Legacy notice text
+  enabled: false
+`
+		res, err := convertAgentConfigOpts("cs", []byte(y), nil, convertOptions{EnableConsent: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := engine.ParseRuntime(res.runtimeYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rt.Consent.Enabled {
+			t.Fatal("consent.enabled not set")
+		}
+		if !hasPrefixIn(res.info, "consent: enabled false -> true") {
+			t.Fatalf("not reported: %v", res.info)
+		}
+		if hasPrefixIn(res.skipped, "consent: version") {
+			t.Fatalf("should not be skipped: %v", res.skipped)
+		}
+	})
+	t.Run("without flag consent stays disabled", func(t *testing.T) {
+		y := base + `consent:
+  version: v1
+  notice: Legacy notice text
+  enabled: false
+`
+		res, err := convertAgentConfig("cs", []byte(y), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := engine.ParseRuntime(res.runtimeYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rt.Consent.Enabled {
+			t.Fatal("consent enabled without flag")
+		}
+	})
+	t.Run("fails without version or notice", func(t *testing.T) {
+		for _, c := range []string{"", "consent:\n  version: v1\n", "consent:\n  notice: text\n"} {
+			if _, err := convertAgentConfigOpts("cs", []byte(base+c), nil, convertOptions{EnableConsent: true}); err == nil || !strings.Contains(err.Error(), "enable-consent") {
+				t.Fatalf("expected enable-consent failure for %q, got %v", c, err)
+			}
+		}
+	})
+	t.Run("parse flag and unknown tenant", func(t *testing.T) {
+		if tid, err := ParseEnableConsentFlag("acme"); err != nil || tid != "acme" {
+			t.Fatalf("%q %v", tid, err)
+		}
+		for _, bad := range []string{"", "BAD_ID"} {
+			if _, err := ParseEnableConsentFlag(bad); err == nil {
+				t.Errorf("accepted %q", bad)
+			}
+		}
+		src := legacyHome(t)
+		if _, err := UpgradeHomeOpts(context.Background(), src, config.Home(filepath.Join(t.TempDir(), "n")), HomeOptions{
+			EnableConsent: map[core.TenantID]bool{"ghost": true},
+		}); err == nil || !strings.Contains(err.Error(), "unknown tenant") {
+			t.Fatalf("unknown tenant accepted: %v", err)
+		}
+	})
+}
+
 func TestMigrateV1_ConsentNoticeOnlyJobValidationAndBudgetNaNInf(t *testing.T) {
 	t.Run("consent version without enabled is reported in skipped", func(t *testing.T) {
 		y := `name: Notice Shop
