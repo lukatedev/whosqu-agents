@@ -1,0 +1,721 @@
+package migratev1
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/lukatedev/whosqu-agents/internal/agentjob"
+	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/gateway"
+	"github.com/lukatedev/whosqu-agents/internal/mcp"
+	"github.com/lukatedev/whosqu-agents/internal/subagent"
+	"github.com/lukatedev/whosqu-agents/pkg/core"
+)
+
+// This file converts a legacy agent.yaml (the old engine's schema) into the v1 agent.yaml
+// (internal/config: identity and profiles) plus the new runtime.yaml (internal/engine:
+// channels, routes, contacts, budget and every other operational setting). The legacy file
+// is decoded strictly: a key the legacy schema does not know fails the upgrade instead of
+// being dropped. A key the legacy schema knows but v1 has no place for is dropped only
+// loudly, as a "skipped" entry of the report.
+
+// legacy mirrors of the old engine's yaml structs (whosqu-agent internal/config).
+type (
+	lContact struct {
+		Platform string `yaml:"platform"`
+		ID       string `yaml:"id"`
+		Chat     string `yaml:"chat"`
+	}
+	lChannel struct {
+		Type     string            `yaml:"type"`
+		Account  string            `yaml:"account"`
+		Secrets  map[string]string `yaml:"secrets"`
+		Options  map[string]string `yaml:"options"`
+		Disabled bool              `yaml:"disabled"`
+	}
+	lTarget struct {
+		Channel string `yaml:"channel"`
+		Account string `yaml:"account"`
+		Chat    string `yaml:"chat"`
+	}
+	lProfile struct {
+		Public                bool     `yaml:"public"`
+		Tools                 []string `yaml:"tools"`
+		MCPServers            []string `yaml:"mcp_servers"`
+		Collections           []string `yaml:"collections"`
+		Channels              []string `yaml:"channels"`
+		Models                []string `yaml:"models"`
+		Grounding             bool     `yaml:"grounding"`
+		Thinking              string   `yaml:"thinking"`
+		SearchWithoutApproval bool     `yaml:"search_without_approval"`
+	}
+	lRoute struct {
+		Channel string `yaml:"channel"`
+		Account string `yaml:"account"`
+		Match   string `yaml:"match"`
+		Value   string `yaml:"value"`
+		Profile string `yaml:"profile"`
+	}
+	lAlerts struct {
+		Destinations []lTarget     `yaml:"destinations"`
+		ChannelGrace time.Duration `yaml:"channel_grace"`
+		QueueAge     time.Duration `yaml:"queue_age"`
+		Cooldown     time.Duration `yaml:"cooldown"`
+		BackupMaxAge time.Duration `yaml:"backup_max_age"`
+	}
+	lBudget struct {
+		DailyTokens   *int64   `yaml:"daily_tokens"`
+		MonthlyTokens *int64   `yaml:"monthly_tokens"`
+		DailyUSD      *float64 `yaml:"daily_usd"`
+		MonthlyUSD    *float64 `yaml:"monthly_usd"`
+		WarnPercent   *int     `yaml:"warn_percent"`
+	}
+	lRate struct {
+		PerMinute float64 `yaml:"per_minute"`
+		Burst     int     `yaml:"burst"`
+	}
+	lRates struct {
+		Principal lRate `yaml:"user"`
+		Chat      lRate `yaml:"chat"`
+		Agent     lRate `yaml:"agent"`
+	}
+	lProvider struct {
+		Secret      string `yaml:"secret"`
+		BaseURL     string `yaml:"base_url"`
+		Format      string `yaml:"format"`
+		CustomerKey bool   `yaml:"customer_key"`
+	}
+	lLoop struct {
+		MaxModelCalls    int           `yaml:"max_model_calls"`
+		ToolTimeout      time.Duration `yaml:"tool_timeout"`
+		TurnTimeout      time.Duration `yaml:"turn_timeout"`
+		MaxContextTokens int           `yaml:"max_context_tokens"`
+		MaxOutputTokens  int           `yaml:"max_output_tokens"`
+	}
+	lSession struct {
+		IdleReset      time.Duration `yaml:"idle_reset"`
+		DailyResetHour *int          `yaml:"daily_reset_hour"`
+	}
+	lConsent struct {
+		Version string   `yaml:"version"`
+		Notice  string   `yaml:"notice"`
+		Accept  []string `yaml:"accept"`
+		Enabled bool     `yaml:"enabled"`
+		OptOut  []string `yaml:"opt_out"`
+		OptIn   []string `yaml:"opt_in"`
+	}
+	lHandoff struct {
+		Enabled  bool     `yaml:"enabled"`
+		Keywords []string `yaml:"keywords"`
+	}
+	lPriceGuard struct {
+		Sources []string `yaml:"sources"`
+	}
+	lDelegate struct {
+		MaxModelCalls int           `yaml:"max_model_calls"`
+		MaxTokens     int64         `yaml:"max_tokens"`
+		MaxUSD        float64       `yaml:"max_usd"`
+		Timeout       time.Duration `yaml:"timeout"`
+	}
+	lOutbound struct {
+		Allow       []lTarget `yaml:"allow"`
+		AllowOwners bool      `yaml:"allow_owners"`
+		SendPerHour int       `yaml:"send_per_hour"`
+		Files       struct {
+			Dirs  []string `yaml:"dirs"`
+			MaxMB int      `yaml:"max_mb"`
+		} `yaml:"files"`
+	}
+	lJob struct {
+		Name           string    `yaml:"name"`
+		Kind           string    `yaml:"kind"`
+		Cron           string    `yaml:"cron"`
+		Timezone       string    `yaml:"timezone"`
+		Profile        string    `yaml:"profile"`
+		Prompt         string    `yaml:"prompt"`
+		DeliverTo      []lTarget `yaml:"deliver_to"`
+		CatchupMinutes *int      `yaml:"catchup_minutes"`
+	}
+)
+
+// legacyAgent is the strict shape of a legacy agent.yaml. Fields typed yaml.Node are legacy
+// keys with no v1 equivalent: they decode (so a typo elsewhere still fails) and are reported.
+type legacyAgent struct {
+	Execution yaml.Node           `yaml:"execution"`
+	Name      string              `yaml:"name"`
+	Timezone  string              `yaml:"timezone"`
+	Paused    bool                `yaml:"paused"`
+	Lead      bool                `yaml:"lead"`
+	Profiles  map[string]lProfile `yaml:"profiles"`
+	Routes    []lRoute            `yaml:"routes"`
+
+	Embeddings  string     `yaml:"embeddings"`
+	MemoryJudge string     `yaml:"memory_judge"`
+	Owners      []lContact `yaml:"owners"`
+	Approvers   []lContact `yaml:"approvers"`
+	Channels    []lChannel `yaml:"channels"`
+	Alerts      *lAlerts   `yaml:"alerts"`
+	Budget      lBudget    `yaml:"budget"`
+	Rates       lRates     `yaml:"rate_limits"`
+	AuditDays   *int       `yaml:"audit_retention_days"`
+
+	Providers  map[string]lProvider `yaml:"providers"`
+	Loop       lLoop                `yaml:"loop"`
+	Session    lSession             `yaml:"session"`
+	Consent    lConsent             `yaml:"consent"`
+	Handoff    lHandoff             `yaml:"handoff"`
+	PriceGuard lPriceGuard          `yaml:"price_guard"`
+	Demo       yaml.Node            `yaml:"demo"`
+
+	Consolidation yaml.Node             `yaml:"consolidation"`
+	MCP           map[string]mcp.Server `yaml:"mcp"`
+	Delegate      lDelegate             `yaml:"delegate"`
+	Prices        yaml.Node             `yaml:"prices"`
+	RetentionDays int                   `yaml:"retention_days"`
+	Outbound      lOutbound             `yaml:"outbound"`
+	Jobs          []lJob                `yaml:"jobs"`
+	Plan          string                `yaml:"plan"`
+	GuestShare    int                   `yaml:"guest_share_percent"`
+	Debounce      *time.Duration        `yaml:"debounce"`
+	DebounceMax   time.Duration         `yaml:"debounce_max_hold"`
+}
+
+// v1 agent.yaml (mirrors the unexported shape of internal/config; ParseAgent validates it).
+type (
+	v1Agent struct {
+		Name     string               `yaml:"name"`
+		Timezone string               `yaml:"timezone"`
+		Plan     string               `yaml:"plan,omitempty"`
+		Lead     bool                 `yaml:"lead,omitempty"`
+		Profiles map[string]v1Profile `yaml:"profiles"`
+	}
+	v1Profile struct {
+		Kind             string   `yaml:"kind"`
+		Tools            []string `yaml:"tools,omitempty"`
+		Collections      []string `yaml:"collections,omitempty"`
+		Channels         []string `yaml:"channels,omitempty"`
+		Models           []string `yaml:"models,omitempty"`
+		Grounding        bool     `yaml:"grounding,omitempty"`
+		Thinking         string   `yaml:"thinking,omitempty"`
+		UnattendedSearch bool     `yaml:"unattended_search,omitempty"`
+	}
+)
+
+// Legacy engine defaults that v1 spells differently or defaults differently, written out
+// explicitly so the converted agent behaves like the legacy one.
+const (
+	legacyDailyTokens   = 1_000_000
+	legacyMonthlyTokens = 20_000_000
+	legacyDailyUSD      = 1.0
+	legacyMonthlyUSD    = 20.0
+	legacyWarnPercent   = 80
+	legacyAuditDays     = 90
+	legacyUserPerMinute = 10
+	legacyUserBurst     = 5
+	legacySendPerHour   = 10
+	legacyDebounce      = 3 * time.Second
+	legacyDebounceMax   = 12 * time.Second
+	legacyThinking      = "low" // an empty legacy thinking meant "low"; v1 reads empty as "off"
+	legacyKeyRefPrefix  = "CUSTOMER_KEY_"
+	noticeFileName      = "consent-notice.v0.txt"
+)
+
+// channelKinds maps the legacy channel kinds to the v1 channel kinds. Removed kinds
+// (telegram, discord) are dropped exactly as the legacy loader dropped them, with a report.
+var channelKinds = map[string]string{"whatsmeow": "wa-bridge", "cloudapi": "cloudapi", "webrelay": "webrelay", "fake": "fake"}
+
+var removedKinds = []string{"telegram", "discord"}
+
+var providerKinds = []string{"gemini", "openai", "responses", "anthropic"}
+
+var refSanitizer = regexp.MustCompile("[^A-Za-z0-9]+")
+
+// converted is the result of one agent.yaml conversion.
+type converted struct {
+	agentYAML, runtimeYAML []byte
+	notice                 string // legacy consent notice text; stored in noticeFileName
+	// skipped lists legacy settings with no v1 equivalent; info lists decisions to review.
+	skipped, info []string
+}
+
+// keyRef returns the vault reference under which the legacy customer key of a provider is
+// stored in the v1 tenant vault.
+func keyRef(provider string) string {
+	return legacyKeyRefPrefix + strings.ToUpper(strings.Trim(refSanitizer.ReplaceAllString(provider, "_"), "_"))
+}
+
+func present(n yaml.Node) bool {
+	return n.Kind != 0 && !(n.Kind == yaml.ScalarNode && n.Tag == "!!null")
+}
+
+// convertAgentConfig converts legacy agent.yaml bytes. customerKeys lists the providers that
+// have an entry in the legacy customer key file (names only, never values).
+func convertAgentConfig(id core.TenantID, data []byte, customerKeys []string) (converted, error) {
+	var out converted
+	var f legacyAgent
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&f); err != nil {
+		if errors.Is(err, io.EOF) {
+			return out, errors.New("agent.yaml is empty")
+		}
+		return out, fmt.Errorf("agent.yaml has content the legacy schema does not know, refusing to drop it: %w", err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return out, errors.New("agent.yaml: only one YAML document is allowed")
+	}
+	c := &conv{f: &f, out: &out}
+	if err := c.run(id, customerKeys); err != nil {
+		return out, err
+	}
+	var err error
+	if out.agentYAML, err = yaml.Marshal(c.agent); err != nil {
+		return out, err
+	}
+	if out.runtimeYAML, err = yaml.Marshal(c.rt); err != nil {
+		return out, err
+	}
+	// The v1 loaders are the judges of the result.
+	if _, err := config.ParseAgent(id, out.agentYAML); err != nil {
+		return out, fmt.Errorf("converted agent.yaml rejected by the v1 loader: %w", err)
+	}
+	if _, err := engine.ParseRuntime(out.runtimeYAML); err != nil {
+		return out, fmt.Errorf("converted runtime.yaml rejected by the v1 loader: %w", err)
+	}
+	return out, nil
+}
+
+type conv struct {
+	f     *legacyAgent
+	out   *converted
+	agent v1Agent
+	rt    engine.RuntimeConfig
+}
+
+func (c *conv) skip(field, why string) {
+	c.out.skipped = append(c.out.skipped, "agent.yaml "+field+": "+why)
+}
+
+func (c *conv) gone(kind string) bool { return slices.Contains(removedKinds, kind) }
+
+// kind maps a legacy channel kind; ok is false for a removed kind.
+func (c *conv) kind(where, k string) (string, bool, error) {
+	if c.gone(k) {
+		return "", false, nil
+	}
+	v, ok := channelKinds[k]
+	if !ok {
+		return "", false, fmt.Errorf("%s: unknown channel kind %q", where, k)
+	}
+	return v, true, nil
+}
+
+func (c *conv) run(id core.TenantID, customerKeys []string) error {
+	f := c.f
+	c.agent = v1Agent{Name: f.Name, Timezone: f.Timezone, Plan: f.Plan, Lead: f.Lead, Profiles: map[string]v1Profile{}}
+	if strings.TrimSpace(f.Name) == "" || f.Timezone == "" || f.Timezone == "Local" {
+		return errors.New("agent.yaml: name and an IANA timezone are required")
+	}
+	c.rt.Paused = f.Paused
+	steps := []func() error{c.profiles, c.channelsAndContacts, c.routes, c.budget, c.limits, c.models,
+		c.consent, c.outboundAndJobs, c.dropped}
+	for _, step := range steps {
+		if err := step(); err != nil {
+			return err
+		}
+	}
+	return c.providers(customerKeys)
+}
+
+func (c *conv) profiles() error {
+	names := make([]string, 0, len(c.f.Profiles))
+	for n := range c.f.Profiles {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		p := c.f.Profiles[n]
+		kind := "owner"
+		if p.Public {
+			kind = "public"
+		} else {
+			// v1 has four kinds; a legacy private profile is the owner profile. An owner
+			// profile admits owners only, so a sender routed to it loses access (fails closed).
+			c.out.info = append(c.out.info, fmt.Sprintf("profile %s: private -> kind owner", n))
+		}
+		out := v1Profile{Kind: kind, Tools: p.Tools, Collections: p.Collections, Models: p.Models,
+			Grounding: p.Grounding, Thinking: p.Thinking, UnattendedSearch: p.SearchWithoutApproval}
+		if out.Thinking == "" {
+			out.Thinking = legacyThinking
+		}
+		for _, ch := range p.Channels {
+			k, ok, err := c.kind(fmt.Sprintf("profile %s", n), ch)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				c.skip("profile "+n+" channels", "removed channel kind "+ch)
+				continue
+			}
+			out.Channels = append(out.Channels, k)
+		}
+		if len(p.MCPServers) > 0 {
+			c.skip("profile "+n+" mcp_servers", "v1 grants MCP per tool (mcp:SERVER:TOOL in tools); list the tools explicitly. Dropped: the profile loses these MCP servers")
+		}
+		c.agent.Profiles[n] = out
+	}
+	return nil
+}
+
+func (c *conv) channelsAndContacts() error {
+	f := c.f
+	for _, ch := range f.Channels {
+		k, ok, err := c.kind("channels", ch.Type)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			c.skip("channels", "removed channel kind "+ch.Type)
+			continue
+		}
+		if len(ch.Secrets) > 0 {
+			return fmt.Errorf("channel %s/%s: secrets references cannot be converted (v1 channels take their credentials from the tenant vault); move them there and remove the secrets key", ch.Type, ch.Account)
+		}
+		spec := engine.ChannelSpec{Type: k, Account: ch.Account, Disabled: ch.Disabled}
+		if len(ch.Options) > 0 {
+			spec.Options = map[string]any{}
+			for key, v := range ch.Options {
+				spec.Options[key] = v
+			}
+		}
+		c.rt.Channels = append(c.rt.Channels, spec)
+	}
+	contacts := func(what string, in []lContact) []engine.ContactSpec {
+		var out []engine.ContactSpec
+		for _, x := range in {
+			if c.gone(x.Platform) {
+				c.skip(what, "removed platform "+x.Platform)
+				continue
+			}
+			if x.Chat != "" {
+				c.skip(what+" chat", "v1 contacts have no separate approval chat; approvals go to the alert destinations")
+			}
+			out = append(out, engine.ContactSpec{Platform: x.Platform, ID: x.ID})
+		}
+		return out
+	}
+	c.rt.Owners = contacts("owners", f.Owners)
+	c.rt.Approvers = contacts("approvers", f.Approvers)
+	if f.Alerts != nil {
+		var dests []engine.AlertDestination
+		for _, d := range f.Alerts.Destinations {
+			k, ok, err := c.kind("alerts", d.Channel)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				c.skip("alerts.destinations", "removed channel kind "+d.Channel)
+				continue
+			}
+			dests = append(dests, engine.AlertDestination{Channel: k, Account: d.Account, Chat: d.Chat})
+		}
+		if len(dests) > 0 {
+			c.rt.Alerts = &engine.AlertsSpec{Destinations: dests}
+		}
+		for name, d := range map[string]time.Duration{"channel_grace": f.Alerts.ChannelGrace, "queue_age": f.Alerts.QueueAge,
+			"cooldown": f.Alerts.Cooldown, "backup_max_age": f.Alerts.BackupMaxAge} {
+			if d != 0 {
+				c.skip("alerts."+name, "no v1 equivalent")
+			}
+		}
+	}
+	return nil
+}
+
+func (c *conv) routes() error {
+	for i, r := range c.f.Routes {
+		ch := ""
+		if r.Channel != "" {
+			k, ok, err := c.kind(fmt.Sprintf("route %d", i+1), r.Channel)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				c.skip(fmt.Sprintf("routes[%d]", i+1), "removed channel kind "+r.Channel)
+				continue
+			}
+			ch = k
+		}
+		if _, ok := c.f.Profiles[r.Profile]; !ok {
+			return fmt.Errorf("route %d: unknown profile %q", i+1, r.Profile)
+		}
+		c.rt.Routes = append(c.rt.Routes, engine.RouteSpec{Match: r.Match, Channel: ch, Account: r.Account, Value: r.Value, Profile: core.ProfileID(r.Profile)})
+	}
+	return nil
+}
+
+// tokens and usd map a legacy ceiling: unset takes the legacy default, negative (unlimited)
+// becomes 0 (v1 reads zero as unlimited), and zero (the legacy "allow nothing") has no v1 spelling.
+func ceilingTokens(name string, v *int64, def int64) (int64, error) {
+	switch {
+	case v == nil:
+		return def, nil
+	case *v < 0:
+		return 0, nil
+	case *v == 0:
+		return 0, fmt.Errorf("budget.%s: 0 (allow nothing) has no v1 equivalent; use paused: true or a positive limit", name)
+	}
+	return *v, nil
+}
+
+func ceilingUSD(name string, v *float64, def float64) (float64, error) {
+	switch {
+	case v == nil:
+		return def, nil
+	case *v < 0:
+		return 0, nil
+	case *v == 0:
+		return 0, fmt.Errorf("budget.%s: 0 (allow nothing) has no v1 equivalent; use paused: true or a positive limit", name)
+	}
+	return *v, nil
+}
+
+func (c *conv) budget() error {
+	b := c.f.Budget
+	var err error
+	spec := &c.rt.Budget
+	if spec.DailyTokens, err = ceilingTokens("daily_tokens", b.DailyTokens, legacyDailyTokens); err != nil {
+		return err
+	}
+	if spec.MonthlyTokens, err = ceilingTokens("monthly_tokens", b.MonthlyTokens, legacyMonthlyTokens); err != nil {
+		return err
+	}
+	if spec.DailyUSD, err = ceilingUSD("daily_usd", b.DailyUSD, legacyDailyUSD); err != nil {
+		return err
+	}
+	if spec.MonthlyUSD, err = ceilingUSD("monthly_usd", b.MonthlyUSD, legacyMonthlyUSD); err != nil {
+		return err
+	}
+	spec.WarnPercent = legacyWarnPercent
+	if b.WarnPercent != nil {
+		spec.WarnPercent = *b.WarnPercent
+		if spec.WarnPercent == 0 {
+			c.skip("budget.warn_percent", "0 (no warning) has no v1 equivalent; v1 warns at 80%")
+			spec.WarnPercent = 80
+		}
+	}
+	// Rates: v1 derives the chat, profile and tenant buckets from the per-principal rate.
+	user := c.f.Rates.Principal
+	pm, burst := float64(legacyUserPerMinute), legacyUserBurst
+	if user != (lRate{}) {
+		pm, burst = user.PerMinute, user.Burst
+	}
+	if pm != math.Trunc(pm) || pm < 1 || burst < 1 {
+		return errors.New("rate_limits.user: per_minute must be a whole number >= 1 and burst >= 1 in v1")
+	}
+	c.rt.Rates = engine.RateSpec{PerMinute: int(pm), Burst: burst}
+	if c.f.Rates.Chat != (lRate{}) {
+		c.skip("rate_limits.chat", "v1 derives the chat rate from rate_limits.user")
+	}
+	if c.f.Rates.Agent != (lRate{}) {
+		c.skip("rate_limits.agent", "v1 derives the tenant rate from rate_limits.user")
+	}
+	return nil
+}
+
+func (c *conv) limits() error {
+	f := c.f
+	days := legacyAuditDays
+	if f.AuditDays != nil {
+		days = *f.AuditDays
+	}
+	c.rt.Memory.AuditDays = days
+	c.rt.Memory.MaxModelCalls = f.Loop.MaxModelCalls
+	c.rt.Memory.MaxContextTokens = f.Loop.MaxContextTokens
+	c.rt.Memory.MaxOutputTokens = f.Loop.MaxOutputTokens
+	if f.Loop.ToolTimeout != 0 {
+		c.skip("loop.tool_timeout", "no v1 equivalent")
+	}
+	if f.Loop.TurnTimeout != 0 {
+		c.skip("loop.turn_timeout", "no v1 equivalent")
+	}
+	c.rt.Memory.IdleReset = f.Session.IdleReset
+	if h := f.Session.DailyResetHour; h != nil {
+		if *h < 0 || *h > 23 {
+			return errors.New("session.daily_reset_hour must be 0..23")
+		}
+		c.rt.Memory.DailyReset, c.rt.Memory.ResetHour = true, *h
+	}
+	c.rt.Debounce = engine.DebounceSpec{Delay: legacyDebounce, MaxHold: legacyDebounceMax}
+	if f.Debounce != nil {
+		c.rt.Debounce.Delay = *f.Debounce
+	}
+	if f.DebounceMax != 0 {
+		c.rt.Debounce.MaxHold = f.DebounceMax
+	}
+	if c.rt.Debounce.Delay < 0 || c.rt.Debounce.MaxHold < 0 {
+		return errors.New("debounce and debounce_max_hold cannot be negative")
+	}
+	c.rt.Debounce.MaxHold = max(c.rt.Debounce.MaxHold, c.rt.Debounce.Delay)
+	if f.Delegate != (lDelegate{}) {
+		c.rt.Subagent = subagent.Limits{MaxModelCalls: f.Delegate.MaxModelCalls, MaxTokens: f.Delegate.MaxTokens,
+			MaxUSD: f.Delegate.MaxUSD, Timeout: f.Delegate.Timeout}
+	}
+	if len(f.MCP) > 0 {
+		c.rt.MCP = f.MCP
+		for name, s := range f.MCP {
+			if len(s.WriteTools) > 0 {
+				c.out.info = append(c.out.info, "mcp "+name+": write_tools meant internal writes in the legacy engine and mean write-sensitive in v1 (stricter approval)")
+			}
+		}
+	}
+	c.rt.PriceGuard.Sources = f.PriceGuard.Sources
+	return nil
+}
+
+func (c *conv) models() error {
+	if m := c.f.Embeddings; m != "" {
+		c.rt.Embeddings = engine.EmbeddingsSpec{Kind: "hosted", Model: m}
+		c.skip("embeddings", "v1 enables embeddings only with a vector size; set embeddings.dim in runtime.yaml (model "+m+" kept)")
+	}
+	if c.f.MemoryJudge != "" {
+		c.skip("memory_judge", "no v1 equivalent")
+	}
+	return nil
+}
+
+func (c *conv) consent() error {
+	k := c.f.Consent
+	c.rt.Consent = engine.ConsentSpec{Enabled: k.Enabled, Version: k.Version, Accept: k.Accept}
+	if k.Notice != "" {
+		c.out.notice = k.Notice
+		c.rt.Consent.NoticeFile = noticeFileName
+	}
+	if len(k.OptOut) > 0 || len(k.OptIn) > 0 {
+		c.skip("consent.opt_out/opt_in", "no v1 equivalent; v1 uses its default keywords")
+	}
+	return nil
+}
+
+func (c *conv) targets(where string, in []lTarget) ([]agentjob.Target, error) {
+	var out []agentjob.Target
+	for _, t := range in {
+		k, ok, err := c.kind(where, t.Channel)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			c.skip(where, "removed channel kind "+t.Channel)
+			continue
+		}
+		out = append(out, agentjob.Target{Channel: k, Account: t.Account, Chat: t.Chat})
+	}
+	return out, nil
+}
+
+func (c *conv) outboundAndJobs() error {
+	o := c.f.Outbound
+	c.rt.Outbound = engine.OutboundSpec{PerHour: o.SendPerHour, Files: engine.OutboundFilesSpec{Dirs: o.Files.Dirs, MaxMB: o.Files.MaxMB}}
+	if o.SendPerHour == 0 {
+		c.rt.Outbound.PerHour = legacySendPerHour
+	}
+	if len(o.Allow) > 0 || o.AllowOwners {
+		c.skip("outbound.allow/allow_owners", "v1 allows proactive messages only to the alert destinations")
+	}
+	for i, j := range c.f.Jobs {
+		where := fmt.Sprintf("jobs[%d]", i+1)
+		if j.Kind != "" && j.Kind != "agent_prompt" {
+			return fmt.Errorf("%s: unsupported job kind %q", where, j.Kind)
+		}
+		to, err := c.targets(where+".deliver_to", j.DeliverTo)
+		if err != nil {
+			return err
+		}
+		job := agentjob.Job{Name: j.Name, Cron: j.Cron, Timezone: j.Timezone, Profile: core.ProfileID(j.Profile),
+			Prompt: j.Prompt, DeliverTo: to, CatchupMinutes: 30}
+		if job.Timezone == "" {
+			job.Timezone = c.f.Timezone
+		}
+		if j.CatchupMinutes != nil {
+			job.CatchupMinutes = *j.CatchupMinutes
+		}
+		c.rt.Jobs = append(c.rt.Jobs, job)
+	}
+	return nil
+}
+
+// dropped reports the known legacy settings that v1 has no place for.
+func (c *conv) dropped() error {
+	f := c.f
+	for _, d := range []struct {
+		name string
+		set  bool
+	}{
+		{"execution", present(f.Execution)},
+		{"demo", present(f.Demo)},
+		{"consolidation", present(f.Consolidation)},
+		{"prices", present(f.Prices)},
+		{"handoff", f.Handoff.Enabled || len(f.Handoff.Keywords) > 0},
+		{"retention_days", f.RetentionDays != 0},
+		{"guest_share_percent", f.GuestShare != 0},
+	} {
+		if d.set {
+			c.skip(d.name, "no v1 equivalent")
+		}
+	}
+	return nil
+}
+
+// providers maps the model providers and the customer-key vault entries.
+func (c *conv) providers(customerKeys []string) error {
+	refs := map[string]string{}
+	for _, p := range customerKeys {
+		r := keyRef(p)
+		if r == legacyKeyRefPrefix {
+			return fmt.Errorf("customer key provider %q has no usable reference name", p)
+		}
+		if other, dup := refs[r]; dup {
+			return fmt.Errorf("customer key providers %q and %q map to the same vault reference", other, p)
+		}
+		refs[r] = p
+	}
+	names := make([]string, 0, len(c.f.Providers))
+	for n := range c.f.Providers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		p := c.f.Providers[n]
+		kind := p.Format
+		if kind == "" {
+			kind = n
+		}
+		if !slices.Contains(providerKinds, kind) {
+			return fmt.Errorf("providers.%s: format must be gemini, openai, responses or anthropic", n)
+		}
+		spec := gateway.ProviderSpec{Kind: kind, BaseURL: p.BaseURL, SecretRef: p.Secret}
+		if p.CustomerKey {
+			if p.Secret != "" {
+				return fmt.Errorf("providers.%s: secret and customer_key are mutually exclusive", n)
+			}
+			spec.SecretRef = keyRef(n)
+		}
+		if c.rt.Providers == nil {
+			c.rt.Providers = map[string]gateway.ProviderSpec{}
+		}
+		c.rt.Providers[n] = spec
+	}
+	return nil
+}

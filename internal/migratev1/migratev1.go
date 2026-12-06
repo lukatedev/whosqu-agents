@@ -21,6 +21,7 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/internal/store"
 	"github.com/lukatedev/whosqu-agents/internal/store/migrations"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -42,6 +43,9 @@ type Report struct {
 	// Skipped lists legacy data that was deliberately not carried over (files, symlinks,
 	// allowlisted legacy tables). Nothing is skipped silently.
 	Skipped []string
+	// Converted lists the configuration and vault conversions that were applied, and the
+	// decisions in them that deserve a review.
+	Converted []string
 	// Defaulted lists "table.column" pairs that are NOT NULL in the new schema, have no
 	// source column and received a fabricated default (0 or the empty string).
 	Defaulted []string
@@ -535,6 +539,12 @@ type HomeOptions struct {
 	// customer files) and removes it, so the report shows what a real run would do and fails
 	// the same way. dstHome is not touched.
 	DryRun bool
+	// MasterKey encrypts the v1 tenant vaults that receive the legacy customer keys. It is
+	// required only when a tenant has a legacy customer-keys.age.
+	MasterKey *secrets.MasterKey
+	// LegacyIdentity is the legacy age identity file that decrypts customer-keys.age; it
+	// defaults to <legacy home>/customer-keys.identity.
+	LegacyIdentity string
 }
 
 // HomeSkipKey is the key under which UpgradeHome reports entries of the legacy home that
@@ -553,6 +563,9 @@ func UpgradeHome(ctx context.Context, srcHome, dstHome config.Home) (map[string]
 // UpgradeHomeOpts is UpgradeHome with options.
 func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts HomeOptions) (map[string]Report, error) {
 	reports := map[string]Report{}
+	if opts.LegacyIdentity == "" {
+		opts.LegacyIdentity = filepath.Join(string(srcHome), "customer-keys.identity")
+	}
 	if opts.DryRun {
 		tmp, err := os.MkdirTemp("", "whosqu-migratev1-dry-*")
 		if err != nil {
@@ -606,6 +619,8 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 		if !opts.DryRun {
 			skipped, err = copyTree(srcDir, dstDir)
 		}
+		// Converted files are written whether or not this is a dry run, so a dry run fails
+		// exactly where a real run would.
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s files: %w", id, err))
 			reports[string(id)] = Report{Skipped: skipped}
@@ -613,10 +628,12 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 		}
 		rep, err := UpgradeAgentDB(ctx, filepath.Join(srcDir, "agent.db"), filepath.Join(dstDir, "agent.db"))
 		rep.Skipped = append(skipped, rep.Skipped...)
-		reports[string(id)] = rep
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s: %w", id, err))
+		} else if cerr := convertTenantFiles(ctx, srcDir, dstHome, id, opts, &rep); cerr != nil {
+			errs = append(errs, fmt.Errorf("tenant %s config: %w", id, cerr))
 		}
+		reports[string(id)] = rep
 	}
 	if len(homeSkipped) > 0 {
 		reports[HomeSkipKey] = Report{Skipped: homeSkipped}
@@ -652,6 +669,9 @@ func copyTree(src, dst string) ([]string, error) {
 		}
 		if filepath.Dir(rel) == "." {
 			name := d.Name()
+			if convertedFiles[name] {
+				return nil // converted by convertTenantFiles
+			}
 			if name == "agent.db" || strings.HasPrefix(name, "agent.db-") || strings.Contains(name, ".bak") || strings.HasSuffix(name, ".tmp") {
 				skipped = append(skipped, rel+": database file, sidecar, backup or temp file")
 				return nil

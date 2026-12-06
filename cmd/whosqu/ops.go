@@ -639,7 +639,13 @@ func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	reports, err := migratev1.UpgradeHomeOpts(ctx, config.Home(absSrc), c.home, migratev1.HomeOptions{DryRun: *dryRun})
+	opts := migratev1.HomeOptions{DryRun: *dryRun, LegacyIdentity: os.Getenv("WHOSQU_AGE_IDENTITY")}
+	if mkPath := secrets.MasterKeyPath(); mkPath != "" {
+		if opts.MasterKey, err = secrets.LoadMasterKey(mkPath, c.home); err != nil {
+			return err
+		}
+	}
+	reports, err := migratev1.UpgradeHomeOpts(ctx, config.Home(absSrc), c.home, opts)
 	verb := "migrated"
 	if *dryRun {
 		verb = "dry-run (rolled back):"
@@ -660,6 +666,9 @@ func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
 		sort.Strings(tables)
 		for _, t := range tables {
 			fmt.Fprintf(c.out, "  rows %s: %d\n", t, r.Rows[t])
+		}
+		for _, s := range r.Converted {
+			fmt.Fprintf(c.out, "  converted: %s\n", s)
 		}
 		for _, s := range r.Skipped {
 			fmt.Fprintf(c.out, "  skipped: %s\n", s)
