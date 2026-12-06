@@ -1,0 +1,61 @@
+GO          ?= go
+GOVULNCHECK ?= golang.org/x/vuln/cmd/govulncheck@v1.10.0
+GOCACHE     ?= /tmp/whosqu-go-cache
+export GOCACHE
+PKGS        ?= ./...
+
+.PHONY: build release test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval
+
+# Dev build: native architecture, fixed GOCACHE, no -trimpath for fast incremental relinks.
+build:
+	@mkdir -p dist
+	CGO_ENABLED=0 $(GO) build -p 4 -ldflags="-s -w" -o dist/ ./cmd/whosqu
+
+# Static release builds for linux/amd64 and linux/arm64.
+release:
+	@mkdir -p dist/amd64 dist/arm64
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o dist/amd64/ ./cmd/...
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o dist/arm64/ ./cmd/...
+
+test:
+	CGO_ENABLED=0 $(GO) test -p 4 $(PKGS)
+
+# Race detector requires CGO locally; never used for release builds.
+test-race:
+	CGO_ENABLED=1 $(GO) test -race -p 4 $(PKGS)
+
+test-bridge:
+	cd cmd/whosqu-wa-bridge && CGO_ENABLED=1 $(GO) test -race -p 4 ./...
+
+vet:
+	$(GO) vet ./... && $(GO) vet -tags e2e ./... && $(GO) vet -tags live ./... && $(GO) vet -tags eval ./...
+
+fmt-check:
+	@out="$$(gofmt -l .)"; if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+
+vuln:
+	$(GO) run $(GOVULNCHECK) ./...
+
+py-lint:
+	@if [ -d brain ]; then cd brain && uv run ruff check . && uv run ruff format --check .; else echo "py-lint: brain/ absent, skipped"; fi
+
+py-test:
+	@if [ -d brain ]; then cd brain && uv run pytest; else echo "py-test: brain/ absent, skipped"; fi
+
+e2e:
+	CGO_ENABLED=1 $(GO) test -race -p 4 -count=1 -tags e2e ./e2e/...
+
+fleet-e2e:
+	CGO_ENABLED=1 $(GO) test -race -p 4 -count=1 -tags e2e -run 'TestF165Fleet' ./e2e/...
+
+# Public scrub gate (script owned by P10); fails if missing so the gate cannot pass silently.
+verify-scrub:
+	@test -x ./scripts/verify-scrub.sh || { echo "verify-scrub: ./scripts/verify-scrub.sh missing or not executable"; exit 1; }
+	./scripts/verify-scrub.sh
+
+predeploy: fmt-check vet test-race vuln py-lint py-test build e2e fleet-e2e verify-scrub
+
+# Opt-in: needs a running brain with EmbeddingGemma 2 (WHOSQU_BENCH_BRAIN=<socket>).
+bench-retrieval:
+	@test -n "$(WHOSQU_BENCH_BRAIN)" || { echo "set WHOSQU_BENCH_BRAIN to the brain socket"; exit 1; }
+	WHOSQU_BENCH_BRAIN=$(WHOSQU_BENCH_BRAIN) $(GO) test -p 4 -count=1 -v -run RetrievalBenchmark ./internal/memory

@@ -1,0 +1,194 @@
+package migrations_test
+
+import (
+	"database/sql"
+	"path/filepath"
+	"testing"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/lukatedev/whosqu-agents/internal/store/migrations"
+)
+
+func openFreshSQLite(t *testing.T, name string) *sql.DB {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), name)
+	dsn := "file:" + dbPath + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open(%s): %v", name, err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+
+	var fk int
+	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d, want 1", fk)
+	}
+	return db
+}
+
+func applyAll(t *testing.T, db *sql.DB, files []migrations.File) {
+	t.Helper()
+	if len(files) == 0 {
+		t.Fatalf("expected at least 1 migration file")
+	}
+	for _, f := range files {
+		if _, err := db.Exec(f.SQL); err != nil {
+			t.Fatalf("apply %s (v%d): %v", f.Name, f.Version, err)
+		}
+	}
+	var integrity string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {
+		t.Fatalf("PRAGMA integrity_check: %v", err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("PRAGMA integrity_check = %q, want ok", integrity)
+	}
+	rows, err := db.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatalf("PRAGMA foreign_key_check: %v", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Fatalf("PRAGMA foreign_key_check reported violations")
+	}
+}
+
+func TestMigrations_ApplyFreshSQLiteAndEnforceFKRestrict(t *testing.T) {
+	// 1. Apply engine.db v1 migrations and verify constraints.
+	engineFiles, err := migrations.EngineFiles()
+	if err != nil {
+		t.Fatalf("EngineFiles(): %v", err)
+	}
+	engineDB := openFreshSQLite(t, "engine.db")
+	applyAll(t, engineDB, engineFiles)
+
+	if _, err := engineDB.Exec(`INSERT INTO tenants (id, name, paused, plan, timezone, lead, created_at) VALUES ('acme', 'Acme Shop', 0, 'starter', 'America/Bogota', 1, 1000)`); err != nil {
+		t.Fatalf("insert tenant: %v", err)
+	}
+	var tz string
+	var lead int
+	if err := engineDB.QueryRow(`SELECT timezone, lead FROM tenants WHERE id = 'acme'`).Scan(&tz, &lead); err != nil || tz != "America/Bogota" || lead != 1 {
+		t.Fatalf("tenant timezone/lead = %q/%d, err %v", tz, lead, err)
+	}
+	if _, err := engineDB.Exec(`INSERT INTO tenants (id, name, lead, created_at) VALUES ('second', 'Second', 1, 1000)`); err == nil {
+		t.Fatalf("expected a second lead tenant to be rejected")
+	}
+	// admin_tokens scope/role CHECK: scoped studio token requires tenant_id; unscoped forbids it.
+	if _, err := engineDB.Exec(`INSERT INTO admin_tokens (id, name, hash, role, scope, tenant_id, created_at) VALUES ('tok-bad', 'bad', X'01', 'studio', 'tenant', NULL, 1000)`); err == nil {
+		t.Fatalf("expected CHECK failure for tenant-scoped studio token without tenant_id")
+	}
+	if _, err := engineDB.Exec(`INSERT INTO admin_tokens (id, name, hash, role, scope, tenant_id, created_at) VALUES ('tok-ok', 'ok', X'02', 'studio', 'tenant', 'acme', 1000)`); err != nil {
+		t.Fatalf("insert valid tenant-scoped studio token: %v", err)
+	}
+	if _, err := engineDB.Exec(`INSERT INTO admin_audit (at, token_id, role, action, target_redacted, decision, prev_hash, row_hash) VALUES (1000, 'tok-ok', 'studio', 'read', '/tenants/acme', 'allow', '00', 'aa')`); err != nil {
+		t.Fatalf("insert admin_audit: %v", err)
+	}
+	if _, err := engineDB.Exec(`INSERT INTO host_budget_day (day, cost_micro_usd) VALUES ('2026-12-05', 5000)`); err != nil {
+		t.Fatalf("insert host_budget_day: %v", err)
+	}
+
+	// 2. Apply agent.db v1 migrations and prove FK ON DELETE RESTRICT + v1 schema invariants.
+	agentFiles, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatalf("AgentFiles(): %v", err)
+	}
+	agentDB := openFreshSQLite(t, "agent.db")
+	applyAll(t, agentDB, agentFiles)
+
+	// 5-tier trust CHECK: legacy 'guest' must be rejected; all 5 v1 tiers accepted.
+	if _, err := agentDB.Exec(`INSERT INTO contacts (id, display_name, trust, created_at) VALUES ('c-legacy', 'Legacy', 'guest', 1000)`); err == nil {
+		t.Fatalf("expected CHECK failure for legacy trust tier 'guest'")
+	}
+	for i, tier := range []string{"untrusted", "customer", "staff", "owner", "system"} {
+		id := "c-" + tier
+		if _, err := agentDB.Exec(`INSERT INTO contacts (id, display_name, trust, audit_hmac_salt, created_at) VALUES (?, ?, ?, X'deadbeef', ?)`, id, tier, tier, 1000+i); err != nil {
+			t.Fatalf("insert contact tier %q: %v", tier, err)
+		}
+	}
+
+	// Insert a memory referencing contact 'c-customer' and prove DELETE of that contact is REFUSED (ON DELETE RESTRICT).
+	if _, err := agentDB.Exec(`
+		INSERT INTO memories (id, scope, owner_profile, contact_id, title, content, provenance, valid_from, created_at, updated_at)
+		VALUES ('mem-1', 'private', 'customer', 'c-customer', 'pref', 'prefers email', 'customer', 1000, 1000, 1000)
+	`); err != nil {
+		t.Fatalf("insert memory: %v", err)
+	}
+	if _, err := agentDB.Exec(`DELETE FROM contacts WHERE id = 'c-customer'`); err == nil {
+		t.Fatalf("expected DELETE FROM contacts referenced by memories to fail due to ON DELETE RESTRICT, but it succeeded")
+	}
+
+	// Verify audience cleanup trigger when deleting the memory, then contact deletion succeeds once unreferenced.
+	if _, err := agentDB.Exec(`INSERT INTO audience (kind, ref_id, profile_id) VALUES ('memory', 'mem-1', 'staff')`); err != nil {
+		t.Fatalf("insert audience: %v", err)
+	}
+	if _, err := agentDB.Exec(`DELETE FROM memories WHERE id = 'mem-1'`); err != nil {
+		t.Fatalf("delete memory: %v", err)
+	}
+	var audCount int
+	if err := agentDB.QueryRow(`SELECT COUNT(*) FROM audience WHERE kind = 'memory' AND ref_id = 'mem-1'`).Scan(&audCount); err != nil {
+		t.Fatalf("count audience: %v", err)
+	}
+	if audCount != 0 {
+		t.Fatalf("memories_ad trigger left %d orphaned audience rows", audCount)
+	}
+	if _, err := agentDB.Exec(`DELETE FROM contacts WHERE id = 'c-customer'`); err != nil {
+		t.Fatalf("delete unreferenced contact should succeed: %v", err)
+	}
+
+	// Prove episodes.contact_id also enforces ON DELETE RESTRICT.
+	if _, err := agentDB.Exec(`
+		INSERT INTO episodes (id, scope, owner_profile, contact_id, title, summary, provenance, occurred_at, created_at)
+		VALUES ('ep-1', 'private', 'staff', 'c-staff', 'order', 'placed order', 'staff', 1000, 1000)
+	`); err != nil {
+		t.Fatalf("insert episode: %v", err)
+	}
+	if _, err := agentDB.Exec(`DELETE FROM contacts WHERE id = 'c-staff'`); err == nil {
+		t.Fatalf("expected DELETE FROM contacts referenced by episodes to fail due to ON DELETE RESTRICT")
+	}
+
+	// Verify outbox + outbox_progress, 4-class tool_calls.effect, origin-bound approvals, and hash-chained audit_log.
+	res, err := agentDB.Exec(`
+		INSERT INTO outbox (idempotency_key, channel, account, chat_id, payload_json, created_at)
+		VALUES ('idem-1', 'wa-bridge', 'acct-1', 'chat-1', '{"text":"hi"}', 1000)
+	`)
+	if err != nil {
+		t.Fatalf("insert outbox: %v", err)
+	}
+	outboxID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("outbox LastInsertId: %v", err)
+	}
+	if _, err := agentDB.Exec(`INSERT INTO outbox_progress (outbox_id, piece_index, platform_id, sent_at) VALUES (?, 0, 'plat-0', 1001)`, outboxID); err != nil {
+		t.Fatalf("insert outbox_progress: %v", err)
+	}
+
+	if _, err := agentDB.Exec(`INSERT INTO conversations (id, channel, account, chat_id, profile_id, principal_id, created_at, last_activity_at) VALUES ('conv-1', 'fake', 'acct-1', 'chat-1', 'owner', 'c-owner', 1000, 1000)`); err != nil {
+		t.Fatalf("insert conversation: %v", err)
+	}
+	if _, err := agentDB.Exec(`INSERT INTO turns (id, conversation_id, state, started_at) VALUES ('turn-1', 'conv-1', 'running', 1000)`); err != nil {
+		t.Fatalf("insert turn: %v", err)
+	}
+	if _, err := agentDB.Exec(`INSERT INTO tool_calls (turn_id, call_id, tool, effect, args_hash, state, started_at) VALUES ('turn-1', 'call-bad', 'send_file', 'write', 'abc', 'started', 1000)`); err == nil {
+		t.Fatalf("expected CHECK failure for legacy tool_calls.effect 'write'")
+	}
+	if _, err := agentDB.Exec(`INSERT INTO tool_calls (turn_id, call_id, tool, effect, args_hash, state, started_at) VALUES ('turn-1', 'call-1', 'send_file', 'write_sensitive', 'abc', 'started', 1000)`); err != nil {
+		t.Fatalf("insert tool_calls write_sensitive: %v", err)
+	}
+	if _, err := agentDB.Exec(`
+		INSERT INTO approvals (id, turn_id, call_id, profile_id, principal_id, tool, args_json, args_hash, args_summary_redacted, requested_by, expires_at, created_at)
+		VALUES ('apr-1', 'turn-1', 'call-1', 'owner', 'c-owner', 'send_file', '{}', 'abc', 'send catalog', 'c-owner', 2000, 1000)
+	`); err != nil {
+		t.Fatalf("insert approval with origin columns: %v", err)
+	}
+	if _, err := agentDB.Exec(`
+		INSERT INTO audit_log (at, profile_id, principal_id, principal_hmac, turn_id, stage, tool, decision, prev_hash, row_hash)
+		VALUES (1000, 'owner', 'c-owner', 'hmac-1', 'turn-1', 'pre_tool', 'send_file', 'hitl', '00', 'bb')
+	`); err != nil {
+		t.Fatalf("insert audit_log hash chain: %v", err)
+	}
+}
