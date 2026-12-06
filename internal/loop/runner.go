@@ -637,6 +637,9 @@ func (r *runner) call(ctx context.Context, t Turn, c core.ToolCall, tainted bool
 	return res, resTainted, r.cfg.Journal.Finish(bg, turn, c.ID, state, res)
 }
 
+// invoke runs one tool call. Tool.Call MUST honour ctx cancellation: on timeout
+// the loop stops waiting, but a tool that ignores ctx keeps running in its
+// goroutine (the result channel is buffered, so it cannot block or leak a lock).
 func (r *runner) invoke(ctx context.Context, t Turn, tool core.Tool, def core.ToolDef, c core.ToolCall, approved bool) (res core.ToolResult, toolErr, err error) {
 	timeout := def.Timeout
 	if timeout <= 0 {
