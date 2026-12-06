@@ -826,6 +826,12 @@ func (c *conv) dropped() error {
 	return nil
 }
 
+// operatorKeyRef is the operator-vault reference for a built-in provider, for example
+// OPERATOR_OPENCODE_GO for opencode-go.
+func operatorKeyRef(provider string) string {
+	return "OPERATOR_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(provider))
+}
+
 // providers maps the model providers and the customer-key vault entries.
 func (c *conv) providers(customerKeys []string) error {
 	refs := map[string]string{}
@@ -854,6 +860,14 @@ func (c *conv) providers(customerKeys []string) error {
 			return fmt.Errorf("providers.%s: format must be one of %s", n, strings.Join(providerKinds, ", "))
 		}
 		spec := gateway.ProviderSpec{Kind: kind, BaseURL: p.BaseURL, SecretRef: p.Secret}
+		if p.Secret == "" && !p.CustomerKey {
+			// An empty legacy block meant "use the built-in operator key". v1 expresses that as
+			// a reference into the operator vault, which only built-in (no base_url) providers read.
+			if p.BaseURL != "" {
+				return fmt.Errorf("providers.%s: base_url requires a secret or customer_key", n)
+			}
+			spec.SecretRef = operatorKeyRef(n)
+		}
 		if p.CustomerKey {
 			if p.Secret != "" {
 				return fmt.Errorf("providers.%s: secret and customer_key are mutually exclusive", n)

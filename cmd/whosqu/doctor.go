@@ -16,6 +16,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/gateway"
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/internal/mcp/sandbox"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
@@ -301,6 +302,11 @@ func RunDoctor(ctx context.Context, home config.Home, security bool) DoctorRepor
 				}
 				if srv.Command != "" && sandboxErr != nil {
 					rep.add("fail", "mcp", "tenant %s stdio mcp %s requires bubblewrap sandbox (unavailable)", tid, mName)
+				}
+			}
+			for pName, spec := range rtCfg.Providers {
+				if perr := gateway.ValidateProviderSpec(spec); perr != nil {
+					rep.add("fail", "providers", "tenant %s provider %s is invalid (the engine would refuse to start): %v", tid, pName, perr)
 				}
 			}
 			mergedPrices := rtCfg.MergedPrices()
