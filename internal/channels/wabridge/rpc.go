@@ -13,12 +13,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/channels"
 )
 
 // maxLine bounds one protocol line: a 50 MiB attachment in base64 plus framing.
 const maxLine = 80 << 20
+
+const controlTimeout = 10 * time.Second
 
 type request struct {
 	ID     int64           `json:"id"`
@@ -150,6 +153,12 @@ func (s *session) read() {
 
 func (s *session) close() { s.nc.Close() }
 
+func (s *session) control(ctx context.Context, method string, params, result any) error {
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+	return s.call(ctx, method, params, result)
+}
+
 // call sends a request and decodes the result. A permanent bridge error is
 // wrapped with channels.ErrPermanent.
 func (s *session) call(ctx context.Context, method string, params, result any) error {
@@ -164,7 +173,22 @@ func (s *session) call(ctx context.Context, method string, params, result any) e
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.calls, id); s.mu.Unlock() }()
 	s.wmu.Lock()
-	err = s.enc.Encode(request{ID: id, Method: method, Params: raw})
+	if ctx.Err() != nil {
+		s.wmu.Unlock()
+		return ctx.Err()
+	}
+	deadline := time.Now().Add(controlTimeout)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	err = s.nc.SetWriteDeadline(deadline)
+	if err == nil {
+		err = s.enc.Encode(request{ID: id, Method: method, Params: raw})
+	}
+	if err != nil {
+		// A failed encode can leave a partial frame on the connection.
+		s.close()
+	}
 	s.wmu.Unlock()
 	if err != nil {
 		return errors.Join(errBridgeDown, err)

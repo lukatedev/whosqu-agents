@@ -15,10 +15,12 @@ import (
 // A failure supersedes sent. Confirmed delivery or read supersedes failure.
 var deliveryStatuses = [...]string{"accepted", "sent", "failed", "delivered", "read"}
 
+var errWindowStoreUnavailable = errors.New("cloudapi: could not open service window storage")
+
 func (c *Channel) recordInbound(ctx context.Context, ids []string, at time.Time) error {
 	db, release, err := c.openAgentDB(ctx)
 	if err != nil {
-		return err
+		return errors.Join(errWindowStoreUnavailable, err)
 	}
 	defer release()
 	tx, err := db.BeginTx(ctx, nil)

@@ -22,6 +22,7 @@ var ErrUnavailable = errors.New("bubblewrap is unavailable")
 type Options struct {
 	ReadOnlyFiles []string
 	WritableDirs  []string
+	JSONStatus    *os.File // optional bubblewrap status stream
 }
 
 // Command constructs an isolated process. The caller owns its lifecycle.
@@ -43,7 +44,12 @@ func Command(ctx context.Context, executable string, args []string, options Opti
 		}
 		prefix = append(prefix, "--bind", path, path)
 	}
-	return command(ctx, prefix, executable, args), nil
+	if options.JSONStatus == nil {
+		return command(ctx, prefix, executable, args), nil
+	}
+	cmd := command(ctx, append(prefix, "--json-status-fd", "3"), executable, args)
+	cmd.ExtraFiles = []*os.File{options.JSONStatus}
+	return cmd, nil
 }
 
 var (

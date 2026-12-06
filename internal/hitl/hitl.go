@@ -13,6 +13,7 @@ import (
 type Request struct {
 	Identity        core.Identity
 	Call            core.ToolCall
+	Effect          core.Effect   // zero defaults to EffectExternal
 	SummaryRedacted string        // optional caller-supplied redacted summary; always re-redacted
 	TTL             time.Duration // zero defaults to MaxTTL
 }

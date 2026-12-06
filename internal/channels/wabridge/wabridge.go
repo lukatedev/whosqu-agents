@@ -32,6 +32,8 @@ const Acceptance = "I accept that WhatsApp may ban this number for using an unof
 
 const maxText = 4096
 
+const bridgeKeepAlive = 30 * time.Second
+
 var accountName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
 // Channel is one WhatsApp account served by the bridge.
@@ -198,18 +200,28 @@ func (c *Channel) serve(ctx context.Context, handle ext.Handler) error {
 	var res struct {
 		State string `json:"state"`
 	}
-	if err := s.call(ctx, "attach", attachParams{Account: c.account, GroupTrigger: c.group, RiskAcceptance: c.accept, Allow: c.allow}, &res); err != nil {
+	if err := s.control(ctx, "attach", attachParams{Account: c.account, GroupTrigger: c.group, RiskAcceptance: c.accept, Allow: c.allow}, &res); err != nil {
 		return err
 	}
 	c.setSession(s)
 	c.Set("connected")
 	c.retryReset()
+	return c.receive(ctx, s, handle, inbound, bridgeKeepAlive)
+}
+
+func (c *Channel) receive(ctx context.Context, s *session, handle ext.Handler, inbound <-chan inboundEvent, keepAlive time.Duration) error {
+	ticker := time.NewTicker(keepAlive)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.done:
 			return errors.Join(errBridgeDown, s.cause())
+		case <-ticker.C:
+			if err := s.control(ctx, "hello", nil, nil); err != nil {
+				return fmt.Errorf("wabridge: keepalive: %w", err)
+			}
 		case e := <-inbound:
 			c.deliver(ctx, s, handle, e)
 		}
@@ -457,6 +469,9 @@ func (c *Channel) erase(ctx context.Context, tenant core.TenantID, db *sql.DB, p
 		return err
 	}
 	if len(list) == 0 {
+		if p != "" {
+			c.log("wabridge: contact erasure found no WhatsApp addresses", "account", c.account)
+		}
 		return nil
 	}
 	s, err := dial(ctx, c.socket, nil, c.log)
@@ -466,7 +481,7 @@ func (c *Channel) erase(ctx context.Context, tenant core.TenantID, db *sql.DB, p
 	defer s.close()
 	for len(list) > 0 {
 		n := min(len(list), 200)
-		if err := s.call(ctx, "forget", map[string]any{"account": c.account, "jids": list[:n]}, nil); err != nil {
+		if err := s.control(ctx, "forget", map[string]any{"account": c.account, "jids": list[:n]}, nil); err != nil {
 			return err
 		}
 		list = list[n:]

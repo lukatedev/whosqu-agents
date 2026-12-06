@@ -142,7 +142,7 @@ func refusal(err error) error {
 func (g OutboundGuard) open(rel string) (*os.File, error) {
 	root, err := os.OpenRoot(g.Root)
 	if err != nil {
-		return nil, failure("outbound directory unavailable", err)
+		return nil, ioFailure{fmt.Errorf("outbound directory unavailable: %w", err)}
 	}
 	defer root.Close()
 	parts := strings.Split(rel, "/")

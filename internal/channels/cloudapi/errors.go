@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/channels"
 )
@@ -109,9 +110,13 @@ func parseAPIError(status int, body []byte) error {
 func (c *Channel) apiError(ctx context.Context, status int, body []byte) error {
 	err := parseAPIError(status, body)
 	if errors.Is(err, errAuth) {
-		c.log.Error("cloudapi: access token or permission rejected; messages are retried until the credential is fixed",
-			"account", c.account, "error", err)
-		c.deps.RecordAudit(ctx, "cloudapi_auth", "deny", "access token or permission rejected; renew the credential")
+		now := c.now().UnixNano()
+		last := c.authFailureLog.Load()
+		if now-last >= int64(time.Minute) && c.authFailureLog.CompareAndSwap(last, now) {
+			c.log.Error("cloudapi: access token or permission rejected; messages are retried until the credential is fixed",
+				"account", c.account, "error", err)
+			c.deps.RecordAudit(ctx, "cloudapi_auth", "deny", "access token or permission rejected; renew the credential")
+		}
 	}
 	return err
 }

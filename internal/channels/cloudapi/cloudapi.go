@@ -66,6 +66,7 @@ type Channel struct {
 	// unknownPhone counts webhook payloads for another phone_number_id.
 	unknownPhone    atomic.Int64
 	unknownPhoneLog atomic.Int64 // unix nanoseconds of the last warning
+	authFailureLog  atomic.Int64 // unix nanoseconds of the last alert
 	now             func() time.Time
 	deps            channels.Deps
 	openAgentDB     func(context.Context) (*sql.DB, func(), error)

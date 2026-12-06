@@ -258,6 +258,11 @@ func (c *acct) run(ctx context.Context) (time.Duration, error) {
 		case *events.Disconnected:
 			c.setState("reconnecting")
 			slog.Warn("bridge: disconnected", "account", c.account)
+		case *events.KeepAliveTimeout:
+			slog.Warn("bridge: WhatsApp keepalive timed out", "account", c.account,
+				"consecutive_failures", e.ErrorCount, "last_success", e.LastSuccess)
+		case *events.KeepAliveRestored:
+			slog.Info("bridge: WhatsApp keepalive recovered", "account", c.account)
 		case *events.LoggedOut:
 			finish("logged out", c.fatal)
 		case *events.StreamReplaced:
@@ -552,7 +557,7 @@ func (c *acct) typing(ctx context.Context, chatID string, active bool) error {
 		return nil
 	}
 	if ok, err := knows(ctx, db, to.String()); err != nil || !ok {
-		return nil
+		return err
 	}
 	return cli.Typing(ctx, to, active)
 }

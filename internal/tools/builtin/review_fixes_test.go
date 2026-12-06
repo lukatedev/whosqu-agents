@@ -245,3 +245,15 @@ func TestSendMessage_RefusalKeepsItsCause(t *testing.T) {
 		t.Fatalf("the refusal lost its cause: %+v %v", res, err)
 	}
 }
+
+func TestSendMediaRejectsEmptyIdempotencyKey(t *testing.T) {
+	tool, id := mediaSetup(t, "items:\n- id: site\n  product: Demo item\n  kind: link\n  url: https://example.com/demo\n",
+		func(context.Context, core.Identity, core.OutboundMessage) error {
+			t.Error("queued an outbound message without an idempotency key")
+			return nil
+		})
+	_, err := tool.Call(t.Context(), core.Invocation{Identity: id, CallID: "send", Args: json.RawMessage(`{"id":"site"}`)})
+	if !errors.Is(err, core.ErrInvalidArgs) {
+		t.Fatalf("missing idempotency key returned %v", err)
+	}
+}

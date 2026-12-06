@@ -60,9 +60,14 @@ func forget(ctx context.Context, dir, account string, jids []string) error {
 		return fmt.Errorf("bridge: forget: %w", err)
 	}
 	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("bridge: forget: %w", err)
+	}
+	defer tx.Rollback()
 	for _, f := range forgettable {
 		var exists bool
-		if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", f.table).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", f.table).Scan(&exists); err != nil {
 			return fmt.Errorf("bridge: forget: %w", err)
 		}
 		if !exists {
@@ -77,10 +82,13 @@ func forget(ctx context.Context, dir, account string, jids []string) error {
 				}
 				value = user
 			}
-			if _, err := db.ExecContext(ctx, "DELETE FROM "+f.table+" WHERE "+f.column+" = ?", value); err != nil {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+f.table+" WHERE "+f.column+" = ?", value); err != nil {
 				return fmt.Errorf("bridge: forget %s: %w", f.table, err)
 			}
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("bridge: forget: %w", err)
 	}
 	return nil
 }

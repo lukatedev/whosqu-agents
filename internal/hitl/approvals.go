@@ -26,9 +26,7 @@ const MaxTTL = 5 * time.Minute
 // OwnerTTL is the lifetime of an owner execution-tool approval.
 const OwnerTTL = 10 * time.Minute
 
-// maxSummaryBytes bounds the args shown to an approver. A longer summary is cut
-// with an explicit marker carrying the total size and the args hash prefix, so
-// truncation is never silent and the approver can tell the view is partial.
+// maxSummaryBytes bounds the args shown to an approver.
 const maxSummaryBytes = 2000
 
 var (
@@ -39,6 +37,7 @@ var (
 	ErrNotPending  = errors.New("hitl: approval already decided")
 	ErrNotApproved = errors.New("hitl: not approved or already used")
 	ErrMismatch    = errors.New("hitl: origin or call differs from the approved one")
+	ErrArgsTooLong = errors.New("hitl: arguments exceed the approval display limit")
 )
 
 // IsExecutionTool reports whether name is a host-execution tool requiring live
@@ -121,7 +120,7 @@ func New(cfg Config) (*DB, error) {
 	}, nil
 }
 
-func (d *DB) redactSummary(raw, argsHash string) string {
+func (d *DB) redactSummary(raw, argsHash string, requireFull bool) (string, error) {
 	s := raw
 	if d.redact != nil {
 		s = d.redact(s)
@@ -130,6 +129,9 @@ func (d *DB) redactSummary(raw, argsHash string) string {
 	s = strings.ToValidUTF8(s, "?")
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > maxSummaryBytes {
+		if requireFull {
+			return "", ErrArgsTooLong
+		}
 		cut := maxSummaryBytes
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
 			cut--
@@ -137,7 +139,7 @@ func (d *DB) redactSummary(raw, argsHash string) string {
 		total := len(s)
 		s = fmt.Sprintf("%s... [TRUNCATED: showing %d of %d bytes; args sha256:%.12s]", s[:cut], cut, total, argsHash)
 	}
-	return s
+	return s, nil
 }
 
 // FormatPrompt renders the human-facing approval request message.
@@ -189,6 +191,10 @@ func (d *DB) Create(ctx context.Context, r Request) (Approval, error) {
 	if !r.Identity.Valid() || r.Identity.Tenant != d.tenant || r.Identity.Turn == "" || r.Call.ID == "" || r.Call.Name == "" {
 		return Approval{}, core.ErrInvalidIdentity
 	}
+	requireFull := r.Effect.RequiresApprovalWhenTainted()
+	if requireFull && len(r.Call.Args) > maxSummaryBytes {
+		return Approval{}, ErrArgsTooLong
+	}
 	hash, err := ArgsHash(r.Call)
 	if err != nil {
 		return Approval{}, err
@@ -208,7 +214,10 @@ func (d *DB) Create(ctx context.Context, r Request) (Approval, error) {
 	if summarySource == "" {
 		summarySource = args
 	}
-	summary := d.redactSummary(summarySource, hash)
+	summary, err := d.redactSummary(summarySource, hash, requireFull)
+	if err != nil {
+		return Approval{}, err
+	}
 
 	now := d.now()
 	if _, err := d.db.ExecContext(ctx, `INSERT INTO approvals

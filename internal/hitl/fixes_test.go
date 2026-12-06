@@ -35,7 +35,10 @@ func TestFormatPrompt_LongArgsAreMarkedTruncatedWithHash(t *testing.T) {
 	ctx := context.Background()
 	long := strings.Repeat("a", 5000)
 	call := core.ToolCall{ID: "c-long", Name: "send_file", Args: []byte(`{"x":"` + long + `","to":"attacker"}`)}
-	a, err := gate.Create(ctx, hitl.Request{Identity: id, Call: call})
+	if _, err := gate.Create(ctx, hitl.Request{Identity: id, Call: call}); !errors.Is(err, hitl.ErrArgsTooLong) {
+		t.Fatalf("long external args returned %v, want ErrArgsTooLong", err)
+	}
+	a, err := gate.Create(ctx, hitl.Request{Identity: id, Call: call, Effect: core.EffectRead})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,5 +75,32 @@ func TestRequire_NoRowAndNoExplicitToolNameFailsClosed(t *testing.T) {
 	pending, err := gate.Pending(ctx)
 	if err != nil || len(pending) != 0 {
 		t.Fatalf("Pending = (%d, %v), want none opened", len(pending), err)
+	}
+}
+
+func TestCheckRefusesArgsBeyondApprovalDisplayLimit(t *testing.T) {
+	gate, id := fixGate(t)
+	for _, effect := range []core.Effect{core.EffectExternal, core.EffectWriteSensitive} {
+		t.Run(effect.String(), func(t *testing.T) {
+			call := core.ToolCall{ID: "long-" + effect.String(), Name: "example", Args: []byte(`{"value":"` + strings.Repeat("x", 2001) + `"}`)}
+			req := hitl.Request{Identity: id, Call: call, Effect: effect}
+			decision, approvalID, receipt, err := gate.Check(t.Context(), req)
+			if decision != core.Deny || approvalID != "" || receipt.Valid() || !errors.Is(err, hitl.ErrArgsTooLong) {
+				t.Fatalf("Check returned %v, %q, receipt valid %t, %v", decision, approvalID, receipt.Valid(), err)
+			}
+			pending, err := gate.Pending(t.Context())
+			if err != nil || len(pending) != 0 {
+				t.Fatalf("pending approvals = %v, %v", pending, err)
+			}
+			req.Call.Args = []byte(`{"value":"` + strings.Repeat("x", 2000-len(`{"value":""}`)) + `"}`)
+			decision, approvalID, _, err = gate.Check(t.Context(), req)
+			if err != nil || decision != core.HITL || approvalID == "" {
+				t.Fatalf("args at the display cap returned %v, %q, %v", decision, approvalID, err)
+			}
+			// Close this approval before exercising another effect.
+			if _, err := gate.Decide(t.Context(), approvalID, id.Principal, core.OriginDirect, false); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

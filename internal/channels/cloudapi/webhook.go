@@ -140,6 +140,12 @@ func (c *Channel) handleEvent(w http.ResponseWriter, r *http.Request) {
 					}
 					if err := c.recordInbound(r.Context(), allIDs, at); err != nil {
 						c.log.Warn("cloudapi: could not record inbound service window", "account", c.account, "message_id", inbound.PlatformID, "error", err)
+						// Let the inbound handler accept during a DB outage. Outbound
+						// checks will retry while the window store is unavailable.
+						if !errors.Is(err, errWindowStoreUnavailable) {
+							http.Error(w, "could not record inbound service window", http.StatusInternalServerError)
+							return
+						}
 					}
 				}
 				if inbound.SentAt.IsZero() {

@@ -346,7 +346,7 @@ func (t *tool) Call(ctx context.Context, inv core.Invocation) (core.ToolResult, 
 				s.drop()
 			}
 			s.mu.Unlock()
-			tail := c.stderrTail()
+			tail := c.proc.redactedStderrTail(c.secrets)
 			s.log.Warn("mcp: tool call failed", "server", s.name, "tool", t.remote, "timeout", errors.Is(ctx.Err(), context.DeadlineExceeded),
 				"err", err, "server_stderr", tail)
 			if t.def.Effect == core.EffectRead {
