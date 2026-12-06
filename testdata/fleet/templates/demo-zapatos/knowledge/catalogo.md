@@ -25,7 +25,7 @@ Precios en pesos colombianos (COP), por par. Estas tablas son la única fuente d
 | Ref | Producto | Color | Tallas con stock | Precio |
 |---|---|---|---|---|
 | SD-410 | Sandalia de playa Rivera | Habano | 34, 36, 38, 40, 42 | $79.900 |
-| SD-415 | Sandalia plana Huila | Dorado | 35, 36, 37, 38 | $89.900 |
+| SD-415 | Sandalia plana Magdalena | Dorado | 35, 36, 37, 38 | $89.900 |
 | BT-520 | Bota de cuero Montaña | Miel | 38, 39, 40, 41, 42, 43, 44 | $289.900 |
 
 ## Accesorios y envío

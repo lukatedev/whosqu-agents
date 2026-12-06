@@ -1,7 +1,7 @@
 schema_version: 1
 id: shop-general
 name: General shop
-description: Generic shop agent (catalog, orders, delivery, handoff to a person). Every business fact is a placeholder the business must fill in.
+description: Generic shop agent (catalog, orders, delivery, handoff to a person). Every business fact is a placeholder the business must fill in. DRAFT consent text without legal review; the business must approve its own notice before serving real customers.
 version: 1.0.0
 kind: community
 language: es-CO
