@@ -20,8 +20,21 @@ Verified against the module cache with Go 1.27.4, `CGO_ENABLED=0`, linux/amd64 a
 | `code.dny.dev/ssrf` | v0.3.0 | MIT | SSRF guard for outbound fetches and HTTP MCP |
 | `go.yaml.in/yaml/v3` | v3.0.6 | MIT and Apache-2.0 | Configuration and YAML templates |
 | `golang.org/x/net` | v0.62.0 (raised by minimum version selection) | BSD-3-Clause | HTML tokenizer and charset detection for `web_fetch` |
+| `golang.org/x/sys` | v0.50.0 (already required indirectly; now imported directly) | BSD-3-Clause | `unix.Openat` with `O_NOFOLLOW` for the knowledge-base directory walk in `internal/rag` |
 
 Other linked indirect modules carry Apache-2.0, MIT, BSD or ISC-style licences (checked from each LICENSE file).
+
+## Python brain (`brain/pyproject.toml`, locked in `brain/uv.lock`)
+
+Python 3.11 or newer. The brain has one third-party runtime dependency. Everything else (HTTP server, ZIP/XML, CSV, HTML, JSON, chunking, HMAC) is the standard library.
+
+| Package | Version | Licence | Why |
+|---|---|---|---|
+| `pypdf` | 7.2.0 (the version the live engine locks; sdist SHA-256 `b2c637b6…`) | BSD-3-Clause | PDF text extraction. Pure Python, no native code. Imported only by the sandboxed parser worker, which gets the package directory mounted read-only; without bubblewrap or without the package the PDF route fails closed |
+| `pytest` (dev group) | locked | MIT | Brain tests |
+| `ruff` (dev group) | 0.17.6 | MIT | `make py-lint` (lint and format check) |
+
+Not approved: `markitdown` (large dependency tree). Office documents stay on the stdlib parsers for `.docx`, `.xlsx` and `.pptx`; legacy `.doc`, `.xls` and `.ppt` are not supported and documents that relied on them must be re-ingested from another format.
 
 ## System tools
 
