@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
-	"os"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -66,6 +66,16 @@ func New(store ext.Store, catalog ext.PlanCatalog, tenant core.Tenant, cfg Confi
 		spec.OwnerReservePercent > 100 || cfg.SenderAI < 0 || cfg.SenderTools < 0 {
 		return nil, errors.New("invalid plan limit")
 	}
+	if !cfg.Development {
+		// Zero means unlimited, so a catalog entry that omits a limit would
+		// silently grant it. Surface that at startup.
+		for name, v := range map[string]int64{"daily_ai_requests": int64(spec.DailyAIRequests),
+			"daily_tool_calls": int64(spec.DailyToolCalls), "daily_cost_micro_usd": spec.DailyCostMicroUSD} {
+			if v == 0 {
+				slog.Warn("plan limit is unset and therefore unlimited", "tenant", string(tenant.ID), "plan", tenant.Plan, "limit", name)
+			}
+		}
+	}
 	return &Enforcer{store: store, id: tenant.ID, spec: spec, cfg: cfg, zone: zone}, nil
 }
 
@@ -101,6 +111,17 @@ func (e *Enforcer) ConsumeTool(ctx context.Context, id core.Identity) error {
 	return e.consume(ctx, id, "tool_calls", e.spec.DailyToolCalls, e.cfg.SenderTools)
 }
 
+// effectiveLimits resolves the tenant and sender ceilings for one counter.
+func (e *Enforcer) effectiveLimits(id core.Identity, kind string, tenantMax, senderMax int) (int, int, error) {
+	if senderMax == 0 && e.spec.GuestSharePercent > 0 && id.EffectiveTrust() < core.TrustStaff {
+		senderMax = tenantMax/100*e.spec.GuestSharePercent + tenantMax%100*e.spec.GuestSharePercent/100
+		if tenantMax > 0 && senderMax == 0 {
+			return 0, 0, fmt.Errorf("%w: sender %s", ErrLimit, kind)
+		}
+	}
+	return tenantMax, senderMax, nil
+}
+
 func (e *Enforcer) consume(ctx context.Context, id core.Identity, kind string, tenantMax, senderMax int) error {
 	if err := e.validate(id); err != nil {
 		return err
@@ -108,11 +129,9 @@ func (e *Enforcer) consume(ctx context.Context, id core.Identity, kind string, t
 	if tenantMax == 0 && senderMax == 0 {
 		return nil
 	}
-	if senderMax == 0 && e.spec.GuestSharePercent > 0 && id.EffectiveTrust() < core.TrustStaff {
-		senderMax = tenantMax/100*e.spec.GuestSharePercent + tenantMax%100*e.spec.GuestSharePercent/100
-		if tenantMax > 0 && senderMax == 0 {
-			return fmt.Errorf("%w: sender %s", ErrLimit, kind)
-		}
+	tenantMax, senderMax, err := e.effectiveLimits(id, kind, tenantMax, senderMax)
+	if err != nil {
+		return err
 	}
 	return e.Write(ctx, id, func(tx *sql.Tx) error {
 		day := time.Now().In(e.zone).Format(time.DateOnly)
@@ -132,6 +151,53 @@ func (e *Enforcer) consume(ctx context.Context, id core.Identity, kind string, t
 		}
 		return nil
 	})
+}
+
+// RefundAI gives back one AI request consumed by ConsumeAI when the model was
+// never actually called (the budget reservation was released). It bypasses the
+// storage quota so a full database cannot strand a refund, and never goes
+// below zero.
+func (e *Enforcer) RefundAI(ctx context.Context, id core.Identity) error {
+	return e.refund(ctx, id, "ai_requests", e.spec.DailyAIRequests, e.cfg.SenderAI)
+}
+
+func (e *Enforcer) refund(ctx context.Context, id core.Identity, kind string, tenantMax, senderMax int) error {
+	if err := e.validate(id); err != nil {
+		return err
+	}
+	if tenantMax == 0 && senderMax == 0 {
+		return nil
+	}
+	tenantMax, senderMax, err := e.effectiveLimits(id, kind, tenantMax, senderMax)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	db, release, err := e.store.Tenant(ctx, e.id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	day := time.Now().In(e.zone).Format(time.DateOnly)
+	if senderMax > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE plan_sender_counters SET count = count - 1
+			WHERE day = ? AND principal = ? AND kind = ? AND count > 0`, day, id.Principal, kind); err != nil {
+			return err
+		}
+	}
+	if tenantMax > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE plan_counters SET count = count - 1
+			WHERE day = ? AND kind = ? AND count > 0`, day, kind); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func counterResult(result sql.Result, err error, kind string) error {
@@ -226,23 +292,12 @@ func (e *Enforcer) write(ctx context.Context, id core.Identity, mutate func(*sql
 
 func (e *Enforcer) checkStorage(ctx context.Context, tx *sql.Tx, memory, before bool) error {
 	if limit := int64(e.spec.DBMaxMB) * MiB; limit > 0 {
-		var path string
+		// WAL pages mostly duplicate main-file pages until a checkpoint, so only
+		// the logical database size counts; checkpoints bound the WAL itself.
 		var size int64
-		if err := tx.QueryRowContext(ctx, `SELECT file, page_count * page_size
-			FROM pragma_database_list, pragma_page_count(), pragma_page_size() WHERE name = 'main'`).Scan(&path, &size); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT page_count * page_size
+			FROM pragma_page_count(), pragma_page_size()`).Scan(&size); err != nil {
 			return err
-		}
-		if path != "" {
-			info, err := os.Stat(path + "-wal")
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			if err == nil {
-				if info.Size() > limit-size {
-					return fmt.Errorf("%w: database and WAL", ErrLimit)
-				}
-				size += info.Size()
-			}
 		}
 		if size > limit || (before && size == limit) {
 			return fmt.Errorf("%w: database", ErrLimit)

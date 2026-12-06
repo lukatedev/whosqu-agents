@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,13 @@ import (
 )
 
 var ErrLimit = errors.New("model budget exhausted")
+
+// ErrReservationNotFound reports a finish for a reservation that does not exist.
+var ErrReservationNotFound = errors.New("budget reservation not found")
+
+// ErrReservationFinalized reports a finish that conflicts with the state the
+// reservation already reached (for example Settle after Release).
+var ErrReservationFinalized = errors.New("budget reservation already finalized")
 
 const DefaultOwnerReservePercent = 25
 
@@ -69,6 +77,9 @@ type Reservation struct {
 	model, purpose, date string
 	estimate             Amount
 }
+
+// Key identifies the reservation in logs. It holds no secret or content.
+func (r *Reservation) Key() string { return r.key }
 
 type Restriction struct {
 	DailyMicroUSD       int64
@@ -256,8 +267,23 @@ func (r *Reservation) finish(ctx context.Context, state string, usage core.Usage
 		return err
 	}
 	n, err := result.RowsAffected()
-	if err != nil || n == 0 {
+	if err != nil {
 		return err
+	}
+	if n == 0 {
+		// Finishing twice into the same state is idempotent; anything else
+		// is a lost or conflicting reservation and must not pass silently.
+		var current string
+		err := tx.QueryRowContext(ctx, `SELECT state FROM budget_reservations WHERE id = ?`, r.key).Scan(&current)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrReservationNotFound
+		case err != nil:
+			return err
+		case current == state:
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrReservationFinalized, current)
 	}
 	if state == "settled" {
 		_, err = tx.ExecContext(ctx, `INSERT INTO usage (reservation_id, day, profile_id, profile_kind, principal_id,
@@ -282,4 +308,48 @@ func (r *Reservation) finish(ctx context.Context, state string, usage core.Usage
 		return l.changeHost(ctx, r.hostDay, delta, false)
 	}
 	return nil
+}
+
+// Sweep charges the full estimate for open reservations past their expiry, as
+// ChargeEstimate does, so a crash or failed settlement cannot leave a hold
+// forever. P8 calls it at startup and on a timer. It returns how many
+// reservations were charged and the joined errors of those that failed.
+func (l *Ledger) Sweep(ctx context.Context) (int, error) {
+	db, release, err := l.store.Tenant(ctx, l.id)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	rows, err := db.QueryContext(ctx, `SELECT id, profile_id, tokens, cost_micro_usd, created_at
+		FROM budget_reservations WHERE state = 'open' AND expires_at < ? ORDER BY expires_at LIMIT 500`, time.Now().UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	var expired []*Reservation
+	for rows.Next() {
+		var profile string
+		var created int64
+		r := &Reservation{ledger: l}
+		if err := rows.Scan(&r.key, &profile, &r.estimate.Tokens, &r.estimate.MicroUSD, &created); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		r.id = core.Identity{Tenant: l.id, Profile: core.ProfileID(profile)}
+		r.hostDay = time.UnixMilli(created).UTC().Format(time.DateOnly)
+		expired = append(expired, r)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+	var failures []error
+	charged := 0
+	for _, r := range expired {
+		if err := r.ChargeEstimate(ctx); err != nil {
+			failures = append(failures, fmt.Errorf("sweep reservation %s: %w", r.key, err))
+			continue
+		}
+		charged++
+		slog.Warn("budget reservation expired and was charged at its estimate", "tenant", string(l.id), "reservation", r.key)
+	}
+	return charged, errors.Join(failures...)
 }
