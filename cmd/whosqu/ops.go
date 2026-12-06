@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -442,6 +443,10 @@ func (c *cliApp) cmdPrivacy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	presentTenants, err := existingTenants(c.home)
+	if err != nil {
+		return err
+	}
 	st, err := store.NewLRU(ctx, c.home, 0)
 	if err != nil {
 		return err
@@ -449,13 +454,19 @@ func (c *cliApp) cmdPrivacy(ctx context.Context, args []string) error {
 	defer st.Close()
 	reg := assemble.NewSubjectRegistry(c.home, st.Engine(), nil)
 	var failures []error
+	applied := 0
 	for _, entry := range entries {
 		switch entry.Kind {
 		case ledger.Erase:
+			applied++
 			if err := applyErasure(ctx, st, reg, entry); err != nil {
 				failures = append(failures, fmt.Errorf("privacy apply for %s: %w", entry.Tenant, err))
 			}
 		case ledger.OptOut, ledger.OptIn:
+			if !presentTenants[entry.Tenant] {
+				continue
+			}
+			applied++
 			if err := applyOptOut(ctx, st, entry); err != nil {
 				failures = append(failures, fmt.Errorf("privacy apply for %s: %w", entry.Tenant, err))
 			}
@@ -467,8 +478,66 @@ func (c *cliApp) cmdPrivacy(ctx context.Context, args []string) error {
 	if err := os.Remove(filepath.Join(string(c.home), ledger.Pending)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("clear restore pending marker: %w", err)
 	}
-	fmt.Fprintf(c.out, "applied %d privacy ledger entries\n", len(entries))
+	fmt.Fprintf(c.out, "applied %d privacy ledger entries\n", applied)
 	return nil
+}
+
+func existingTenants(home config.Home) (map[core.TenantID]bool, error) {
+	out := map[core.TenantID]bool{}
+	entries, err := os.ReadDir(filepath.Join(string(home), "agents"))
+	if errors.Is(err, os.ErrNotExist) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read agents dir: %w", err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		tid := core.TenantID(e.Name())
+		if !core.ValidTenantID(tid) {
+			continue
+		}
+		out[tid] = true
+	}
+	return out, nil
+}
+
+func matchingContacts(ctx context.Context, db *sql.DB, entry ledger.Entry) ([]core.PrincipalID, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, created_at FROM contacts ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	type contactRow struct {
+		id      core.PrincipalID
+		created int64
+	}
+	var all []contactRow
+	for rows.Next() {
+		var c contactRow
+		if err := rows.Scan(&c.id, &c.created); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		all = append(all, c)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	var out []core.PrincipalID
+	for _, c := range all {
+		var ids []ledger.Identity
+		if c.created <= entry.At {
+			ids, err = ledger.Identities(ctx, db, c.id)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if entry.Matches(c.id, ids) {
+			out = append(out, c.id)
+		}
+	}
+	return out, nil
 }
 
 func applyErasure(ctx context.Context, st *store.LRU, reg *assemble.SubjectRegistry, entry ledger.Entry) error {
@@ -477,32 +546,14 @@ func applyErasure(ctx context.Context, st *store.LRU, reg *assemble.SubjectRegis
 		return err
 	}
 	defer release()
-	rows, err := db.QueryContext(ctx, `SELECT id FROM contacts`)
+	matched, err := matchingContacts(ctx, db, entry)
 	if err != nil {
 		return err
 	}
-	var contacts []core.PrincipalID
-	for rows.Next() {
-		var id core.PrincipalID
-		if err := rows.Scan(&id); err != nil {
-			return errors.Join(err, rows.Close())
-		}
-		contacts = append(contacts, id)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
 	var failures []error
-	for _, contact := range contacts {
-		ids, err := ledger.Identities(ctx, db, contact)
-		if err != nil {
+	for _, contact := range matched {
+		if err := reg.Erase(ctx, entry.Tenant, db, contact); err != nil {
 			failures = append(failures, err)
-			continue
-		}
-		if entry.Matches(contact, ids) {
-			if err := reg.Erase(ctx, entry.Tenant, db, contact); err != nil {
-				failures = append(failures, err)
-			}
 		}
 	}
 	return errors.Join(failures...)
@@ -518,32 +569,14 @@ func applyOptOut(ctx context.Context, st *store.LRU, entry ledger.Entry) error {
 	if err != nil {
 		return err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id FROM contacts`)
+	matched, err := matchingContacts(ctx, db, entry)
 	if err != nil {
 		return err
 	}
-	var contacts []core.PrincipalID
-	for rows.Next() {
-		var id core.PrincipalID
-		if err := rows.Scan(&id); err != nil {
-			return errors.Join(err, rows.Close())
-		}
-		contacts = append(contacts, id)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
 	var failures []error
-	for _, contact := range contacts {
-		ids, err := ledger.Identities(ctx, db, contact)
-		if err != nil {
+	for _, contact := range matched {
+		if _, err := rt.ReplayOptOut(ctx, contact, entry.Kind == ledger.OptOut, entry.At); err != nil {
 			failures = append(failures, err)
-			continue
-		}
-		if entry.Matches(contact, ids) {
-			if _, err := rt.ReplayOptOut(ctx, contact, entry.Kind == ledger.OptOut, entry.At); err != nil {
-				failures = append(failures, err)
-			}
 		}
 	}
 	return errors.Join(failures...)

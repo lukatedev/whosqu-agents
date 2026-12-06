@@ -330,3 +330,37 @@ func TestGateway_BlocksOperatorSecretToCustomBaseURL(t *testing.T) {
 		t.Fatalf("tenant credential or redirect handling: %v, custom %d, redirected %d", err, customCalls.Load(), redirected.Load())
 	}
 }
+
+// Regression for Finding #9: DefaultPrices includes all legacy opencode-go/* and
+// newer Gemini/OpenAI/Anthropic catalog models, all valid and priceable.
+func TestGateway_DefaultPricesIncludesOpenCodeGoAndCatalogParity(t *testing.T) {
+	prices := DefaultPrices()
+	required := []string{
+		"gemini/gemini-4-carbon", "gemini/gemini-4-argon", "gemini/gemini-4-neon", "gemini/gemini-4-hydrogen",
+		"gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite", "gemini/gemini-3.1-flash-lite", "gemini/gemini-embedding-2",
+		"openai/gpt-6.2-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra", "openai/gpt-6-luna",
+		"openai/gpt-5.4-mini", "openai/gpt-5.4-nano", "openai/text-embedding-3-small", "openai/text-embedding-3-large",
+		"responses/gpt-6.2-sol", "responses/gpt-6.1-sol", "responses/gpt-6.1-terra", "responses/gpt-6-luna",
+		"responses/gpt-5.4-mini", "responses/gpt-5.4-nano", "responses/text-embedding-3-small", "responses/text-embedding-3-large",
+		"anthropic/claude-fable-5-2", "anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5",
+		"opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4-pro",
+		"opencode-go/glm-5.3", "opencode-go/glm-5.3-flash", "opencode-go/glm-5.4",
+		"opencode-go/hy3", "opencode-go/hy4", "opencode-go/hy4-flash",
+		"opencode-go/kimi-k3", "opencode-go/kimi-k3.1-pro", "opencode-go/longcat-2.5",
+		"opencode-go/mimo-v2.6-flash", "opencode-go/mimo-v2.6-pro",
+		"opencode-go/minimax-m3.1-flash", "opencode-go/minimax-m4", "opencode-go/step-5",
+	}
+	for _, ref := range required {
+		p, ok := prices[ref]
+		if !ok {
+			t.Errorf("DefaultPrices missing %q", ref)
+			continue
+		}
+		if !p.valid() {
+			t.Errorf("DefaultPrices[%q] invalid: %+v", ref, p)
+		}
+		if _, err := p.cost(core.Usage{InputTokens: 1000, CachedTokens: 100, OutputTokens: 500}, 0); err != nil {
+			t.Errorf("DefaultPrices[%q].cost failed: %v", ref, err)
+		}
+	}
+}

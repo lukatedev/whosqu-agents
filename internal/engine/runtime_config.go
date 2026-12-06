@@ -290,7 +290,10 @@ func ParseRuntime(data []byte) (RuntimeConfig, error) {
 
 // Validate checks invariants on RuntimeConfig.
 func (c *RuntimeConfig) Validate() error {
-	if c.Budget.DailyUSD < 0 || c.Budget.MonthlyUSD < 0 || c.Budget.DailyTokens < 0 || c.Budget.MonthlyTokens < 0 {
+	if !(c.Budget.DailyUSD >= 0 && c.Budget.DailyUSD <= 1e9) || !(c.Budget.MonthlyUSD >= 0 && c.Budget.MonthlyUSD <= 1e9) {
+		return errors.New("runtime.yaml: budget USD ceilings must be finite and between 0 and 1e9")
+	}
+	if c.Budget.DailyTokens < 0 || c.Budget.MonthlyTokens < 0 {
 		return errors.New("runtime.yaml: budget ceilings cannot be negative")
 	}
 	if c.Budget.OwnerReservePercent < 0 || c.Budget.OwnerReservePercent > 90 {
@@ -337,6 +340,9 @@ func (c *RuntimeConfig) Validate() error {
 		return errors.New("runtime.yaml: retention_days cannot be negative")
 	}
 	if c.Consent.Enabled {
+		if strings.TrimSpace(c.Consent.Version) == "" {
+			return errors.New("runtime.yaml: consent.version is required when consent.enabled is true")
+		}
 		var err error
 		if c.Consent.OptOut, err = normalizeKeywords(c.Consent.OptOut, DefaultOptOut); err != nil {
 			return fmt.Errorf("runtime.yaml: consent.opt_out: %w", err)

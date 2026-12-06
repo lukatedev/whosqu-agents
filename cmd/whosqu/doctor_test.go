@@ -110,4 +110,31 @@ profiles:
 			t.Fatal("expected doctor --security to fail on unattended_search + sensitive tool")
 		}
 	})
+
+	t.Run("opencode-go catalog model passes and unpriced model fails", func(t *testing.T) {
+		okYAML := `name: Priced Shop
+timezone: UTC
+plan: starter
+profiles:
+  customer:
+    kind: public
+    models: [opencode-go/kimi-k3]
+`
+		home := setupHardenedHome(t, okYAML)
+		if rep := RunDoctor(t.Context(), home, true); rep.HasFailures() {
+			t.Fatalf("expected opencode-go/kimi-k3 to pass doctor --security, got %+v", rep.Findings)
+		}
+		badYAML := `name: Unpriced Shop
+timezone: UTC
+plan: starter
+profiles:
+  customer:
+    kind: public
+    models: [openai/nonexistent-unpriced-model]
+`
+		home2 := setupHardenedHome(t, badYAML)
+		if rep := RunDoctor(t.Context(), home2, true); !rep.HasFailures() {
+			t.Fatal("expected doctor --security to fail on unpriced model")
+		}
+	})
 }

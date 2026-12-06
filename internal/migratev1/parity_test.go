@@ -2,14 +2,20 @@ package migratev1
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
@@ -279,4 +285,389 @@ profiles:
 			t.Errorf("missing security normalisation report %q in %v", want, res.info)
 		}
 	}
+}
+
+// Regression for Finding #1: UpgradeHomeOpts must validate --plan/--drop-profile
+// upfront, roll back completely on any failure, and never create an empty engine.db
+// when UpgradeEngineDB fails.
+func TestMigrateV1_RollbackOnFailureAndNoEmptyEngineDB(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unknown plan tenant rejected before touching dstHome", func(t *testing.T) {
+		src := legacyHome(t)
+		parent := t.TempDir()
+		dst := config.Home(filepath.Join(parent, "new"))
+		_, err := UpgradeHomeOpts(ctx, src, dst, HomeOptions{
+			Plans: map[core.TenantID]string{"ghost": "development"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "unknown tenant") {
+			t.Fatalf("expected unknown tenant error, got %v", err)
+		}
+		if _, statErr := os.Lstat(string(dst)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("dstHome must not exist after upfront failure: %v", statErr)
+		}
+		if entries, _ := os.ReadDir(parent); len(entries) != 0 {
+			t.Fatalf("staging dirs left behind: %v", entries)
+		}
+	})
+
+	t.Run("failed UpgradeEngineDB does not run syncEngineTenants or leave dstHome", func(t *testing.T) {
+		src := legacyHome(t)
+		// Replace engine.db with an unsupported version (v3) so UpgradeEngineDB fails.
+		badEng := buildLegacy(t, "engine", 3, "")
+		raw, err := os.ReadFile(badEng)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(src.EngineDB(), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		parent := t.TempDir()
+		dst := config.Home(filepath.Join(parent, "new"))
+		reps, err := UpgradeHomeOpts(ctx, src, dst, HomeOptions{})
+		if err == nil || !strings.Contains(err.Error(), "engine.db") {
+			t.Fatalf("expected engine.db failure, got %v", err)
+		}
+		if hasPrefixIn(reps["shop"].Converted, "engine.db tenants row synced") {
+			t.Fatalf("syncEngineTenants ran despite failed UpgradeEngineDB: %v", reps["shop"].Converted)
+		}
+		if _, statErr := os.Lstat(string(dst)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("dstHome left behind on engine.db failure: %v", statErr)
+		}
+		if entries, _ := os.ReadDir(parent); len(entries) != 0 {
+			t.Fatalf("staging dirs left behind: %v", entries)
+		}
+	})
+
+	t.Run("partial tenant failure rolls back entire dstHome", func(t *testing.T) {
+		src := legacyHome(t)
+		badTenantDir := filepath.Join(string(src), "agents", "broken")
+		if err := os.MkdirAll(badTenantDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dbBytes, _ := os.ReadFile(buildLegacy(t, "agent", 10, agentSeed))
+		if err := os.WriteFile(filepath.Join(badTenantDir, "agent.db"), dbBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badTenantDir, "agent.yaml"), []byte("unknown_field: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		parent := t.TempDir()
+		dst := config.Home(filepath.Join(parent, "new"))
+		if _, err := UpgradeHomeOpts(ctx, src, dst, HomeOptions{}); err == nil {
+			t.Fatal("expected broken tenant failure")
+		}
+		if _, statErr := os.Lstat(string(dst)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("half-migrated dstHome left behind: %v", statErr)
+		}
+		if entries, _ := os.ReadDir(parent); len(entries) != 0 {
+			t.Fatalf("staging dirs left behind: %v", entries)
+		}
+	})
+}
+
+// Regression for Finding #2: UpgradeHome migrates privacy-ledger.jsonl ("agent" -> "tenant"),
+// copies global/rules.md and plans.yaml, and reports other top-level files in HomeSkipKey.
+func TestMigrateV1_MigratesHomeLedgerGlobalRulesPlansAndReportsRest(t *testing.T) {
+	ctx := context.Background()
+	src := legacyHome(t)
+
+	// Write legacy privacy-ledger.jsonl using legacy "agent" field.
+	sample := ledger.New(ledger.OptOut, "shop", "c-guest", []ledger.Identity{{Platform: "whatsapp", Kind: "phone", Value: "570000000001"}}, time.UnixMilli(1700000000000))
+	rawMap := map[string]any{
+		"v":          sample.Version,
+		"at":         sample.At,
+		"kind":       sample.Kind,
+		"agent":      string(sample.Tenant),
+		"salt":       sample.Salt,
+		"contact":    sample.Contact,
+		"identities": sample.Identities,
+	}
+	line, err := json.Marshal(rawMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(string(src), ledger.Name), append(line, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(string(src), "global"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(string(src), "global", "rules.md"), []byte("# Global rules\nBe polite.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(string(src), "plans.yaml"), []byte("plans:\n  custom: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"vault.age":              "synthetic-vault-placeholder",
+		"customer-keys.identity": "synthetic-identity-placeholder",
+		"notes.txt":              "stray top-level note",
+	} {
+		if err := os.WriteFile(filepath.Join(string(src), name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dst := config.Home(filepath.Join(t.TempDir(), "new"))
+	reps, err := UpgradeHome(ctx, src, dst)
+	if err != nil {
+		t.Fatalf("UpgradeHome: %v", err)
+	}
+
+	// Verify privacy-ledger.jsonl migrated with mode 0600 and tenant field.
+	dstLedger := ledger.Path(dst)
+	info, err := os.Stat(dstLedger)
+	if err != nil {
+		t.Fatalf("migrated ledger missing: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("ledger mode = %o, want 0600", info.Mode().Perm())
+	}
+	gotEntries, err := ledger.Read(dstLedger)
+	if err != nil || len(gotEntries) != 1 || gotEntries[0].Tenant != "shop" {
+		t.Fatalf("migrated ledger entries: %+v err=%v", gotEntries, err)
+	}
+	if !gotEntries[0].Matches("c-guest", []ledger.Identity{{Platform: "whatsapp", Kind: "phone", Value: "570000000001"}}) {
+		t.Fatal("migrated ledger entry no longer matches contact")
+	}
+
+	// Verify global/rules.md and plans.yaml copied.
+	if b, err := os.ReadFile(filepath.Join(string(dst), "global", "rules.md")); err != nil || string(b) != "# Global rules\nBe polite.\n" {
+		t.Fatalf("global/rules.md: %q err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(dst.PlansFile()); err != nil || string(b) != "plans:\n  custom: {}\n" {
+		t.Fatalf("plans.yaml: %q err=%v", string(b), err)
+	}
+
+	// Verify unmigrated top-level files were NOT copied and ARE reported in HomeSkipKey.
+	homeSkipped := strings.Join(reps[HomeSkipKey].Skipped, "\n")
+	for _, name := range []string{"vault.age", "customer-keys.identity", "notes.txt"} {
+		if _, err := os.Lstat(filepath.Join(string(dst), name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s should not be copied to dstHome", name)
+		}
+		if !strings.Contains(homeSkipped, name) {
+			t.Errorf("%s not reported in HomeSkipKey.Skipped: %q", name, homeSkipped)
+		}
+	}
+}
+
+// Regression for Finding #3: whatsmeow -> wa-bridge across DB tables and pending
+// inbox/outbox payload_json, plus conversations.principal_id backfill.
+func TestMigrateV1_WhatsmeowChannelMappingAndPrincipalBackfill(t *testing.T) {
+	ctx := context.Background()
+	seed := `
+INSERT INTO contacts (id, display_name, trust, created_at) VALUES
+  ('c-msg', 'FromMsg', 'guest', 1),
+  ('c-id', 'FromIdent', 'guest', 2);
+INSERT INTO contact_identities (platform, kind, value, contact_id) VALUES
+  ('whatsapp', 'phone', '573000000088', 'c-id');
+INSERT INTO conversations (id, channel, account, chat_id, group_id, profile_id, created_at, last_activity_at) VALUES
+  ('conv-direct-msg', 'whatsmeow', 'main', '573000000011@s.whatsapp.net', '', 'customer', 1, 1),
+  ('conv-direct-id', 'whatsmeow', 'main', '573000000088@s.whatsapp.net', '', 'customer', 1, 1),
+  ('conv-group', 'whatsmeow', 'main', '1203630001@g.us', '1203630001@g.us', 'customer', 1, 1);
+INSERT INTO messages (id, conversation_id, contact_id, role, parts_json, created_at) VALUES
+  ('m-direct', 'conv-direct-msg', 'c-msg', 'user', '[{"text":"hi"}]', 1);
+INSERT INTO handoffs (conversation_id, cause, started_at) VALUES
+  ('conv-direct-msg', 'request', 10);
+INSERT INTO inbox (id, channel, account, platform_id, payload_json, state, received_at) VALUES
+  ('in-pend', 'whatsmeow', 'main', 'p1', '{"Channel":"whatsmeow","Account":"main","ChatID":"573000000011@s.whatsapp.net","Text":"hola"}', 'pending', 10);
+INSERT INTO outbox (id, idempotency_key, channel, account, chat_id, payload_json, state, created_at) VALUES
+  ('out-uuid-1', 'k-pend', 'whatsmeow', 'main', '573000000011@s.whatsapp.net', '{"Channel":"whatsmeow","Account":"main","ChatID":"573000000011@s.whatsapp.net","Text":"reply"}', 'pending', 10);
+INSERT INTO proactive_sends (id, created_at, profile_id, principal_id, channel, account, chat_id, text_sha, state) VALUES
+  ('ps1', 10, 'customer', 'c-msg', 'whatsmeow', 'main', '573000000011@s.whatsapp.net', 'abc', 'queued');
+`
+	src := buildLegacy(t, "agent", 10, seed)
+	dst := filepath.Join(t.TempDir(), "agent.db")
+	if _, err := UpgradeAgentDB(ctx, src, dst); err != nil {
+		t.Fatalf("UpgradeAgentDB: %v", err)
+	}
+	db := openNew(t, dst)
+
+	// No legacy 'whatsmeow' channel remains in any table.
+	for _, tbl := range []string{"conversations", "inbox", "outbox", "proactive_sends"} {
+		if n := count(t, db, "SELECT count(*) FROM "+tbl+" WHERE channel = 'whatsmeow'"); n != 0 {
+			t.Errorf("%s still has %d whatsmeow rows", tbl, n)
+		}
+		if n := count(t, db, "SELECT count(*) FROM "+tbl+" WHERE channel = 'wa-bridge'"); n == 0 {
+			t.Errorf("%s missing migrated wa-bridge rows", tbl)
+		}
+	}
+
+	// Active handoff stays attached to the wa-bridge conversation.
+	if n := count(t, db, "SELECT count(*) FROM handoffs h JOIN conversations c ON c.id = h.conversation_id WHERE c.channel = 'wa-bridge' AND c.id = 'conv-direct-msg'"); n != 1 {
+		t.Fatal("handoff not preserved on wa-bridge conversation")
+	}
+
+	// Pending inbox/outbox JSON payloads have Channel rewritten to wa-bridge.
+	for _, q := range []string{
+		"SELECT payload_json FROM inbox WHERE id = 'in-pend'",
+		"SELECT payload_json FROM outbox WHERE idempotency_key = 'k-pend'",
+	} {
+		var raw string
+		if err := db.QueryRow(q).Scan(&raw); err != nil {
+			t.Fatal(q, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc["Channel"] != "wa-bridge" {
+			t.Errorf("%s payload Channel = %v, want wa-bridge", q, doc["Channel"])
+		}
+	}
+
+	// conversations.principal_id backfilled for direct chats, left empty for group chat.
+	for id, want := range map[string]string{
+		"conv-direct-msg": "c-msg",
+		"conv-direct-id":  "c-id",
+		"conv-group":      "",
+	} {
+		var got string
+		if err := db.QueryRow("SELECT principal_id FROM conversations WHERE id = ?", id).Scan(&got); err != nil {
+			t.Fatal(id, err)
+		}
+		if got != want {
+			t.Errorf("conversation %s principal_id = %q, want %q", id, got, want)
+		}
+	}
+}
+
+// Regression for Finding #10 & #15: consent-notice-only reported loudly, job
+// profile/target validation, and NaN/Inf USD budget rejection.
+func TestMigrateV1_ConsentNoticeOnlyJobValidationAndBudgetNaNInf(t *testing.T) {
+	t.Run("consent version without enabled is reported in skipped", func(t *testing.T) {
+		y := `name: Notice Shop
+timezone: UTC
+profiles:
+  customer:
+    public: true
+    models: [gemini/gemini-2.5-flash]
+consent:
+  version: v1
+  notice: Legacy notice text
+  enabled: false
+`
+		res, err := convertAgentConfig("notice", []byte(y), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasPrefixIn(res.skipped, "consent: version") {
+			t.Fatalf("consent notice-only disablement not reported: %v", res.skipped)
+		}
+	})
+
+	t.Run("job with unknown profile fails", func(t *testing.T) {
+		y := `name: Job Shop
+timezone: UTC
+profiles:
+  owner:
+    public: false
+    models: [gemini/gemini-2.5-flash]
+jobs:
+  - name: bad
+    cron: "0 8 * * *"
+    profile: ghost
+    prompt: "hello"
+`
+		if _, err := convertAgentConfig("jobshop", []byte(y), nil); err == nil || !strings.Contains(err.Error(), "unknown profile") {
+			t.Fatalf("unknown job profile accepted: %v", err)
+		}
+	})
+
+	t.Run("job whose deliver_to becomes empty after removed channels is dropped and reported", func(t *testing.T) {
+		y := `name: Job Shop
+timezone: UTC
+profiles:
+  owner:
+    public: false
+    models: [gemini/gemini-2.5-flash]
+jobs:
+  - name: tg-only
+    cron: "0 8 * * *"
+    profile: owner
+    prompt: "hello"
+    deliver_to:
+      - {channel: telegram, account: bot, chat: "123"}
+`
+		res, err := convertAgentConfig("jobshop", []byte(y), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := engine.ParseRuntime(res.runtimeYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rt.Jobs) != 0 {
+			t.Fatalf("expected telegram-only job to be dropped, got %+v", rt.Jobs)
+		}
+		if !hasPrefixIn(res.skipped, "all deliver_to targets used removed channel kinds") {
+			t.Fatalf("dropped job not reported: %v", res.skipped)
+		}
+	})
+
+	t.Run("NaN and Inf USD ceilings rejected", func(t *testing.T) {
+		for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 1e12} {
+			val := v
+			if _, err := ceilingUSD("daily_usd", &val, 1.0); err == nil {
+				t.Errorf("ceilingUSD(%v) accepted", v)
+			}
+		}
+	})
+}
+
+// Regression for Finding #11, #13, #14: dry-run parity with copyTree, unmapped
+// legacy column rejection, and symlink -wal rejection.
+func TestMigrateV1_DryRunCopyTreeUnmappedColAndSymlinkWAL(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dry-run reports skipped files and rejects FIFO", func(t *testing.T) {
+		src := legacyHome(t)
+		shop := filepath.Join(string(src), "agents", "shop")
+		if err := os.Symlink("/etc/hostname", filepath.Join(shop, "link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shop, "old.bak"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dst := config.Home(filepath.Join(t.TempDir(), "dry"))
+		reps, err := UpgradeHomeOpts(ctx, src, dst, HomeOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("dry-run failed: %v", err)
+		}
+		joined := strings.Join(reps["shop"].Skipped, "\n")
+		if !strings.Contains(joined, "link.txt") || !strings.Contains(joined, "old.bak") {
+			t.Fatalf("dry-run omitted skipped entries: %q", joined)
+		}
+		if err := syscall.Mkfifo(filepath.Join(shop, "files", "pipe"), 0o600); err != nil {
+			t.Skip("mkfifo:", err)
+		}
+		if _, err := UpgradeHomeOpts(ctx, src, dst, HomeOptions{DryRun: true}); err == nil || !strings.Contains(err.Error(), "unexpected file type") {
+			t.Fatalf("dry-run accepted FIFO: %v", err)
+		}
+	})
+
+	t.Run("unmapped legacy source column fails loudly", func(t *testing.T) {
+		src := buildLegacy(t, "agent", 10, agentSeed)
+		execOn(t, src, "ALTER TABLE agent_state ADD COLUMN extra_legacy TEXT")
+		dst := filepath.Join(t.TempDir(), "agent.db")
+		if _, err := UpgradeAgentDB(ctx, src, dst); err == nil || !strings.Contains(err.Error(), "extra_legacy") {
+			t.Fatalf("unmapped column accepted: %v", err)
+		}
+		if _, statErr := os.Lstat(dst); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("destination left behind after unmapped column error")
+		}
+	})
+
+	t.Run("symlink -wal rejected", func(t *testing.T) {
+		src := buildLegacy(t, "agent", 10, agentSeed)
+		_ = os.Remove(src + "-wal")
+		if err := os.Symlink("/etc/hostname", src+"-wal"); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(t.TempDir(), "agent.db")
+		if _, err := UpgradeAgentDB(ctx, src, dst); err == nil {
+			t.Fatal("symlink -wal accepted")
+		}
+	})
 }

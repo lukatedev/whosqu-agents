@@ -178,7 +178,39 @@ func (rt *runtime) submit(chat, key string, job func()) bool {
 
 func (rt *runtime) mergeable(it bus.Item) bool {
 	m := it.Message
-	return m.Vote == nil && len(m.Attachments) == 0 && !strings.HasPrefix(strings.TrimSpace(m.Text), "#")
+	if m.Vote != nil || len(m.Attachments) > 0 || strings.TrimSpace(m.Text) == "" {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(m.Text), "#") {
+		return false
+	}
+	if _, _, ok := hitl.ParseCommand(m.Text); ok {
+		return false
+	}
+	kw := Keyword(m.Text)
+	if rt.rtCfg.Consent.Enabled {
+		optOut := rt.rtCfg.Consent.OptOut
+		if len(optOut) == 0 {
+			optOut = DefaultOptOut
+		}
+		optIn := rt.rtCfg.Consent.OptIn
+		if len(optIn) == 0 {
+			optIn = DefaultOptIn
+		}
+		if slices.Contains(optOut, kw) || slices.Contains(optIn, kw) || rt.matchesConsentAccept(m.Text) {
+			return false
+		}
+	}
+	if rt.rtCfg.Handoff.Enabled {
+		handoffWords := rt.rtCfg.Handoff.Keywords
+		if len(handoffWords) == 0 {
+			handoffWords = DefaultHandoffKeywords
+		}
+		if slices.Contains(handoffWords, kw) {
+			return false
+		}
+	}
+	return true
 }
 
 func (rt *runtime) dispatch(ctx context.Context) error {
@@ -429,7 +461,8 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 	if err != nil {
 		return true, err
 	}
-	if handled, err := rt.handoffFlow(ctx, id, it, convID); handled || err != nil {
+	tainted := verdict.Taint || id.Trust == core.TrustUntrusted
+	if handled, err := rt.handoffFlow(ctx, id, it, convID, tainted); handled || err != nil {
 		return err != nil, err
 	}
 
@@ -452,7 +485,6 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 		}
 		if len(existing) == 0 {
 			uMsg := userMessageFromInbound(msg, id.Trust)
-			tainted := verdict.Taint || id.Trust == core.TrustUntrusted
 			if err := rt.ctxMgr.Append(ctx, id, uMsg, tainted); err != nil {
 				return true, err
 			}

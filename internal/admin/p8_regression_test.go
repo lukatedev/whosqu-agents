@@ -16,6 +16,7 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/brainclient"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/internal/rag"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
@@ -255,5 +256,49 @@ func TestP8AdminRecordsAuditAfterClientCancellation(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "synthetic backend error") {
 		t.Fatal("backend error leaked to client")
+	}
+}
+
+// Regression for Finding #12: PATCH /v1/agents/{agent}/contacts/{contact} writes
+// ledger.OptOut and ledger.OptIn entries to privacy-ledger.jsonl.
+func TestAdminPatchContactRecordsOptOutAndOptInInPrivacyLedger(t *testing.T) {
+	home, eng, s := setupTwoTenantEngine(t)
+	token := p8Token(t, s)
+	ctx := t.Context()
+
+	db, rel, err := eng.Store().Tenant(ctx, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO contacts (id, display_name, trust, created_at) VALUES ('c-patch', 'Synthetic User', 'customer', 1);
+		INSERT INTO contact_identities (platform, kind, value, contact_id) VALUES ('whatsapp', 'phone', '573000000055', 'c-patch');
+	`); err != nil {
+		rel()
+		t.Fatal(err)
+	}
+	rel()
+
+	tTrue, tFalse := true, false
+	if w := p8Request(t, s, token, http.MethodPatch, "/v1/agents/tenant-a/contacts/c-patch", map[string]any{"opt_out": &tTrue}); w.Code != http.StatusOK {
+		t.Fatalf("patch opt_out=true: %d %s", w.Code, w.Body.String())
+	}
+	if w := p8Request(t, s, token, http.MethodPatch, "/v1/agents/tenant-a/contacts/c-patch", map[string]any{"opt_out": &tFalse}); w.Code != http.StatusOK {
+		t.Fatalf("patch opt_out=false: %d %s", w.Code, w.Body.String())
+	}
+
+	entries, err := ledger.Read(ledger.Path(home))
+	if err != nil {
+		t.Fatalf("ledger.Read: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 ledger entries (opt_out + opt_in), got %d: %+v", len(entries), entries)
+	}
+	ids := []ledger.Identity{{Platform: "whatsapp", Kind: "phone", Value: "573000000055"}}
+	if entries[0].Kind != ledger.OptOut || entries[0].Tenant != "tenant-a" || !entries[0].Matches("c-patch", ids) {
+		t.Errorf("first ledger entry unexpected: %+v", entries[0])
+	}
+	if entries[1].Kind != ledger.OptIn || entries[1].Tenant != "tenant-a" || !entries[1].Matches("c-patch", ids) {
+		t.Errorf("second ledger entry unexpected: %+v", entries[1])
 	}
 }

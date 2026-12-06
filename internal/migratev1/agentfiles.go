@@ -43,7 +43,14 @@ func readRegular(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() || info.Size() > maxLegacyFile {
 		return nil, fmt.Errorf("%s: not a regular file of at most %d bytes", filepath.Base(path), maxLegacyFile)
 	}
-	return io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxLegacyFile+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxLegacyFile {
+		return nil, fmt.Errorf("%s: exceeds %d bytes", filepath.Base(path), maxLegacyFile)
+	}
+	return data, nil
 }
 
 // readLegacyKeys decrypts a tenant's legacy customer-keys.age with the legacy X25519

@@ -553,10 +553,14 @@ func ceilingUSD(name string, v *float64, def float64) (float64, error) {
 	switch {
 	case v == nil:
 		return def, nil
+	case math.IsNaN(*v) || math.IsInf(*v, 0):
+		return 0, fmt.Errorf("budget.%s: invalid amount", name)
 	case *v < 0:
 		return 0, nil
 	case *v == 0:
 		return 0, fmt.Errorf("budget.%s: 0 (allow nothing) has no v1 equivalent; use paused: true or a positive limit", name)
+	case *v > 1e9:
+		return 0, fmt.Errorf("budget.%s: exceeds maximum ceiling", name)
 	}
 	return *v, nil
 }
@@ -591,7 +595,7 @@ func (c *conv) budget() error {
 	if user != (lRate{}) {
 		pm, burst = user.PerMinute, user.Burst
 	}
-	if pm != math.Trunc(pm) || pm < 1 || burst < 1 {
+	if math.IsNaN(pm) || math.IsInf(pm, 0) || pm != math.Trunc(pm) || pm < 1 || pm > 1e6 || burst < 1 {
 		return errors.New("rate_limits.user: per_minute must be a whole number >= 1 and burst >= 1 in v1")
 	}
 	c.rt.Rates = engine.RateSpec{PerMinute: int(pm), Burst: burst}
@@ -678,6 +682,9 @@ func (c *conv) consent() error {
 		OptOut:  k.OptOut,
 		OptIn:   k.OptIn,
 	}
+	if k.Version != "" && !k.Enabled {
+		c.skip("consent", fmt.Sprintf("version %q was set with enabled: false; v1 requires consent.enabled: true to enforce the consent notice (enable consent.enabled in runtime.yaml to keep the notice gate active)", k.Version))
+	}
 	if k.Notice != "" {
 		c.out.notice = k.Notice
 		c.rt.Consent.NoticeFile = noticeFileName
@@ -695,12 +702,24 @@ func (c *conv) handoff() error {
 }
 
 func (c *conv) prices() error {
-	if len(c.f.Prices) == 0 {
-		return nil
+	if len(c.f.Prices) > 0 {
+		c.rt.Prices = make(map[string]engine.PriceSpec, len(c.f.Prices))
+		for model, p := range c.f.Prices {
+			c.rt.Prices[model] = engine.PriceSpec{Input: p.Input, Cached: p.Cached, Output: p.Output}
+		}
 	}
-	c.rt.Prices = make(map[string]engine.PriceSpec, len(c.f.Prices))
-	for model, p := range c.f.Prices {
-		c.rt.Prices[model] = engine.PriceSpec{Input: p.Input, Cached: p.Cached, Output: p.Output}
+	merged := c.rt.MergedPrices()
+	names := make([]string, 0, len(c.agent.Profiles))
+	for n := range c.agent.Profiles {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		for _, model := range c.agent.Profiles[n].Models {
+			if _, ok := merged[model]; !ok {
+				c.out.info = append(c.out.info, fmt.Sprintf("profile %s model %q: no price in default catalog or runtime.yaml prices (will fail at runtime unless a price override is added)", n, model))
+			}
+		}
 	}
 	return nil
 }
@@ -744,12 +763,25 @@ func (c *conv) outboundAndJobs() error {
 			c.out.info = append(c.out.info, fmt.Sprintf("job %q: dropped (referenced dropped profile %s)", j.Name, j.Profile))
 			continue
 		}
+		prof, ok := c.agent.Profiles[j.Profile]
+		if !ok {
+			return fmt.Errorf("%s: unknown profile %q", where, j.Profile)
+		}
 		if j.Kind != "" && j.Kind != "agent_prompt" {
 			return fmt.Errorf("%s: unsupported job kind %q", where, j.Kind)
 		}
 		to, err := c.targets(where+".deliver_to", j.DeliverTo)
 		if err != nil {
 			return err
+		}
+		if len(j.DeliverTo) > 0 && len(to) == 0 {
+			c.skip(where, fmt.Sprintf("job %q dropped: all deliver_to targets used removed channel kinds", j.Name))
+			continue
+		}
+		for _, t := range to {
+			if len(prof.Channels) > 0 && !slices.Contains(prof.Channels, t.Channel) {
+				return fmt.Errorf("%s: deliver_to channel %q is not allowed on profile %q", where, t.Channel, j.Profile)
+			}
 		}
 		job := agentjob.Job{Name: j.Name, Cron: j.Cron, Timezone: j.Timezone, Profile: core.ProfileID(j.Profile),
 			Prompt: j.Prompt, DeliverTo: to, CatchupMinutes: 30}

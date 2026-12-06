@@ -85,15 +85,12 @@ func (rt *runtime) optOut(ctx context.Context, id core.Identity, it bus.Item, it
 	}
 	switch {
 	case !out && slices.Contains(optOutWords, word):
-		// Record in the durable privacy ledger before updating the DB so a
-		// crash or retry preserves the opt-out (F-094).
+		// Record in the durable privacy ledger first for F-094 durability, then
+		// queue the idempotent confirmation before updating the DB state so a
+		// transient outbox error leaves the incoming opt-out retryable.
 		if err := ledger.Record(ctx, rt.e.opts.Home, rt.db, rt.tenant, id.Principal, ledger.OptOut); err != nil {
 			return false, err
 		}
-		if err := rt.router.SetOptOut(ctx, id.Principal, true); err != nil {
-			return false, err
-		}
-		rt.recordAudit(ctx, id, "opt_out", core.Allow, "contact opted out")
 		if err := rt.send(ctx, id, core.OutboundMessage{
 			TenantID:       rt.tenant,
 			IdempotencyKey: "optout:" + it.ID,
@@ -105,14 +102,14 @@ func (rt *runtime) optOut(ctx context.Context, id core.Identity, it bus.Item, it
 		}); err != nil {
 			return false, err
 		}
+		if err := rt.router.SetOptOut(ctx, id.Principal, true); err != nil {
+			return false, err
+		}
+		rt.recordAudit(ctx, id, "opt_out", core.Allow, "contact opted out")
 	case out && slices.Contains(optInWords, word):
 		if err := ledger.Record(ctx, rt.e.opts.Home, rt.db, rt.tenant, id.Principal, ledger.OptIn); err != nil {
 			return false, err
 		}
-		if err := rt.router.SetOptOut(ctx, id.Principal, false); err != nil {
-			return false, err
-		}
-		rt.recordAudit(ctx, id, "opt_out", core.Allow, "contact opted in again")
 		if err := rt.send(ctx, id, core.OutboundMessage{
 			TenantID:       rt.tenant,
 			IdempotencyKey: "optin:" + it.ID,
@@ -124,6 +121,10 @@ func (rt *runtime) optOut(ctx context.Context, id core.Identity, it bus.Item, it
 		}); err != nil {
 			return false, err
 		}
+		if err := rt.router.SetOptOut(ctx, id.Principal, false); err != nil {
+			return false, err
+		}
+		rt.recordAudit(ctx, id, "opt_out", core.Allow, "contact opted in again")
 	case out:
 		rt.recordAudit(ctx, id, "opt_out", core.Deny, "contact opted out")
 	default:
@@ -178,13 +179,19 @@ func (rt *runtime) checkRecipientOptOut(ctx context.Context, id core.Identity, m
 				return fmt.Errorf("%w: %w", core.ErrPermissionDenied, ErrOptedOut)
 			}
 		}
-		// Fallback for conversations whose principal_id opted out even if no
-		// matching contact_identities row exists for this channel format.
+		// Fallback for conversations whose principal_id or any user message author
+		// opted out (covers group chats where principal_id is empty, webrelay
+		// conversation IDs, and legacy direct chats without principal_id).
 		var optedOut bool
 		qerr := rt.db.QueryRowContext(ctx, `SELECT EXISTS (
 			SELECT 1 FROM conversations cv JOIN contacts c ON c.id = cv.principal_id
 			WHERE cv.channel = ? AND cv.account = ? AND cv.chat_id = ? AND c.opt_out_at IS NOT NULL
-		)`, msg.Channel, msg.Account, msg.ChatID).Scan(&optedOut)
+			UNION ALL
+			SELECT 1 FROM conversations cv
+			JOIN messages m ON m.conversation_id = cv.id
+			JOIN contacts c ON c.id = m.contact_id
+			WHERE cv.channel = ? AND cv.account = ? AND cv.chat_id = ? AND m.role = 'user' AND c.opt_out_at IS NOT NULL
+		)`, msg.Channel, msg.Account, msg.ChatID, msg.Channel, msg.Account, msg.ChatID).Scan(&optedOut)
 		if qerr != nil {
 			return qerr
 		}
@@ -198,7 +205,7 @@ func (rt *runtime) checkRecipientOptOut(ctx context.Context, id core.Identity, m
 
 // handoffFlow pauses conversations already held by a human and initiates a
 // handoff when a contact writes one of the configured handoff keywords.
-func (rt *runtime) handoffFlow(ctx context.Context, id core.Identity, it bus.Item, conv core.ConversationID) (bool, error) {
+func (rt *runtime) handoffFlow(ctx context.Context, id core.Identity, it bus.Item, conv core.ConversationID, tainted bool) (bool, error) {
 	active, err := rt.handoff.Active(ctx, conv)
 	if err != nil {
 		return false, err
@@ -249,7 +256,7 @@ func (rt *runtime) handoffFlow(ctx context.Context, id core.Identity, it bus.Ite
 		return true, err
 	}
 	if len(stored) == 0 && (strings.TrimSpace(msg.Text) != "" || len(msg.Attachments) > 0) {
-		if err := rt.ctxMgr.Append(ctx, id, userMessageFromInbound(msg, id.Trust), id.Trust == core.TrustUntrusted); err != nil {
+		if err := rt.ctxMgr.Append(ctx, id, userMessageFromInbound(msg, id.Trust), tainted); err != nil {
 			return true, err
 		}
 	}

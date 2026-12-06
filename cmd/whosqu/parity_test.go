@@ -231,3 +231,75 @@ func TestCLIPrivacyApply_ReplaysOptOutAndOptIn(t *testing.T) {
 		t.Fatalf("opt_in was not replayed: valid=%v err=%v", optOut.Valid, err)
 	}
 }
+
+// Regression for Finding #12: privacy apply skips opt-out entries for absent
+// tenants and enforces created_at <= entry.At on identity-based matches.
+func TestCLIPrivacyApply_SkipsAbsentTenantOptOutAndChecksCreatedAt(t *testing.T) {
+	ctx := t.Context()
+	home := config.Home(t.TempDir())
+	if err := home.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.InitTenant("shop", "customer"); err != nil {
+		t.Fatal(err)
+	}
+	dbPath, _ := home.TenantDB("shop")
+	db, err := store.Open(ctx, dbPath, migrations.KindAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.UnixMilli(1700000000000)
+	// c-old existed before the ledger entry; c-new was recreated AFTER the entry with the same identity.
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO contacts (id, display_name, trust, created_at) VALUES
+		  ('c-old', 'Old', 'customer', ?),
+		  ('c-new', 'New', 'customer', ?);
+		INSERT INTO contact_identities (platform, kind, value, contact_id) VALUES
+		  ('whatsapp', 'phone', '573000000010', 'c-old'),
+		  ('whatsapp', 'phone', '573000000020', 'c-new');
+	`, t0.Add(-10*time.Second).UnixMilli(), t0.Add(10*time.Second).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Entry for a removed/absent tenant (OptOut) must be skipped without error.
+	if err := ledger.Append(home, ledger.New(ledger.OptOut, core.TenantID("removed-tenant"), "c-gone", nil, t0)); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Identity-matching OptOut at t0 for c-old (created before t0 -> SHOULD apply).
+	if err := ledger.Append(home, ledger.New(ledger.OptOut, core.TenantID("shop"), "other-id-1", []ledger.Identity{{Platform: "whatsapp", Kind: "phone", Value: "573000000010"}}, t0)); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Identity-matching OptOut at t0 for c-new (created AFTER t0 -> must NOT apply by identity).
+	if err := ledger.Append(home, ledger.New(ledger.OptOut, core.TenantID("shop"), "other-id-2", []ledger.Identity{{Platform: "whatsapp", Kind: "phone", Value: "573000000020"}}, t0)); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(string(home), ledger.Pending)
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	c := cliApp{home: home, out: &out}
+	if err := c.cmdPrivacy(ctx, []string{"apply"}); err != nil {
+		t.Fatalf("privacy apply failed: %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf(".restore-pending not cleared: %v", err)
+	}
+
+	db, err = store.Open(ctx, dbPath, migrations.KindAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var oldOut, newOut sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT opt_out_at FROM contacts WHERE id = 'c-old'`).Scan(&oldOut); err != nil || !oldOut.Valid {
+		t.Fatalf("c-old (created before entry.At) should be opted out: valid=%v err=%v", oldOut.Valid, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT opt_out_at FROM contacts WHERE id = 'c-new'`).Scan(&newOut); err != nil || newOut.Valid {
+		t.Fatalf("c-new (created after entry.At) should NOT be matched by identity: valid=%v err=%v", newOut.Valid, err)
+	}
+}

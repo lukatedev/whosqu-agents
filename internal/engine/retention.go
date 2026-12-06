@@ -54,10 +54,19 @@ func Retain(ctx context.Context, db *sql.DB, dir string, cutoff time.Time) error
 			return nil
 		}
 		info, err := d.Info()
-		if err != nil || !info.ModTime().Before(cutoff) {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
-		return root.Remove(filepath.FromSlash(path))
+		if !info.ModTime().Before(cutoff) {
+			return nil
+		}
+		if err := root.Remove(filepath.FromSlash(path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("engine: retention: %w", err)

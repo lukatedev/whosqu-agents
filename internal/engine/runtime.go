@@ -518,14 +518,10 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		}
 		return nil
 	})
-	if rtCfg.RetentionDays > 0 {
-		if err := sched.Ensure(ctx, rt.systemIdentity(), scheduler.KindRetention, "30 3 * * *"); err != nil {
-			rt.log.Warn("retention job schedule failed", "error", e.redact(err))
-		}
-	} else {
-		if _, err := db.ExecContext(ctx, "DELETE FROM jobs WHERE kind = ? AND id LIKE 'system:%'", scheduler.KindRetention); err != nil {
-			rt.log.Warn("retention job cleanup failed", "error", e.redact(err))
-		}
+	// Keep KindRetention scheduled regardless of RetentionDays so memory trash is
+	// still purged daily; Retain itself runs only when RetentionDays > 0.
+	if err := sched.Ensure(ctx, rt.systemIdentity(), scheduler.KindRetention, "30 3 * * *"); err != nil {
+		rt.log.Warn("retention job schedule failed", "error", e.redact(err))
 	}
 	if len(rtCfg.Jobs) > 0 {
 		ajCfg := agentjob.Config{
@@ -552,7 +548,9 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 				return rt.SendAlert(ctx, "job:"+key, text)
 			},
 		}
-		if h, err := agentjob.Handler(ajCfg); err == nil {
+		if h, err := agentjob.Handler(ajCfg); err != nil {
+			rt.log.Warn("agent job handler unavailable", "error", e.redact(err))
+		} else {
 			sched.Register(scheduler.KindAgentPrompt, h)
 			if err := agentjob.Sync(ctx, sched, ajCfg); err != nil {
 				rt.log.Warn("agent job sync failed", "error", e.redact(err))
@@ -653,7 +651,7 @@ func (rt *runtime) maintenanceLoop() {
 	backfillTick := time.NewTicker(backfillInterval)
 	defer backfillTick.Stop()
 	var lastPurge time.Time
-	if rt.purgeAudit(rt.pumpCtx) && rt.purgeRetention(rt.pumpCtx) {
+	if rt.purgeAudit(rt.pumpCtx) {
 		lastPurge = rt.now()
 	}
 
@@ -665,7 +663,7 @@ func (rt *runtime) maintenanceLoop() {
 			if _, err := rt.budget.Sweep(rt.pumpCtx); err != nil && rt.pumpCtx.Err() == nil {
 				rt.log.Warn("periodic budget sweep failed", "error", rt.e.redact(err))
 			}
-			if rt.now().Sub(lastPurge) >= 24*time.Hour && rt.purgeAudit(rt.pumpCtx) && rt.purgeRetention(rt.pumpCtx) {
+			if rt.now().Sub(lastPurge) >= 24*time.Hour && rt.purgeAudit(rt.pumpCtx) {
 				lastPurge = rt.now()
 			}
 		case <-backfillTick.C:
@@ -694,17 +692,6 @@ func (rt *runtime) purgeAudit(ctx context.Context) bool {
 		return false
 	}
 	rt.log.Debug("audit retention purge complete", "deleted", deleted)
-	return true
-}
-
-func (rt *runtime) purgeRetention(ctx context.Context) bool {
-	if rt.rtCfg.RetentionDays <= 0 {
-		return true
-	}
-	if err := Retain(ctx, rt.db, rt.dir, rt.now().AddDate(0, 0, -rt.rtCfg.RetentionDays)); err != nil {
-		rt.log.Warn("data retention purge failed", "error", rt.e.redact(err))
-		return false
-	}
 	return true
 }
 

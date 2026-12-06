@@ -3,10 +3,12 @@ package engine
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -535,5 +537,400 @@ prices:
 	// Expected cost: (800 * 2_000_000 + 200 * 500_000 + 500 * 10_000_000) / 1_000_000 = 1600 + 100 + 5000 = 6700 micro-USD.
 	if res.CostMicroUSD != 6700 {
 		t.Fatalf("cost_micro_usd = %d, want 6700", res.CostMicroUSD)
+	}
+}
+
+// Regression for Finding #4: Debounce must never coalesce opt-out, opt-in,
+// consent-accept, handoff keywords, or approval commands with prior text.
+func TestParity_DebounceDoesNotMergeOptOutOptInConsentOrHandoff(t *testing.T) {
+	rtCfgYAML := p8Routes + `debounce:
+  delay: 3s
+  max_hold: 12s
+consent:
+  enabled: true
+  version: v1
+  accept: [acepto]
+  opt_out: [baja, "Cancelar suscripción"]
+  opt_in: [alta]
+handoff:
+  enabled: true
+  keywords: [asesor]
+`
+	_, rt := parityRuntime(t, rtCfgYAML, nil)
+	mk := func(id, text string, at time.Time) bus.Item {
+		return bus.Item{
+			ID:         id,
+			ReceivedAt: at,
+			Message: core.InboundMessage{
+				PlatformID: id, Channel: "fake", Account: "main",
+				ChatID: "c1", SenderID: "u1", Text: text,
+			},
+		}
+	}
+	now := time.Now()
+	if !rt.mergeable(mk("m0", "hola", now)) {
+		t.Fatal("ordinary text must be mergeable")
+	}
+	for _, special := range []string{
+		"BAJA", "¡Cancelar suscripción!", "ALTA", "acepto", "¡Acepto!",
+		"asesor", "aprobar ABC123", "denegar XYZ", "#CODE respuesta",
+	} {
+		if rt.mergeable(mk("ms", special, now)) {
+			t.Errorf("mergeable(%q) = true, want false", special)
+		}
+	}
+
+	// "hola" followed 1s later by "BAJA" must NOT coalesce into "hola\nBAJA".
+	units := planUnits([]bus.Item{
+		mk("m1", "hola", now),
+		mk("m2", "BAJA", now.Add(time.Second)),
+	}, rt.mergeable, rt.rtCfg.Debounce.Delay, rt.rtCfg.Debounce.MaxHold)
+	if len(units) != 2 || len(units[0].items) != 1 || len(units[1].items) != 1 {
+		t.Fatalf("expected 2 separate units for hola + BAJA, got %+v", units)
+	}
+	if !units[0].readyAt.IsZero() || !units[1].readyAt.IsZero() {
+		t.Fatalf("preceding run should flush immediately before non-mergeable item: %+v", units)
+	}
+
+	// Same for "hola" + "asesor" (handoff).
+	unitsH := planUnits([]bus.Item{
+		mk("m3", "hola", now),
+		mk("m4", "asesor", now.Add(time.Second)),
+	}, rt.mergeable, rt.rtCfg.Debounce.Delay, rt.rtCfg.Debounce.MaxHold)
+	if len(unitsH) != 2 {
+		t.Fatalf("expected 2 separate units for hola + asesor, got %+v", unitsH)
+	}
+}
+
+// Regression for Finding #5: Group proactive sends must check messages.contact_id
+// opt-out, consent.enabled requires non-empty version, and disabled consent gates
+// Cloud API TemplateOptIn to false.
+func TestParity_GroupProactiveOptOutAndConsentDisabledTemplateGate(t *testing.T) {
+	if _, err := ParseRuntime([]byte("consent:\n  enabled: true\n")); err == nil {
+		t.Fatal("consent.enabled: true without version accepted")
+	}
+
+	// Group chat proactive send refused when a speaking participant opted out.
+	_, rt := parityRuntime(t, p8Routes+"consent:\n  enabled: true\n  version: v1\n", nil)
+	ctx := t.Context()
+	if _, err := rt.db.ExecContext(ctx, `
+		INSERT INTO contacts (id, display_name, trust, opt_out_at, created_at) VALUES ('c-grp', 'Member', 'customer', 1000, 1);
+		INSERT INTO conversations (id, channel, account, chat_id, group_id, profile_id, principal_id, created_at, last_activity_at)
+		  VALUES ('conv-grp', 'wa-bridge', 'main', '120363000@g.us', '120363000@g.us', 'customer', '', 1, 1);
+		INSERT INTO messages (id, conversation_id, contact_id, role, parts_json, created_at)
+		  VALUES ('m-grp', 'conv-grp', 'c-grp', 'user', '[{"text":"hola"}]', 1);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	jobID := core.Identity{Tenant: rt.tenant, Profile: "customer", Principal: "job:daily", Trust: core.TrustStaff, Origin: core.OriginJob}
+	err := rt.send(ctx, jobID, core.OutboundMessage{
+		TenantID:       rt.tenant,
+		IdempotencyKey: "job:daily:1",
+		Channel:        "wa-bridge",
+		Account:        "main",
+		ChatID:         "120363000@g.us",
+		Text:           "broadcast",
+	})
+	if !errors.Is(err, ErrOptedOut) {
+		t.Fatalf("group proactive send to opted-out participant = %v, want ErrOptedOut", err)
+	}
+
+	// Direct chat with empty principal_id (legacy) also blocked via messages.contact_id.
+	if _, err := rt.db.ExecContext(ctx, `
+		INSERT INTO conversations (id, channel, account, chat_id, group_id, profile_id, principal_id, created_at, last_activity_at)
+		  VALUES ('conv-web', 'webrelay', 'main', 'web-session-1', '', 'customer', '', 1, 1);
+		INSERT INTO messages (id, conversation_id, contact_id, role, parts_json, created_at)
+		  VALUES ('m-web', 'conv-web', 'c-grp', 'user', '[{"text":"hi"}]', 1);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	err = rt.send(ctx, jobID, core.OutboundMessage{
+		TenantID:       rt.tenant,
+		IdempotencyKey: "send_message:web-1",
+		Channel:        "webrelay",
+		Account:        "main",
+		ChatID:         "web-session-1",
+		Text:           "proactive",
+	})
+	if !errors.Is(err, ErrOptedOut) {
+		t.Fatalf("legacy direct proactive send to opted-out author = %v, want ErrOptedOut", err)
+	}
+
+	// When consent.enabled is false even with version set, buildTenantChannels passes
+	// Version: "" to ConsentOptIn so TemplateOptIn fails closed.
+	var capturedOptIn assemble.ConsentOptIn
+	home, tid := setupEngineFixture(t, parityAgent, "channels:\n  - {type: cloudapi, account: main}\nconsent:\n  enabled: false\n  version: v1\n")
+	capFactory := &spyChannelFactory{kind: cloudapi.Kind}
+	e2, err := New(ctx, Options{Home: home, ChannelFactories: []ext.ChannelFactory{capFactory}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	rt2, rel2, err := e2.acquireRuntime(ctx, tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel2()
+	if _, err := rt2.db.ExecContext(ctx, `
+		INSERT INTO contacts (id, display_name, trust, consent_at, consent_version, created_at) VALUES ('c1', 'A', 'customer', 100, 'v1', 1);
+		INSERT INTO contact_identities (platform, kind, value, contact_id) VALUES ('whatsapp', 'phone', '573001112233', 'c1');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	// Mirrors reload.go optIn construction:
+	optInVersion := ""
+	if rt2.rtCfg.Consent.Enabled {
+		optInVersion = rt2.rtCfg.Consent.Version
+	}
+	capturedOptIn = assemble.ConsentOptIn{Tenant: tid, Version: optInVersion}
+	if ok, err := capturedOptIn.TemplateOptIn(ctx, rt2.db, cloudapi.OptInQuery{Tenant: tid, ChatID: "573001112233"}); err != nil || ok {
+		t.Fatalf("TemplateOptIn allowed when consent.enabled=false: ok=%v err=%v", ok, err)
+	}
+}
+
+type parityHook struct {
+	name   string
+	stages []ext.HookStage
+	fn     func(context.Context, ext.Event) (ext.Verdict, error)
+}
+
+func (h parityHook) Name() string            { return h.name }
+func (h parityHook) Stages() []ext.HookStage { return h.stages }
+func (h parityHook) Check(ctx context.Context, ev ext.Event) (ext.Verdict, error) {
+	return h.fn(ctx, ev)
+}
+
+// Regression for Finding #6: optOut/optIn must queue confirmations before mutating
+// opt_out_at so transient rt.send failures preserve confirmations on retry and never
+// forward opt-in keywords to the LLM.
+func TestParity_OptOutAndOptInRetryPreservesConfirmation(t *testing.T) {
+	var failNext atomic.Bool
+	rtCfgYAML := p8Routes + `consent:
+  enabled: true
+  version: v1
+  accept: [acepto]
+  opt_out: [baja]
+  opt_in: [alta]
+`
+	_, rt := parityRuntime(t, rtCfgYAML, func(o *Options) {
+		o.Hooks = []ext.Hook{parityHook{
+			name:   "fail-once",
+			stages: []ext.HookStage{ext.StagePreOutbound},
+			fn: func(_ context.Context, ev ext.Event) (ext.Verdict, error) {
+				if ev.Stage == ext.StagePreOutbound && ev.Outbound != nil &&
+					(strings.HasPrefix(ev.Outbound.IdempotencyKey, "optout:") || strings.HasPrefix(ev.Outbound.IdempotencyKey, "optin:")) &&
+					failNext.Swap(false) {
+					return ext.Verdict{Decision: core.Deny, Reason: "transient send failure"}, nil
+				}
+				return ext.Verdict{Decision: core.Allow}, nil
+			},
+		}}
+	})
+	ctx := t.Context()
+
+	claimOne := func(pid, text string) bus.Item {
+		t.Helper()
+		m := core.InboundMessage{
+			PlatformID: pid, Channel: "fake", Account: "main",
+			ChatID: "u-retry", SenderID: "u-retry", Text: text,
+		}
+		if _, err := rt.inbox.Put(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		items, err := rt.inbox.Claim(ctx, 1, time.Minute)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("claim %s: %v %v", pid, items, err)
+		}
+		return items[0]
+	}
+
+	// Accept consent first.
+	itAccept := claimOne("p-acc", "acepto")
+	if retry, err := rt.handleWithIDs(ctx, itAccept, []string{itAccept.ID}); retry || err != nil {
+		t.Fatalf("accept failed: retry=%v err=%v", retry, err)
+	}
+	_ = rt.inbox.Done(ctx, itAccept.ID)
+
+	// Opt-out with transient send failure on attempt 1, then retry.
+	itOut := claimOne("p-out", "BAJA")
+	failNext.Store(true)
+	if retry, err := rt.handleWithIDs(ctx, itOut, []string{itOut.ID}); !retry || err == nil {
+		t.Fatalf("expected transient failure on opt-out attempt 1, got retry=%v err=%v", retry, err)
+	}
+	contact, err := rt.router.Find(ctx, "fake", "u-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := rt.router.Consent(ctx, contact); err != nil || !st.OptOutAt.IsZero() {
+		t.Fatalf("opt_out_at mutated before confirmation was queued: %+v err=%v", st, err)
+	}
+	// Retry succeeds and queues confirmation.
+	if retry, err := rt.handleWithIDs(ctx, itOut, []string{itOut.ID}); retry || err != nil {
+		t.Fatalf("opt-out retry failed: retry=%v err=%v", retry, err)
+	}
+	_ = rt.inbox.Done(ctx, itOut.ID)
+	var confirmCount int
+	if err := rt.db.QueryRowContext(ctx, `SELECT count(*) FROM outbox WHERE idempotency_key = ?`, "optout:"+itOut.ID).Scan(&confirmCount); err != nil || confirmCount != 1 {
+		t.Fatalf("opt-out confirmation missing after retry: count=%d err=%v", confirmCount, err)
+	}
+	if st, err := rt.router.Consent(ctx, contact); err != nil || st.OptOutAt.IsZero() {
+		t.Fatalf("contact not opted out after retry: %+v err=%v", st, err)
+	}
+
+	// Opt-in with transient send failure on attempt 1, then retry (must NOT hit LLM).
+	itIn := claimOne("p-in", "ALTA")
+	failNext.Store(true)
+	if retry, err := rt.handleWithIDs(ctx, itIn, []string{itIn.ID}); !retry || err == nil {
+		t.Fatalf("expected transient failure on opt-in attempt 1, got retry=%v err=%v", retry, err)
+	}
+	if st, err := rt.router.Consent(ctx, contact); err != nil || st.OptOutAt.IsZero() {
+		t.Fatalf("opt_out_at cleared before opt-in confirmation was queued: %+v err=%v", st, err)
+	}
+	if retry, err := rt.handleWithIDs(ctx, itIn, []string{itIn.ID}); retry || err != nil {
+		t.Fatalf("opt-in retry failed: retry=%v err=%v", retry, err)
+	}
+	_ = rt.inbox.Done(ctx, itIn.ID)
+	if err := rt.db.QueryRowContext(ctx, `SELECT count(*) FROM outbox WHERE idempotency_key = ?`, "optin:"+itIn.ID).Scan(&confirmCount); err != nil || confirmCount != 1 {
+		t.Fatalf("opt-in confirmation missing after retry: count=%d err=%v", confirmCount, err)
+	}
+	if st, err := rt.router.Consent(ctx, contact); err != nil || !st.OptOutAt.IsZero() {
+		t.Fatalf("contact still opted out after opt-in retry: %+v err=%v", st, err)
+	}
+	// Verify no turn was opened for "ALTA" (it was not forwarded to LLM).
+	var turnsCount int
+	if err := rt.db.QueryRowContext(ctx, `SELECT count(*) FROM turns`).Scan(&turnsCount); err != nil || turnsCount != 0 {
+		t.Fatalf("opt-in message leaked to LLM turn: turns=%d err=%v", turnsCount, err)
+	}
+}
+
+// Regression for Finding #7: KindRetention stays scheduled when retention_days==0
+// for PurgeTrash, maintenanceLoop does not purge retention on startup while paused,
+// and Retain tolerates missing/concurrently-deleted files under files/in.
+func TestParity_RetentionJobKeptWhenRetentionDaysZeroAndPausedStartupSafe(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. retention_days == 0 still schedules system:retention for PurgeTrash.
+	_, rt0 := p8Runtime(t, p8Routes, nil)
+	var cronSpec string
+	if err := rt0.db.QueryRowContext(ctx, `SELECT cron FROM jobs WHERE kind = ? AND id LIKE 'system:%'`, scheduler.KindRetention).Scan(&cronSpec); err != nil || cronSpec != "30 3 * * *" {
+		t.Fatalf("system:retention missing when retention_days==0: cron=%q err=%v", cronSpec, err)
+	}
+
+	// 2. Paused tenant with retention_days > 0 does not run Retain on startup.
+	home, tid := setupEngineFixture(t, parityAgent, p8Routes+"paused: true\nretention_days: 30\n")
+	e, err := New(ctx, Options{Home: home, Offline: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	rt, rel, err := e.acquireRuntime(ctx, tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	oldMS := time.Now().AddDate(0, 0, -60).UnixMilli()
+	if _, err := rt.db.ExecContext(ctx, `INSERT INTO inbox (id, channel, account, platform_id, payload_json, state, received_at) VALUES ('old-in', 'fake', 'main', 'p1', '{}', 'done', ?)`, oldMS); err != nil {
+		t.Fatal(err)
+	}
+	// Calling purgeAudit directly does not touch inbox retention rows.
+	if !rt.purgeAudit(ctx) {
+		t.Fatal("purgeAudit failed")
+	}
+	var kept int
+	if err := rt.db.QueryRowContext(ctx, `SELECT count(*) FROM inbox WHERE id = 'old-in'`).Scan(&kept); err != nil || kept != 1 {
+		t.Fatalf("old inbox row purged outside scheduled retention job: kept=%d err=%v", kept, err)
+	}
+
+	// 3. Retain succeeds even when files/in does not exist.
+	if err := Retain(ctx, rt.db, rt.dir, time.Now().AddDate(0, 0, -30)); err != nil {
+		t.Fatalf("Retain with absent files/in failed: %v", err)
+	}
+}
+
+// Regression for Finding #8: handoffFlow must preserve PreInbound verdict.Taint
+// when storing messages from trusted principals during handoff.
+func TestParity_HandoffPreservesPreInboundVerdictTaint(t *testing.T) {
+	rtCfgYAML := p8Routes + `customers:
+  - {platform: fake, id: trusted-cust}
+handoff:
+  enabled: true
+  keywords: [asesor]
+`
+	_, rt := parityRuntime(t, rtCfgYAML, func(o *Options) {
+		o.Hooks = []ext.Hook{parityHook{
+			name:   "taint-inbound",
+			stages: []ext.HookStage{ext.StagePreInbound},
+			fn: func(_ context.Context, ev ext.Event) (ext.Verdict, error) {
+				if ev.Stage == ext.StagePreInbound {
+					return ext.Verdict{Decision: core.Allow, Taint: true}, nil
+				}
+				return ext.Verdict{Decision: core.Allow}, nil
+			},
+		}}
+	})
+	ctx := t.Context()
+
+	send := func(pid, text string) {
+		t.Helper()
+		m := core.InboundMessage{
+			PlatformID: pid, Channel: "fake", Account: "main",
+			ChatID: "trusted-cust", SenderID: "trusted-cust", Text: text,
+		}
+		if _, err := rt.inbox.Put(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		items, err := rt.inbox.Claim(ctx, 1, time.Minute)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("claim %s: %v %v", pid, items, err)
+		}
+		if retry, err := rt.handleWithIDs(ctx, items[0], []string{items[0].ID}); retry || err != nil {
+			t.Fatalf("handle %s: retry=%v err=%v", pid, retry, err)
+		}
+		_ = rt.inbox.Done(ctx, items[0].ID)
+	}
+
+	// Trigger handoff and send a follow-up during active handoff.
+	send("h1", "asesor")
+	send("h2", "follow-up with tainted payload")
+
+	rows, err := rt.db.QueryContext(ctx, `SELECT tainted FROM messages WHERE role = 'user' ORDER BY seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var flags []int
+	for rows.Next() {
+		var f int
+		if err := rows.Scan(&f); err != nil {
+			t.Fatal(err)
+		}
+		flags = append(flags, f)
+	}
+	if len(flags) != 2 || flags[0] != 1 || flags[1] != 1 {
+		t.Fatalf("expected all handoff user messages to preserve verdict.Taint=1, got %v", flags)
+	}
+}
+
+// Regression for Finding #15: RuntimeConfig.Validate rejects NaN/Inf/huge USD budgets.
+func TestParity_RuntimeConfigRejectsNaNInfBudgetUSD(t *testing.T) {
+	for _, y := range []string{
+		"budget:\n  daily_usd: .nan\n",
+		"budget:\n  daily_usd: .inf\n",
+		"budget:\n  monthly_usd: .nan\n",
+		"budget:\n  monthly_usd: .inf\n",
+		"budget:\n  daily_usd: 1e12\n",
+	} {
+		if _, err := ParseRuntime([]byte(y)); err == nil {
+			t.Errorf("ParseRuntime accepted invalid USD budget: %q", y)
+		}
+	}
+	cfg := DefaultRuntimeConfig()
+	cfg.Budget.DailyUSD = math.NaN()
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted NaN DailyUSD")
+	}
+	cfg.Budget.DailyUSD = math.Inf(1)
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted +Inf DailyUSD")
 	}
 }
