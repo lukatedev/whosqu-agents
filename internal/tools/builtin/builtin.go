@@ -64,6 +64,10 @@ type Deps struct {
 	Gateway  ext.Gateway
 	Profiles map[core.ProfileID]core.Profile
 	SearXNG  *SearXNG
+	// SearchFallback lets web_search send the query to Gemini grounding when the
+	// configured SearXNG fails or finds nothing. Off by default: the query would
+	// leave the private search service and cost money.
+	SearchFallback bool
 	// Outbound enables send_message and send_file; nil leaves them out.
 	Outbound *Outbound
 	// Media enables find_media and send_media; nil leaves them out.

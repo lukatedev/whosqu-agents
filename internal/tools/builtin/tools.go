@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -266,12 +267,21 @@ func searchTool(d Deps) core.Tool {
 				return answer{}, fmt.Errorf("%w: give a query of at most 1000 characters", errInput)
 			}
 			if d.SearXNG != nil {
-				items := d.SearXNG.search(ctx, a.Query)
+				items, serr := d.SearXNG.search(ctx, a.Query)
 				if err := ctx.Err(); err != nil {
 					return answer{}, err
 				}
+				if serr != nil {
+					slog.Warn("web_search: the configured search service failed", "tenant", id.Tenant, "profile", id.Profile, "err", serr, "fallback", d.SearchFallback)
+				}
 				if len(items) > 0 {
 					return answer{items, core.TrustUntrusted}, nil
+				}
+				if !d.SearchFallback {
+					if serr != nil {
+						return answer{}, fmt.Errorf("%w: the search service is unavailable; say that you could not search", errInput)
+					}
+					return ok("the search found no results")
 				}
 			}
 			if d.Gateway == nil {

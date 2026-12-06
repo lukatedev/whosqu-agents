@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/lukatedev/whosqu-agents/internal/catmedia"
@@ -113,7 +114,7 @@ func sendMediaTool(d Deps) core.Tool {
 		if key == "" {
 			key = rand.Text()
 		}
-		var sent []string
+		var sent, failed []string
 		for i, it := range items {
 			msg := core.OutboundMessage{IdempotencyKey: fmt.Sprintf("send_media:%s:%d", key, i)}
 			if it.Kind == catmedia.Link {
@@ -121,23 +122,37 @@ func sendMediaTool(d Deps) core.Tool {
 			} else {
 				att, err := lib.Resolve(it)
 				if err != nil {
-					sent = append(sent, it.ID+": could not be sent")
+					slog.Warn("send_media: item could not be resolved", "tenant", inv.Identity.Tenant, "item", it.ID, "err", err)
+					failed = append(failed, it.ID)
 					continue
 				}
 				att, err = outbound.Seal(m.Guard, att)
 				if err != nil {
-					sent = append(sent, it.ID+": could not be sent")
+					slog.Warn("send_media: item was rejected by the outbound guard", "tenant", inv.Identity.Tenant, "item", it.ID, "err", err)
+					failed = append(failed, it.ID)
 					continue
 				}
 				msg.Text = it.Caption
 				msg.Attachments = []core.Attachment{att}
 			}
 			if err := queueToConversation(ctx, d, inv.Identity, &msg, m.Send); err != nil {
-				return answer{}, err
+				if len(sent) == 0 {
+					return answer{}, err
+				}
+				slog.Warn("send_media: item could not be queued", "tenant", inv.Identity.Tenant, "item", it.ID, "err", err)
+				failed = append(failed, it.ID)
+				continue
 			}
-			sent = append(sent, it.ID+" ("+string(it.Kind)+") sent")
+			sent = append(sent, it.ID+" ("+string(it.Kind)+")")
 		}
-		note := "Sent to the customer: " + strings.Join(sent, "; ") + ". Tell the customer briefly what you sent; do not invent details of the photos."
+		if len(sent) == 0 {
+			return answer{}, fmt.Errorf("%w: nothing could be sent (%s); tell the customer you could not send it", errOutbound, strings.Join(failed, ", "))
+		}
+		note := "Sent to the customer: " + strings.Join(sent, "; ") + "."
+		if len(failed) > 0 {
+			note += " Not sent: " + strings.Join(failed, "; ") + "."
+		}
+		note += " Tell the customer briefly what you sent; do not invent details of the photos."
 		return ok(note)
 	}
 	return t
@@ -160,7 +175,7 @@ func queueToConversation(ctx context.Context, d Deps, id core.Identity, msg *cor
 	}
 	msg.TenantID = id.Tenant
 	if err := send(ctx, id, *msg); err != nil {
-		return fmt.Errorf("%w: %v", errOutbound, err)
+		return fmt.Errorf("%w: %w", errOutbound, err)
 	}
 	return nil
 }

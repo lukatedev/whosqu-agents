@@ -2,12 +2,17 @@ package builtin
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
+	"net"
 	"net/http"
+	"os"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -61,7 +66,12 @@ func (f *Fetcher) Fetch(ctx context.Context, address string) (Page, error) {
 		if errors.Is(err, ssrf.ErrProhibitedIP) || errors.Is(err, ssrf.ErrProhibitedPort) || errors.Is(err, ssrf.ErrProhibitedNetwork) {
 			return Page{}, fmt.Errorf("%w: that destination is blocked", errWeb)
 		}
-		return Page{}, fmt.Errorf("%w: the request failed", errWeb)
+		if ctx.Err() != nil {
+			return Page{}, ctx.Err()
+		}
+		class := fetchClass(err)
+		slog.Warn("web_fetch: request failed", "host", u.Hostname(), "class", class, "err", errors.Unwrap(err))
+		return Page{}, fmt.Errorf("%w: the request failed (%s)", errWeb, class)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -79,7 +89,12 @@ func (f *Fetcher) Fetch(ctx context.Context, address string) (Page, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(r, maxBody+1))
 	if err != nil {
-		return Page{}, fmt.Errorf("%w: the download failed", errWeb)
+		if ctx.Err() != nil {
+			return Page{}, ctx.Err()
+		}
+		class := fetchClass(err)
+		slog.Warn("web_fetch: download failed", "host", u.Hostname(), "class", class, "err", err)
+		return Page{}, fmt.Errorf("%w: the download failed (%s)", errWeb, class)
 	}
 	p := Page{URL: res.Request.URL.String(), Truncated: len(body) >= maxBody, Text: strings.ToValidUTF8(string(body), "")}
 	if kind == "text/html" || kind == "application/xhtml+xml" {
@@ -93,6 +108,29 @@ func (f *Fetcher) Fetch(ctx context.Context, address string) (Page, error) {
 		p.Text, p.Truncated = p.Text[:n], true
 	}
 	return p, nil
+}
+
+// fetchClass gives the model and the logs a coarse cause, never the URL.
+func fetchClass(err error) string {
+	var dns *net.DNSError
+	var op *net.OpError
+	var tlsErr *tls.CertificateVerificationError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err):
+		return "timeout"
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.As(err, &tlsErr):
+		return "tls"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "reset"
+	case errors.As(err, &op):
+		return "network"
+	default:
+		return "unknown"
+	}
 }
 
 // htmlText returns the title and the visible text of a page.

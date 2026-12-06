@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -71,30 +72,33 @@ type searchItem struct {
 	Content string `json:"content"`
 }
 
-func (s *SearXNG) search(ctx context.Context, query string) []searchItem {
+func (s *SearXNG) search(ctx context.Context, query string) ([]searchItem, error) {
 	endpoint := *s.endpoint
 	endpoint.RawQuery = url.Values{"q": {query}, "format": {"json"}}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	res, err := s.client.Do(req)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("searxng request failed: %w", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil
+		return nil, fmt.Errorf("searxng answered status %d", res.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxSearchBody+1))
-	if err != nil || len(body) > maxSearchBody {
-		return nil
+	if err != nil {
+		return nil, fmt.Errorf("searxng body read failed: %w", err)
+	}
+	if len(body) > maxSearchBody {
+		return nil, errors.New("searxng answer is too large")
 	}
 	var payload struct {
 		Results []searchItem `json:"results"`
 	}
-	if json.Unmarshal(body, &payload) != nil {
-		return nil
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("searxng answer is not valid JSON: %w", err)
 	}
 	items := make([]searchItem, 0, maxSearchItems)
 	for _, item := range payload.Results {
@@ -108,7 +112,7 @@ func (s *SearXNG) search(ctx context.Context, query string) []searchItem {
 			break
 		}
 	}
-	return items
+	return items, nil
 }
 
 func searchPrefix(s string, n int) string {

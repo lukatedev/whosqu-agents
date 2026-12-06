@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode"
@@ -137,7 +138,11 @@ func sendMessageTool(d Deps) core.Tool {
 		if err != nil {
 			return answer{}, fmt.Errorf("builtin: send_message: %w", err)
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return answer{}, fmt.Errorf("builtin: send_message: %w", err)
+		}
+		if n == 0 {
 			var state, oldChat, oldSha string
 			err := d.DB.QueryRowContext(ctx, "SELECT state, chat_id, text_sha FROM proactive_sends WHERE id = ?", key).Scan(&state, &oldChat, &oldSha)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -167,7 +172,11 @@ func sendMessageTool(d Deps) core.Tool {
 				if err != nil {
 					return answer{}, fmt.Errorf("builtin: send_message: %w", err)
 				}
-				if n, _ := res.RowsAffected(); n == 0 {
+				n, err := res.RowsAffected()
+				if err != nil {
+					return answer{}, fmt.Errorf("builtin: send_message: %w", err)
+				}
+				if n == 0 {
 					o.record(ctx, id, core.Deny, "rate limit")
 					return answer{}, fmt.Errorf("%w: the limit of %d messages per hour to new recipients is used up", errOutbound, o.PerHour)
 				}
@@ -175,9 +184,11 @@ func sendMessageTool(d Deps) core.Tool {
 		}
 		err = o.Send(ctx, id, msg)
 		if err != nil {
-			_, _ = d.DB.ExecContext(context.WithoutCancel(ctx), "UPDATE proactive_sends SET state = 'refused' WHERE id = ?", key)
+			if _, uerr := d.DB.ExecContext(context.WithoutCancel(ctx), "UPDATE proactive_sends SET state = 'refused' WHERE id = ?", key); uerr != nil {
+				slog.Error("send_message: could not release the rate-limit slot of a refused message", "tenant", id.Tenant, "key", key, "err", uerr)
+			}
 			o.record(ctx, id, core.Deny, "refused by outbound policy")
-			return answer{}, fmt.Errorf("%w: %v", errOutbound, err)
+			return answer{}, fmt.Errorf("%w: %w", errOutbound, err)
 		}
 		o.record(ctx, id, core.Allow, "approved message queued")
 		return ok("queued")
@@ -187,7 +198,9 @@ func sendMessageTool(d Deps) core.Tool {
 
 func (o *Outbound) record(ctx context.Context, id core.Identity, d core.Decision, reason string) {
 	if o.Audit != nil {
-		_ = o.Audit(context.WithoutCancel(ctx), id, d, reason)
+		if err := o.Audit(context.WithoutCancel(ctx), id, d, reason); err != nil {
+			slog.Error("send_message: audit write failed", "tenant", id.Tenant, "decision", d, "reason", reason, "err", err)
+		}
 	}
 }
 
