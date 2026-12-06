@@ -1,0 +1,58 @@
+package bus
+
+import (
+	"fmt"
+	"log/slog"
+	"slices"
+	"sync"
+
+	"github.com/lukatedev/whosqu-agents/pkg/core"
+)
+
+// Event kinds published by the engine.
+const (
+	TurnDone   = "turn_done"
+	TurnFailed = "turn_failed"
+)
+
+// Event is an in-process notification. It is not durable and carries no content.
+type Event struct {
+	Kind     string
+	Identity core.Identity
+}
+
+// Events is the in-process publisher of one tenant. The zero value is usable.
+type Events struct {
+	mu   sync.Mutex
+	subs []func(Event)
+}
+
+// Subscribe adds a subscriber. It runs on the publishing goroutine and must
+// return quickly.
+func (e *Events) Subscribe(f func(Event)) {
+	if f == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.subs = append(e.subs, f)
+}
+
+// Publish calls every subscriber in order; a panicking one does not affect the
+// others.
+func (e *Events) Publish(ev Event) {
+	e.mu.Lock()
+	subs := slices.Clone(e.subs)
+	e.mu.Unlock()
+	for _, f := range subs {
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					// The value may carry content: log only the event kind and panic type.
+					slog.Error("bus: event subscriber panicked", "kind", ev.Kind, "panic_type", fmt.Sprintf("%T", p))
+				}
+			}()
+			f(ev)
+		}()
+	}
+}
