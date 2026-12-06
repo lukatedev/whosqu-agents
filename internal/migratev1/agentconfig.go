@@ -628,7 +628,15 @@ func (c *conv) targets(where string, in []lTarget) ([]agentjob.Target, error) {
 
 func (c *conv) outboundAndJobs() error {
 	o := c.f.Outbound
-	c.rt.Outbound = engine.OutboundSpec{PerHour: o.SendPerHour, Files: engine.OutboundFilesSpec{Dirs: o.Files.Dirs, MaxMB: o.Files.MaxMB}}
+	c.rt.Outbound = engine.OutboundSpec{PerHour: o.SendPerHour, Files: engine.OutboundFilesSpec{MaxMB: o.Files.MaxMB}}
+	for _, d := range o.Files.Dirs {
+		// v1 confines send_file to the tenant directory; legacy allowed absolute directories.
+		if _, err := config.CleanRel(d); err != nil {
+			c.skip("outbound.files.dirs", fmt.Sprintf("%q is outside the tenant directory, which v1 does not allow; move the files into the tenant directory and list it again", d))
+			continue
+		}
+		c.rt.Outbound.Files.Dirs = append(c.rt.Outbound.Files.Dirs, d)
+	}
 	if o.SendPerHour == 0 {
 		c.rt.Outbound.PerHour = legacySendPerHour
 	}

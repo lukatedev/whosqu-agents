@@ -102,7 +102,7 @@ outbound:
   allow_owners: true
   send_per_hour: 5
   files:
-    dirs: [outbox]
+    dirs: [outbox, /srv/outside-the-tenant]
     max_mb: 10
 jobs:
   - name: daily
