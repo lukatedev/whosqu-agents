@@ -4,10 +4,6 @@ GOCACHE     ?= /tmp/whosqu-go-cache
 export GOCACHE
 PKGS        ?= ./...
 
-# Use an absolute path because Go runs the security gate from the e2e package directory.
-# Compose the sibling directory name to keep private identifiers out of publication inputs.
-export WHOSQU_EDITION_ROOT ?= $(abspath $(wildcard $(addprefix ../whosqu-,studio)/.))
-
 .PHONY: build release test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval
 
 # Dev build: native architecture, fixed GOCACHE, no -trimpath for fast incremental relinks.
@@ -57,7 +53,8 @@ verify-scrub:
 	@test -x ./scripts/verify-scrub.sh || { echo "verify-scrub: ./scripts/verify-scrub.sh missing or not executable"; exit 1; }
 	./scripts/verify-scrub.sh
 
-predeploy: fmt-check vet test-race vuln py-lint py-test build e2e fleet-e2e verify-scrub
+predeploy: fmt-check vet test-race vuln py-lint py-test build e2e fleet-e2e
+	WHOSQU_SCRUB_VULN_DONE=1 $(MAKE) verify-scrub
 
 # Opt-in retrieval gate (English smoke test and the synthetic Spanish corpus of ADR 0003).
 # Without WHOSQU_BENCH_BRAIN, scripts/bench-brain.sh starts a private brain with the

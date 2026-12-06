@@ -12,12 +12,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
+
+import yaml
 
 LEDGER = "privacy-ledger.jsonl"
 PENDING = ".restore-pending"
 SCRATCH = Path("/tmp")
+VALID_LEDGER_KINDS = frozenset({"erase", "opt_out", "opt_in"})
+TENANT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+OUTBOX_HELD_ERROR = "Held on restore to prevent replay"
 
 
 def safe_tree(root):
@@ -144,20 +150,107 @@ def backup(source, destination):
         snapshot.rename(destination)
 
 
-def quiesce(home):
+def write_private(path, text):
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def quiesce_outbox(home):
+    now_ms = time.time_ns() // 1_000_000
     for path in databases(home):
         with closing(sqlite3.connect(path)) as db, db:
             cols = {row[1] for row in db.execute("PRAGMA table_info(outbox)")}
             if cols:
-                if not {"state", "lease_until", "dead_at"} <= cols:
+                if not {"state", "lease_until", "dead_at", "next_attempt_at", "error"} <= cols:
                     raise ValueError("unknown outbox schema")
                 db.execute(
-                    "UPDATE outbox SET state='dead', lease_until=NULL, dead_at=unixepoch()"
-                    " WHERE state IN ('pending','claimed')"
+                    "UPDATE outbox SET state='dead', next_attempt_at=0,"
+                    " lease_until=NULL, error=?, dead_at=?"
+                    " WHERE state IN ('pending','claimed')",
+                    (OUTBOX_HELD_ERROR, now_ms),
                 )
-    for agent in (home / "agents").iterdir():
+
+
+def disable_external_channels(runtime_path):
+    raw = runtime_path.read_text()
+    try:
+        node = yaml.compose(raw, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid runtime.yaml in {runtime_path.parent.name}: {exc}") from exc
+    if node is None:
+        return
+    if not isinstance(node, yaml.MappingNode):
+        raise ValueError(f"invalid runtime.yaml in {runtime_path.parent.name}: expected mapping")
+    changed = False
+    for key_node, val_node in node.value:
+        if not isinstance(key_node, yaml.ScalarNode) or key_node.value != "channels":
+            continue
+        if isinstance(val_node, yaml.ScalarNode) and val_node.tag == "tag:yaml.org,2002:null":
+            continue
+        if not isinstance(val_node, yaml.SequenceNode):
+            raise ValueError(f"invalid channels in {runtime_path.parent.name}/runtime.yaml")
+        new_items = []
+        for item in val_node.value:
+            if not isinstance(item, yaml.MappingNode):
+                raise ValueError(f"invalid channel entry in {runtime_path.parent.name}/runtime.yaml")
+            ch_type = None
+            disabled_count = 0
+            disabled_true = True
+            for ck, cv in item.value:
+                if isinstance(ck, yaml.ScalarNode) and ck.value == "type":
+                    ch_type = cv.value if isinstance(cv, yaml.ScalarNode) else None
+                elif isinstance(ck, yaml.ScalarNode) and ck.value == "disabled":
+                    disabled_count += 1
+                    is_true = (
+                        isinstance(cv, yaml.ScalarNode)
+                        and cv.tag == "tag:yaml.org,2002:bool"
+                        and cv.value.lower() == "true"
+                    )
+                    if not is_true:
+                        disabled_true = False
+            if ch_type != "fake" and not (disabled_count == 1 and disabled_true):
+                pairs = [
+                    (ck, cv)
+                    for ck, cv in item.value
+                    if not (isinstance(ck, yaml.ScalarNode) and ck.value == "disabled")
+                ]
+                pairs.append(
+                    (
+                        yaml.ScalarNode("tag:yaml.org,2002:str", "disabled"),
+                        yaml.ScalarNode("tag:yaml.org,2002:bool", "true"),
+                    )
+                )
+                item = yaml.MappingNode(item.tag, pairs, flow_style=item.flow_style)
+                changed = True
+            new_items.append(item)
+        val_node.value = new_items
+    if changed:
+        write_private(runtime_path, yaml.serialize(node, Dumper=yaml.SafeDumper))
+
+
+def quiesce_runtime(home):
+    agents_dir = home / "agents"
+    if not agents_dir.is_dir():
+        return
+    for agent in sorted(agents_dir.iterdir()):
         if agent.is_dir():
-            (agent / "runtime.yaml").write_text("paused: true\nchannels: []\n")
+            runtime_path = agent / "runtime.yaml"
+            if runtime_path.is_file():
+                disable_external_channels(runtime_path)
+
+
+def quiesce(home):
+    quiesce_outbox(home)
+    quiesce_runtime(home)
 
 
 def command(root, home, *args):
@@ -208,7 +301,7 @@ def prepare(root):
             (migrated / "global").mkdir(exist_ok=True)
             shutil.copyfile(global_rules, migrated / "global" / "rules.md")
         if (legacy / LEDGER).is_file():
-            shutil.copyfile(legacy / LEDGER, migrated / LEDGER)
+            merge_ledger((legacy / LEDGER,), migrated / LEDGER, entity_key="tenant")
             (migrated / PENDING).touch()
             command(root, migrated, "privacy", "apply")
         quiesce(migrated)
@@ -241,26 +334,97 @@ def drill(root):
     )
 
 
-def merge_rollback_ledger(held, latest):
+def parse_ledger_entry(line):
+    entry = json.loads(line)
+    if not isinstance(entry, dict):
+        raise ValueError("invalid privacy ledger entry")
+    if type(entry.get("v")) is not int or entry["v"] != 1:
+        raise ValueError("unsupported privacy ledger entry")
+    at = entry.get("at")
+    if type(at) is not int or at <= 0:
+        raise ValueError("invalid privacy ledger timestamp")
+    kind = entry.get("kind")
+    if not isinstance(kind, str) or kind not in VALID_LEDGER_KINDS:
+        raise ValueError("invalid privacy ledger kind")
+    has_agent = "agent" in entry and entry["agent"] is not None
+    has_tenant = "tenant" in entry and entry["tenant"] is not None
+    if has_agent and has_tenant and entry["agent"] != entry["tenant"]:
+        raise ValueError("conflicting agent and tenant in privacy ledger entry")
+    entity = entry["agent"] if has_agent else entry.get("tenant")
+    if not isinstance(entity, str) or not TENANT_ID_RE.fullmatch(entity):
+        raise ValueError("invalid privacy ledger tenant")
+    salt = entry.get("salt")
+    contact = entry.get("contact")
+    if not (isinstance(salt, str) and salt and isinstance(contact, str) and contact):
+        raise ValueError("invalid privacy ledger entry")
+    identities = entry.get("identities")
+    if identities is not None:
+        if not isinstance(identities, list) or not all(
+            isinstance(item, str) and item for item in identities
+        ):
+            raise ValueError("invalid privacy ledger identities")
+    return entry, entity, has_agent, has_tenant
+
+
+def normalize_ledger_entry(entry, entity, entity_key):
+    out = {
+        "v": entry["v"],
+        "at": entry["at"],
+        "kind": entry["kind"],
+        entity_key: entity,
+        "salt": entry["salt"],
+        "contact": entry["contact"],
+    }
+    if entry.get("identities"):
+        out["identities"] = list(entry["identities"])
+    for key, value in entry.items():
+        if key not in out and key not in ("agent", "tenant", "identities"):
+            out[key] = value
+    return out
+
+
+def merge_ledger(sources, dest, entity_key=None):
     entries = {}
-    for path in (held, latest):
+    held_has_agent = False
+    held_has_tenant = False
+    for idx, path in enumerate(sources):
         if not path.is_file():
             continue
         with path.open() as src:
             for line in src:
-                entry = json.loads(line)
-                if entry.get("v") != 1 or type(entry.get("at")) is not int:
-                    raise ValueError("unsupported privacy ledger entry")
-                fields = tuple(
-                    entry.get(field) for field in ("kind", "tenant", "salt", "contact")
+                if not line.strip():
+                    continue
+                entry, entity, has_agent, has_tenant = parse_ledger_entry(line)
+                if idx == 0:
+                    held_has_agent = held_has_agent or has_agent
+                    held_has_tenant = held_has_tenant or has_tenant
+                dedup_key = (
+                    entry["at"],
+                    entry["kind"],
+                    entity,
+                    entry["salt"],
+                    entry["contact"],
                 )
-                if not all(isinstance(value, str) and value for value in fields):
-                    raise ValueError("invalid privacy ledger entry")
-                entries.setdefault((entry["at"], *fields), entry)
-    if entries:
-        with held.open("w") as dest:
-            for key in sorted(entries):
-                dest.write(json.dumps(entries[key], separators=(",", ":")) + "\n")
+                entries.setdefault(dedup_key, (entry, entity))
+    if not entries:
+        return
+    if entity_key is None:
+        # Legacy v0 expects "agent"; only preserve "tenant" if the held ledger
+        # exclusively used "tenant".
+        entity_key = "tenant" if (held_has_tenant and not held_has_agent) else "agent"
+    lines = [
+        json.dumps(
+            normalize_ledger_entry(entry, entity, entity_key),
+            separators=(",", ":"),
+        )
+        + "\n"
+        for _, (entry, entity) in sorted(entries.items())
+    ]
+    write_private(dest, "".join(lines))
+
+
+def merge_rollback_ledger(held, latest):
+    merge_ledger((held, latest), held, entity_key=None)
 
 
 def rollback(root):
@@ -269,7 +433,7 @@ def rollback(root):
     with tempfile.TemporaryDirectory(prefix=".rollback-", dir=root) as tmp:
         target = Path(tmp) / "rollback"
         backup(root / "legacy-snapshot", target)
-        quiesce(target)
+        quiesce_outbox(target)
         # The old edition must replay the merged ledger before serving.
         merge_rollback_ledger(target / LEDGER, root / "shadow" / LEDGER)
         (target / PENDING).touch()
@@ -313,6 +477,7 @@ def main():
         parser.error("workspace is required")
     root = workspace(args.workspace)
     with lock(root):
+        safe_tree(root)
         if args.action == "serve":
             shadow = root / "shadow"
             inventory(shadow)

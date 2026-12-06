@@ -153,16 +153,18 @@ func securityCommand(t *testing.T, dir string, args ...string) *exec.Cmd {
 }
 
 func runSecurityChecks(t *testing.T, dir string, flags, names, packages []string) (map[string]*testEvidence, error) {
+	quoted := make([]string, len(names))
 	for i, name := range names {
-		names[i] = regexp.QuoteMeta(name)
+		quoted[i] = regexp.QuoteMeta(name)
 	}
 	args := append([]string{"test", "-mod=readonly", "-race", "-p", "4", "-count=1", "-json"}, flags...)
-	args = append(args, "-run", "^("+strings.Join(names, "|")+")$")
+	args = append(args, "-run", "^("+strings.Join(quoted, "|")+")$")
 	cmd := securityCommand(t, dir, append(args, packages...)...)
 	var diagnostic bytes.Buffer
 	cmd.Stderr = &diagnostic
 	events, err := cmd.Output()
 	results := make(map[string]*testEvidence)
+	var nonTestDiag strings.Builder
 	scanner := bufio.NewScanner(bytes.NewReader(events))
 	scanner.Buffer(make([]byte, 4096), 4<<20)
 	for scanner.Scan() {
@@ -171,6 +173,9 @@ func runSecurityChecks(t *testing.T, dir string, flags, names, packages []string
 			return results, fmt.Errorf("invalid test event: %w", err)
 		}
 		if event.Test == "" {
+			if event.Output != "" {
+				nonTestDiag.WriteString(event.Output)
+			}
 			continue
 		}
 		name, _, _ := strings.Cut(event.Test, "/")
@@ -196,6 +201,12 @@ func runSecurityChecks(t *testing.T, dir string, flags, names, packages []string
 		return results, scanErr
 	}
 	if err != nil {
+		if nonTestDiag.Len() > 0 {
+			if diagnostic.Len() > 0 && !bytes.HasSuffix(diagnostic.Bytes(), []byte("\n")) {
+				diagnostic.WriteByte('\n')
+			}
+			diagnostic.WriteString(nonTestDiag.String())
+		}
 		return results, fmt.Errorf("security test command in %s: %w\n%s", dir, err, &diagnostic)
 	}
 	return results, nil

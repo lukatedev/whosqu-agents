@@ -14,18 +14,23 @@ private_labels = (
     b"lu" + b"kate", b"nei" + b"va", b"whosqu-" + b"studio",
     b"mel" + b"any", b"hui" + b"la",
 )
-owner_label = re.compile(rb"(?i)\b" + b"lu" + b"is" + rb"\b")
+owner_label = re.compile(rb"(?i)(?<![A-Za-z])" + b"lu" + b"is" + rb"(?![A-Za-z])")
 blocked_extensions = (
     b"." + b"env", b".age", b".db", b".sqlite", b".sqlite3", b".pem",
     b".key", b".p12", b".pfx", b".identity",
 )
+sqlite_sidecars = (
+    b".db-wal", b".db-shm", b".db-journal",
+    b".sqlite-wal", b".sqlite-shm", b".sqlite-journal",
+    b".sqlite3-wal", b".sqlite3-shm", b".sqlite3-journal",
+)
 credential_patterns = (
-    rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
+    rb"-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
     rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
     rb"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b",
-    rb"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}|AIza[A-Za-z0-9_-]{35})\b",
-    rb"\b(?:xox[baprs]-[A-Za-z0-9-]{20,}|AGE-SECRET-KEY-1[A-Z0-9]{58})\b",
-    rb"""(?im)^\s*(?:export\s+)?(?:[\w-]*(?:api[_-]?key|secret|password|access[_-]?token))\s*[:=]\s*["']?[A-Za-z0-9_+/=-]{32,}["']?\s*$""",
+    rb"(?<![A-Za-z0-9_-])(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}|AIza[A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])",
+    rb"(?<![A-Za-z0-9_-])(?:xox[baprs]-[A-Za-z0-9-]{20,}|AGE-SECRET-KEY-1[A-Z0-9]{58})(?![A-Za-z0-9_-])",
+    rb"""(?i)(?:["'`]?[\w-]*(?:api[_-]?key|master[_-]?key|private[_-]?key|secret|password|passwd|token)["'`]?)\s*(?::=|:|=)\s*["'`]?[A-Za-z0-9_+/=-]{32,}["'`]?(?![A-Za-z0-9_+/=-])""",
     rb"(?i)\b(?:postgres(?:ql)?|mysql|redis|https?)://[^/\s:@]+:[^/\s@]+@",
 )
 credentials = [re.compile(pattern) for pattern in credential_patterns]
@@ -42,7 +47,7 @@ def forbidden_name(raw):
     return (
         any(base.endswith(ext) or ext + b"." in base for ext in blocked_extensions)
         or base.startswith((blocked_extensions[0], b"id_rsa", b"id_ed25519"))
-        or base.endswith((b".db-wal", b".db-shm", b".sqlite-wal", b".sqlite-shm"))
+        or base.endswith(sqlite_sidecars)
         or base in (b"privacy-ledger.jsonl", b"credentials.json")
     )
 
@@ -97,24 +102,31 @@ if errors:
 print("verify-scrub: publication files passed")
 PY
 
-export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
-dependencies=$(go list -deps ./...)
+dependencies=$(GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local go list -deps ./...)
 if [[ ${dependencies,,} == *whatsmeow* ]]; then
     echo "verify-scrub: bridge dependency in core dependency graph" >&2
     exit 1
 fi
 
-# The vuln target covers the online check. An explicit database enables the offline check.
-if [[ ! -v GOVULNDB ]]; then
-    echo "verify-scrub: vulnerability check covered by the vuln target"
+if [[ ${WHOSQU_SCRUB_VULN_DONE:-} == 1 ]]; then
+    echo "verify-scrub: vulnerability check already completed by caller"
     exit 0
 fi
-if [[ $GOVULNDB != file:///* || ! -d ${GOVULNDB#file://} ]]; then
-    echo "verify-scrub: set GOVULNDB to a local file:// vulnerability database" >&2
-    exit 1
+
+if [[ -v GOVULNDB ]]; then
+    if [[ $GOVULNDB == file://* ]]; then
+        if [[ $GOVULNDB != file:///* || ! -d ${GOVULNDB#file://} ]]; then
+            echo "verify-scrub: GOVULNDB file:// path must be an existing local directory" >&2
+            exit 1
+        fi
+    elif [[ $GOVULNDB != https://* ]]; then
+        echo "verify-scrub: set GOVULNDB to a local file:/// directory or https:// URL" >&2
+        exit 1
+    fi
 fi
-if command -v govulncheck >/dev/null; then
+
+if command -v govulncheck >/dev/null 2>&1; then
     govulncheck ./...
 else
-    go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+    go run "${GOVULNCHECK:-golang.org/x/vuln/cmd/govulncheck@v1.10.0}" ./...
 fi

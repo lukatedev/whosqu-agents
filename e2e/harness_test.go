@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -86,7 +87,10 @@ func run(t *testing.T, instance *app.Instance, ctx context.Context) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("engine exited with error: %v", err)
+			}
 		case <-time.After(10 * time.Second):
 			t.Error("engine did not shut down")
 		}
