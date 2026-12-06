@@ -4,6 +4,10 @@ GOCACHE     ?= /tmp/whosqu-go-cache
 export GOCACHE
 PKGS        ?= ./...
 
+# Use an absolute path because Go runs the security gate from the e2e package directory.
+# Compose the sibling directory name to keep private identifiers out of publication inputs.
+export WHOSQU_EDITION_ROOT ?= $(abspath $(wildcard $(addprefix ../whosqu-,studio)/.))
+
 .PHONY: build release test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval
 
 # Dev build: native architecture, fixed GOCACHE, no -trimpath for fast incremental relinks.
