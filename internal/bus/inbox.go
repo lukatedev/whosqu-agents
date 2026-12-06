@@ -1,0 +1,202 @@
+package bus
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/lukatedev/whosqu-agents/pkg/core"
+)
+
+// ErrNotFound means the inbox has no such item.
+var ErrNotFound = errors.New("bus: unknown inbox item")
+
+// DB is the Inbox of one tenant, stored in its inbox table.
+type DB struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+var _ Inbox = (*DB)(nil)
+
+// New returns the inbox of the tenant that owns db.
+func New(db *sql.DB) *DB { return &DB{db: db, now: time.Now} }
+
+// Put implements Inbox. A message without channel, account, or platform id
+// cannot be deduplicated and is refused.
+func (d *DB) Put(ctx context.Context, msg core.InboundMessage) (bool, error) {
+	if msg.Channel == "" || msg.Account == "" || msg.PlatformID == "" {
+		return false, errors.New("bus: channel, account and platform id are required")
+	}
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return false, fmt.Errorf("bus: encode: %w", err)
+	}
+	res, err := d.db.ExecContext(ctx, `INSERT INTO inbox (id, channel, account, platform_id, payload_json, received_at)
+		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (channel, account, platform_id) DO NOTHING`,
+		rand.Text(), msg.Channel, msg.Account, msg.PlatformID, string(payload), d.now().UnixMilli())
+	if err != nil {
+		return false, fmt.Errorf("bus: put: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n == 0, err
+}
+
+// Claim implements Inbox. One statement selects and leases, so concurrent
+// callers never receive the same item.
+func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	now := d.now()
+	rows, err := d.db.QueryContext(ctx, `UPDATE inbox SET state = 'claimed', attempts = attempts + 1, lease_until = ?1
+		WHERE id IN (SELECT i.id FROM inbox i
+			WHERE ((i.state = 'pending' AND i.next_attempt_at <= ?2) OR (i.state = 'claimed' AND i.lease_until <= ?2))
+			AND NOT EXISTS (`+earlierRetry+`)
+			ORDER BY i.received_at, i.rowid LIMIT ?3)
+		RETURNING rowid, id, payload_json, attempts, received_at`,
+		now.Add(lease).UnixMilli(), now.UnixMilli(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("bus: claim: %w", err)
+	}
+	defer rows.Close()
+	type ordered struct {
+		rowid, at int64
+		item      Item
+	}
+	var got []ordered
+	for rows.Next() {
+		var o ordered
+		var payload string
+		if err := rows.Scan(&o.rowid, &o.item.ID, &payload, &o.item.Attempts, &o.at); err != nil {
+			return nil, fmt.Errorf("bus: claim: %w", err)
+		}
+		o.item.ReceivedAt = time.UnixMilli(o.at)
+		if err := json.Unmarshal([]byte(payload), &o.item.Message); err != nil {
+			return nil, fmt.Errorf("bus: item %s: %w", o.item.ID, err)
+		}
+		got = append(got, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("bus: claim: %w", err)
+	}
+	// RETURNING has no defined order.
+	slices.SortFunc(got, func(a, b ordered) int {
+		if c := cmp.Compare(a.at, b.at); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.rowid, b.rowid)
+	})
+	out := make([]Item, len(got))
+	for i, o := range got {
+		out[i] = o.item
+	}
+	return out, nil
+}
+
+// earlierRetry matches an item p of the same chat as i that arrived before it
+// and waits for a retry so i cannot overtake it.
+const earlierRetry = `SELECT 1 FROM inbox p WHERE p.state = 'pending' AND p.next_attempt_at > ?2
+	AND p.channel = i.channel AND p.account = i.account
+	AND json_extract(p.payload_json, '$.ChatID') = json_extract(i.payload_json, '$.ChatID')
+	AND (p.received_at < i.received_at OR (p.received_at = i.received_at AND p.rowid < i.rowid))`
+
+// Blocked reports whether an earlier item of the same chat waits for a retry.
+func (d *DB) Blocked(ctx context.Context, id string) (bool, error) {
+	var blocked bool
+	err := d.db.QueryRowContext(ctx, "SELECT EXISTS ("+strings.ReplaceAll(earlierRetry, "FROM inbox p", "FROM inbox p, inbox i")+" AND i.id = ?1)", id, d.now().UnixMilli()).Scan(&blocked)
+	if err != nil {
+		return false, fmt.Errorf("bus: blocked: %w", err)
+	}
+	return blocked, nil
+}
+
+// Get returns a stored item in any state.
+func (d *DB) Get(ctx context.Context, id string) (Item, error) {
+	it := Item{ID: id}
+	var payload string
+	var at int64
+	err := d.db.QueryRowContext(ctx, "SELECT payload_json, attempts, received_at FROM inbox WHERE id = ?", id).Scan(&payload, &it.Attempts, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Item{}, ErrNotFound
+	}
+	if err == nil {
+		it.ReceivedAt = time.UnixMilli(at)
+		err = json.Unmarshal([]byte(payload), &it.Message)
+	}
+	if err != nil {
+		return Item{}, fmt.Errorf("bus: get: %w", err)
+	}
+	return it, nil
+}
+
+// Done implements Inbox.
+func (d *DB) Done(ctx context.Context, id string) error {
+	return d.exec(ctx, "UPDATE inbox SET state = 'done', lease_until = NULL, error = NULL WHERE id = ?", id)
+}
+
+// Redact removes PII content (Text, SenderName, Attachments, Vote) from a
+// stored inbox payload while keeping routing identifiers (channel, account,
+// chat, sender id, platform id) for deduplication and erasure.
+func (d *DB) Redact(ctx context.Context, id string) error {
+	return d.exec(ctx, `UPDATE inbox
+		SET payload_json = json_set(json_remove(payload_json, '$.Attachments', '$.Vote'), '$.Text', '', '$.SenderName', '')
+		WHERE id = ?`, id)
+}
+
+// Fail implements Inbox.
+func (d *DB) Fail(ctx context.Context, id, reason string, retryAt time.Time) error {
+	state, next := "dead", int64(0)
+	if !retryAt.IsZero() {
+		state, next = "pending", retryAt.UnixMilli()
+	}
+	return d.exec(ctx, "UPDATE inbox SET state = ?, next_attempt_at = ?, lease_until = NULL, error = ? WHERE id = ?",
+		state, next, reason, id)
+}
+
+// Release returns a claimed item that was not processed; the claim does not
+// count as an attempt.
+func (d *DB) Release(ctx context.Context, id string) error {
+	return d.exec(ctx, `UPDATE inbox SET state = 'pending', attempts = MAX(attempts - 1, 0), lease_until = NULL
+		WHERE id = ? AND state = 'claimed'`, id)
+}
+
+// Recover makes every claimed item pending again after a restart.
+func (d *DB) Recover(ctx context.Context) error {
+	return d.exec(ctx, "UPDATE inbox SET state = 'pending', lease_until = NULL WHERE state = 'claimed'")
+}
+
+// Pending reports whether any item is still to be processed.
+func (d *DB) Pending(ctx context.Context) (bool, error) {
+	var ok bool
+	err := d.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM inbox WHERE state IN ('pending', 'claimed'))").Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("bus: pending: %w", err)
+	}
+	return ok, nil
+}
+
+func (d *DB) exec(ctx context.Context, q string, args ...any) error {
+	if _, err := d.db.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("bus: update: %w", err)
+	}
+	return nil
+}
+
+// OldestPending returns the arrival time of the oldest unfinished item.
+func (d *DB) OldestPending(ctx context.Context) (time.Time, error) {
+	var at int64
+	err := d.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(received_at), 0) FROM inbox
+		WHERE state IN ('pending', 'claimed')`).Scan(&at)
+	if at == 0 {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(at), err
+}
