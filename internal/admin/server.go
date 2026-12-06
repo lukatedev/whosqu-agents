@@ -1,0 +1,455 @@
+package admin
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lukatedev/whosqu-agents/internal/assemble"
+	"github.com/lukatedev/whosqu-agents/internal/audit"
+	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/secrets"
+	"github.com/lukatedev/whosqu-agents/internal/store"
+	"github.com/lukatedev/whosqu-agents/pkg/core"
+	"github.com/lukatedev/whosqu-agents/pkg/ext"
+)
+
+const maxBodyBytes = 1 << 20 // 1 MiB
+
+// EngineAPI is the subset of *engine.Engine consumed by the Admin server.
+type EngineAPI interface {
+	Store() *store.LRU
+	Home() config.Home
+	Subjects() *assemble.SubjectRegistry
+	Health(ctx context.Context) engine.HealthReport
+	ListTenants() []core.TenantID
+	TenantSnapshot(id core.TenantID) (config.TenantConfig, engine.RuntimeConfig, bool)
+	Reload(ctx context.Context, id core.TenantID) error
+	RemoveAgent(ctx context.Context, id core.TenantID) error
+	SetGlobalPause(ctx context.Context, paused bool) error
+	GlobalPaused(ctx context.Context) (bool, error)
+	TenantPauseState(ctx context.Context, id core.TenantID) (engine.PauseState, error)
+	SetTenantPause(ctx context.Context, id core.TenantID, actorRole string, paused bool) error
+	Ask(ctx context.Context, tenant core.TenantID, profile core.ProfileID, sender, text string) (engine.AskResult, error)
+	EnqueueTemplate(ctx context.Context, tenant core.TenantID, account, chatID, key string, tpl core.Template) (string, error)
+	ListSupportRequests(ctx context.Context, status string) ([]engine.SupportRequest, error)
+	CompleteSupportRequest(ctx context.Context, requestID string) error
+}
+
+// KeyVerifier verifies a customer API key against a provider endpoint without
+// holding any server lock and using an ephemeral redactor.
+type KeyVerifier func(ctx context.Context, provider, key string) error
+
+// Options configures the Admin API Server.
+type Options struct {
+	Home        config.Home
+	EngineDB    *sql.DB // optional if Engine != nil
+	Engine      EngineAPI
+	Vaults      *secrets.Vaults
+	Plans       ext.PlanCatalog
+	KeyVerifier KeyVerifier
+	Redact      func(string) string
+}
+
+// Server serves the loopback Admin JSON API.
+type Server struct {
+	opts       Options
+	engineDB   *sql.DB
+	adminAudit *audit.AdminLog
+	mux        *http.ServeMux
+	routeRoles map[string]string // pattern -> declared roles ("studio-unscoped", "studio,client", etc.)
+
+	locksMu   sync.Mutex
+	agentLock map[core.TenantID]*sync.Mutex
+
+	failMu        sync.Mutex
+	lastFailAudit time.Time
+}
+
+type apiError struct {
+	status int
+	msg    string
+}
+
+func (e apiError) Error() string { return e.msg }
+
+func errStatus(code int, msg string) error { return apiError{status: code, msg: msg} }
+
+type principalKey struct{}
+
+func principalFrom(r *http.Request) Principal {
+	p, _ := r.Context().Value(principalKey{}).(Principal)
+	return p
+}
+
+// New constructs the Admin API server with all routes registered and audited.
+func New(o Options) (*Server, error) {
+	if o.Home == "" && o.Engine != nil {
+		o.Home = o.Engine.Home()
+	}
+	if o.Home == "" {
+		return nil, errors.New("admin: home is required")
+	}
+	db := o.EngineDB
+	if db == nil && o.Engine != nil && o.Engine.Store() != nil {
+		db = o.Engine.Store().Engine()
+	}
+	if db == nil {
+		return nil, errors.New("admin: engine.db is required")
+	}
+	redact := o.Redact
+	if redact == nil {
+		redact = audit.Redact
+	}
+	al, err := audit.NewAdmin(db, redact)
+	if err != nil {
+		return nil, fmt.Errorf("admin: audit log: %w", err)
+	}
+	s := &Server{
+		opts:       o,
+		engineDB:   db,
+		adminAudit: al,
+		mux:        http.NewServeMux(),
+		routeRoles: map[string]string{},
+		agentLock:  map[core.TenantID]*sync.Mutex{},
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+// RouteRoles returns a copy of the registered route -> declared roles map.
+func (s *Server) RouteRoles() map[string]string {
+	out := make(map[string]string, len(s.routeRoles))
+	for k, v := range s.routeRoles {
+		out[k] = v
+	}
+	return out
+}
+
+// ListenLoopback listens strictly on a loopback address (127.0.0.1 / ::1 / localhost).
+func ListenLoopback(addr string) (net.Listener, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("admin: invalid listen address %q: %w", addr, err)
+	}
+	if host != "localhost" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return nil, fmt.Errorf("admin: refusing non-loopback listen address %q", addr)
+		}
+	}
+	return net.Listen("tcp", addr)
+}
+
+func validLoopbackHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	h := host
+	if strings.Contains(host, ":") {
+		parsed, _, err := net.SplitHostPort(host)
+		if err != nil {
+			return false
+		}
+		h = parsed
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// lockTenant acquires a per-tenant mutex ONLY after validating the tenant ID so
+// invalid IDs never pollute the lock map.
+func (s *Server) lockTenant(id core.TenantID) (func(), error) {
+	if !core.ValidTenantID(id) {
+		return nil, errStatus(http.StatusBadRequest, "invalid agent id")
+	}
+	s.locksMu.Lock()
+	m := s.agentLock[id]
+	if m == nil {
+		m = &sync.Mutex{}
+		s.agentLock[id] = m
+	}
+	s.locksMu.Unlock()
+	m.Lock()
+	return m.Unlock, nil
+}
+
+// ServeHTTP enforces loopback Host header validation before dispatching.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !validLoopbackHost(r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden host"})
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+// handle registers an admin route with its declared role policy.
+// Role strings:
+//   - "studio-unscoped": requires RoleStudio with ScopeUnscoped (scoped studio gets 403!)
+//   - comma-separated list from {"studio","lead","client"}
+//
+// Scope isolation rules:
+//   - Any route containing "{agent}" enforces that a tenant-scoped token
+//     (client OR scoped studio) requesting any foreign tenant receives 404
+//     with the exact same body as a missing agent.
+//   - Any engine-wide route (no "{agent}", except "GET /v1/status") denies
+//     tenant-scoped tokens with 403.
+func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, error)) {
+	s.routeRoles[pattern] = roles
+	hasAgentParam := strings.Contains(pattern, "{agent}")
+	auditReads := strings.HasSuffix(pattern, "/contacts") ||
+		strings.HasSuffix(pattern, "/conversations") ||
+		strings.HasSuffix(pattern, "/logs")
+
+	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		rawTok := bearerToken(r)
+		p, ok, err := Authenticate(r.Context(), s.engineDB, rawTok)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failure"})
+			return
+		}
+		if !ok {
+			s.auditAuthFailure(r.Context(), pattern)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+
+		// Tenant scope check for {agent} routes runs BEFORE studio-unscoped 403 so
+		// scoped tokens always receive indistinguishable 404 for foreign tenants!
+		if hasAgentParam {
+			agentID := r.PathValue("agent")
+			if p.Scope == ScopeTenant && string(p.TenantID) != agentID {
+				s.auditDecision(r.Context(), p, pattern, r.URL.Path, false)
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+				return
+			}
+		}
+
+		if !rolePermitted(roles, p, hasAgentParam, pattern) {
+			s.auditDecision(r.Context(), p, pattern, r.URL.Path, false)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+
+		if hasAgentParam {
+			agentID := r.PathValue("agent")
+			if !config.ValidID(agentID) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+				return
+			}
+			if roles == "studio-unscoped" && !p.IsUnscopedStudio() {
+				s.auditDecision(r.Context(), p, pattern, r.URL.Path, false)
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+				return
+			}
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
+		res, herr := fn(r)
+		if herr != nil {
+			code, msg := classifyError(herr)
+			if r.Method != http.MethodGet || auditReads {
+				s.auditDecision(r.Context(), p, pattern, r.URL.Path, false)
+			}
+			writeJSON(w, code, map[string]string{"error": msg})
+			return
+		}
+		if r.Method != http.MethodGet || auditReads {
+			s.auditDecision(r.Context(), p, pattern, r.URL.Path, true)
+		}
+		if res == nil {
+			res = map[string]bool{"ok": true}
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+}
+
+func rolePermitted(roles string, p Principal, hasAgentParam bool, pattern string) bool {
+	if roles == "studio-unscoped" {
+		return p.IsUnscopedStudio()
+	}
+	allowed := strings.Contains(","+roles+",", ","+p.Role+",")
+	if !allowed {
+		return false
+	}
+	// Engine-wide routes (without {agent}) are forbidden to tenant-scoped tokens,
+	// except GET /v1/status which returns a tenant-filtered summary.
+	if !hasAgentParam && p.Scope == ScopeTenant && pattern != "GET /v1/status" {
+		return false
+	}
+	return true
+}
+
+func (s *Server) auditAuthFailure(ctx context.Context, action string) {
+	s.failMu.Lock()
+	now := time.Now()
+	if now.Sub(s.lastFailAudit) < time.Second {
+		s.failMu.Unlock()
+		return
+	}
+	s.lastFailAudit = now
+	s.failMu.Unlock()
+	_ = s.adminAudit.Record(ctx, audit.AdminEvent{
+		Action:   action,
+		Target:   "auth",
+		Decision: core.Deny.String(),
+	})
+}
+
+func (s *Server) auditDecision(ctx context.Context, p Principal, action, target string, allow bool) {
+	dec := core.Deny.String()
+	if allow {
+		dec = core.Allow.String()
+	}
+	_ = s.adminAudit.Record(ctx, audit.AdminEvent{
+		TokenID:  p.TokenID,
+		Role:     p.Role,
+		Action:   action,
+		Target:   target,
+		Decision: dec,
+	})
+}
+
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) < 8 || !strings.EqualFold(h[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(h[7:])
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return errStatus(http.StatusBadRequest, "invalid JSON: "+err.Error())
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errStatus(http.StatusBadRequest, "body must contain a single JSON object")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func classifyError(err error) (int, string) {
+	var ae apiError
+	if errors.As(err, &ae) {
+		return ae.status, ae.msg
+	}
+	switch {
+	case errors.Is(err, core.ErrNotFound), errors.Is(err, assemble.ErrSubjectNotFound):
+		return http.StatusNotFound, "not found"
+	case errors.Is(err, core.ErrPermissionDenied), errors.Is(err, engine.ErrPausedByStudio):
+		return http.StatusForbidden, err.Error()
+	case errors.Is(err, core.ErrInvalidArgs), errors.Is(err, core.ErrInvalidIdentity), errors.Is(err, config.ErrInvalidID):
+		return http.StatusBadRequest, err.Error()
+	case errors.Is(err, core.ErrConflict):
+		return http.StatusConflict, err.Error()
+	default:
+		return http.StatusInternalServerError, "internal error"
+	}
+}
+
+func (s *Server) registerRoutes() {
+	// Engine status & global controls
+	s.handle("GET /v1/status", "studio,lead,client", s.handleStatus)
+	s.handle("POST /v1/pause", "studio-unscoped", s.handleGlobalPause)
+	s.handle("POST /v1/resume", "studio-unscoped", s.handleGlobalResume)
+
+	// Agent lifecycle & config (strict D6 studio-unscoped enforcement!)
+	s.handle("GET /v1/agents", "studio,lead", s.handleListAgents)
+	s.handle("POST /v1/agents", "studio-unscoped", s.handleCreateAgent)
+	s.handle("GET /v1/agents/{agent}", "studio", s.handleGetAgent) // safe masked summary only
+	s.handle("DELETE /v1/agents/{agent}", "studio-unscoped", s.handleDeleteAgent)
+	s.handle("POST /v1/agents/{agent}/reload", "studio", s.handleReloadAgent)
+	s.handle("GET /v1/agents/{agent}/config-view", "studio-unscoped", s.handleConfigView)
+	s.handle("GET /v1/agents/{agent}/config", "studio-unscoped", s.handleGetConfig)
+	s.handle("PUT /v1/agents/{agent}/config", "studio-unscoped", s.handlePutConfig)
+
+	// Profiles, routes, channels (structural writes = studio-unscoped)
+	s.handle("GET /v1/agents/{agent}/profiles", "studio", s.handleListProfiles)
+	s.handle("PUT /v1/agents/{agent}/profiles/{profile}", "studio-unscoped", s.handlePutProfile)
+	s.handle("DELETE /v1/agents/{agent}/profiles/{profile}", "studio-unscoped", s.handleDeleteProfile)
+	s.handle("GET /v1/agents/{agent}/routes", "studio", s.handleListRoutes)
+	s.handle("POST /v1/agents/{agent}/routes", "studio-unscoped", s.handleAddRoute)
+	s.handle("DELETE /v1/agents/{agent}/routes/{number}", "studio-unscoped", s.handleDeleteRoute)
+	s.handle("GET /v1/agents/{agent}/channels", "studio", s.handleListChannels)
+	s.handle("PUT /v1/agents/{agent}/channels/{type}/{account}", "studio-unscoped", s.handlePutChannel)
+	s.handle("DELETE /v1/agents/{agent}/channels/{type}/{account}", "studio-unscoped", s.handleDeleteChannel)
+
+	// Operational controls & business profile
+	s.handle("POST /v1/agents/{agent}/pause", "studio,client", s.handlePauseAgent)
+	s.handle("POST /v1/agents/{agent}/resume", "studio,client", s.handleResumeAgent)
+	s.handle("GET /v1/agents/{agent}/business", "studio,client", s.handleGetBusiness)
+	s.handle("PUT /v1/agents/{agent}/business", "studio,client", s.handlePutBusiness)
+
+	// Logs, usage, reports, budget (PUT /budget = studio-unscoped per D6!)
+	s.handle("GET /v1/agents/{agent}/logs", "studio", s.handleLogs)
+	s.handle("GET /v1/agents/{agent}/usage", "studio,lead,client", s.handleUsage)
+	s.handle("GET /v1/agents/{agent}/usage/cloudapi", "studio,lead,client", s.handleCloudAPIUsage)
+	s.handle("GET /v1/agents/{agent}/report", "studio,lead,client", s.handleReport)
+	s.handle("GET /v1/agents/{agent}/budget", "studio", s.handleGetBudget)
+	s.handle("PUT /v1/agents/{agent}/budget", "studio-unscoped", s.handlePutBudget)
+
+	// Support requests
+	s.handle("GET /v1/support-requests", "studio-unscoped", s.handleListSupport)
+	s.handle("POST /v1/support-requests/{request}/done", "studio-unscoped", s.handleDoneSupport)
+
+	// Cloud API templates (strict template: prefix enforcement!)
+	s.handle("POST /v1/agents/{agent}/cloudapi/templates", "studio", s.handleSendTemplate)
+	s.handle("GET /v1/agents/{agent}/cloudapi/templates/{key}", "studio", s.handleTemplateStatus)
+
+	// Approvals
+	s.handle("GET /v1/agents/{agent}/approvals", "studio", s.handleListApprovals)
+	s.handle("POST /v1/agents/{agent}/approvals/{approval}", "studio", s.handleDecideApproval)
+
+	// Knowledge base (AI-assisted upload keeps failed-eval docs as draft)
+	s.handle("GET /v1/agents/{agent}/kb", "studio", s.handleListKB)
+	s.handle("POST /v1/agents/{agent}/kb/ingest", "studio", s.handleIngestKB)
+	s.handle("POST /v1/agents/{agent}/kb/upload", "studio", s.handleUploadKB)
+	s.handle("DELETE /v1/agents/{agent}/kb/{document}", "studio", s.handleDeleteKB)
+
+	// Ley 1581 Data Subject Rights (platform-qualified, unified SubjectRegistry)
+	s.handle("GET /v1/agents/{agent}/contacts", "studio", s.handleListContacts)
+	s.handle("GET /v1/agents/{agent}/contacts/{contact}/export", "studio", s.handleExportContact)
+	s.handle("PATCH /v1/agents/{agent}/contacts/{contact}", "studio", s.handlePatchContact)
+	s.handle("DELETE /v1/agents/{agent}/contacts/{contact}", "studio", s.handleDeleteContact)
+
+	// Conversations & Handoffs
+	s.handle("GET /v1/agents/{agent}/conversations", "studio", s.handleListConversations)
+	s.handle("GET /v1/agents/{agent}/conversations/{conversation}/messages", "studio", s.handleConversationMessages)
+	s.handle("GET /v1/agents/{agent}/handoffs", "studio", s.handleListHandoffs)
+	s.handle("POST /v1/agents/{agent}/handoffs/{conversation}", "studio", s.handleStartHandoff)
+	s.handle("POST /v1/agents/{agent}/handoffs/{conversation}/messages", "studio", s.handleReplyHandoff)
+	s.handle("DELETE /v1/agents/{agent}/handoffs/{conversation}", "studio", s.handleReleaseHandoff)
+
+	// Per-tenant BYOK keys (lock released before HTTP verification)
+	s.handle("GET /v1/agents/{agent}/keys", "studio", s.handleListKeys)
+	s.handle("PUT /v1/agents/{agent}/keys/{provider}", "studio", s.handlePutKey)
+	s.handle("POST /v1/agents/{agent}/keys/{provider}/verify", "studio", s.handleVerifyKey)
+	s.handle("DELETE /v1/agents/{agent}/keys/{provider}", "studio", s.handleDeleteKey)
+
+	// Onboarding (client-token minting = studio-unscoped per D6!)
+	s.handle("POST /v1/agents/onboard", "studio-unscoped", s.handleCreateAgent)
+	s.handle("POST /v1/agents/{agent}/onboarding/client-token", "studio-unscoped", s.handleMintClientToken)
+	s.handle("POST /v1/agents/{agent}/ask", "studio-unscoped", s.handleAsk)
+}
