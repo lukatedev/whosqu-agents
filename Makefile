@@ -4,7 +4,7 @@ GOCACHE     ?= /tmp/whosqu-go-cache
 export GOCACHE
 PKGS        ?= ./...
 
-.PHONY: build release test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval
+.PHONY: build release test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval bench-capacity
 
 # Dev build: native architecture, fixed GOCACHE, no -trimpath for fast incremental relinks.
 build:
@@ -28,7 +28,7 @@ test-bridge:
 	cd cmd/whosqu-wa-bridge && CGO_ENABLED=1 $(GO) test -race -p 4 ./...
 
 vet:
-	$(GO) vet ./... && $(GO) vet -tags e2e ./... && $(GO) vet -tags live ./... && $(GO) vet -tags eval ./...
+	$(GO) vet ./... && $(GO) vet -tags e2e ./... && $(GO) vet -tags live ./... && $(GO) vet -tags eval ./... && $(GO) vet -tags bench ./...
 
 fmt-check:
 	@out="$$(gofmt -l .)"; if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
@@ -67,3 +67,7 @@ bench-retrieval:
 	else \
 		scripts/bench-brain.sh $(BENCH_TEST); \
 	fi
+
+# Capacity benchmark under a 2 vCPU / 4 GB confinement (fake model, no network). Run as: heavy make bench-capacity
+bench-capacity:
+	scripts/bench-capacity.sh
