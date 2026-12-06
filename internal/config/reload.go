@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"slices"
@@ -26,6 +27,10 @@ type ProfileConfig struct {
 type TenantConfig struct {
 	Tenant   core.Tenant
 	Profiles map[core.ProfileID]ProfileConfig
+	// Stale is true when the last reload of this tenant failed and the previous
+	// configuration is still being served; LoadErr holds that failure.
+	Stale   bool
+	LoadErr string
 }
 
 // Snapshot is an immutable view of every tenant's configuration. Profiles and prompts of a
@@ -73,6 +78,8 @@ type Loader struct {
 	cur  atomic.Pointer[Snapshot]
 	mu   sync.Mutex // serializes reloads
 	ver  uint64
+	// loaded is true once the agents directory was read successfully at least once.
+	loaded bool
 	// OnReload, if set before Run, is called after every signalled reload.
 	OnReload func(*Snapshot, error)
 }
@@ -98,12 +105,14 @@ func (l *Loader) Reload(ctx context.Context) (*Snapshot, error) {
 	old := l.cur.Load()
 	entries, err := os.ReadDir(string(l.home) + "/agents")
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			entries = nil
-		} else {
+		// Before the first good read a missing agents directory is an empty fleet; afterwards
+		// it is an error and the previous snapshot stays in place.
+		if !errors.Is(err, os.ErrNotExist) || l.loaded {
 			return old, fmt.Errorf("config: reload: %w", err)
 		}
+		entries = nil
 	}
+	l.loaded = true
 	next := &Snapshot{Tenants: map[core.TenantID]TenantConfig{}, LoadedAt: time.Now()}
 	var errs []error
 	for _, e := range entries {
@@ -118,6 +127,7 @@ func (l *Loader) Reload(ctx context.Context) (*Snapshot, error) {
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s: %w", id, err))
 			if prev, ok := old.Tenants[id]; ok {
+				prev.Stale, prev.LoadErr = true, err.Error()
 				next.Tenants[id] = prev
 			}
 			continue
@@ -146,20 +156,33 @@ func (l *Loader) loadTenant(id core.TenantID) (TenantConfig, error) {
 	return tc, nil
 }
 
-// Run reloads on SIGHUP until ctx ends.
-func (l *Loader) Run(ctx context.Context) {
+// Watch registers the SIGHUP handler synchronously and then reloads in a goroutine until
+// ctx ends. Once Watch returns, a SIGHUP is guaranteed to be handled by the Loader. Reload
+// errors are logged and also passed to OnReload (which must be set before Watch).
+func (l *Loader) Watch(ctx context.Context) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
-	defer signal.Stop(ch)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ch:
-			snap, err := l.Reload(ctx)
-			if l.OnReload != nil {
-				l.OnReload(snap, err)
+	go func() {
+		defer signal.Stop(ch)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ch:
+				snap, err := l.Reload(ctx)
+				if err != nil {
+					slog.Error("config reload failed; keeping previous configuration where needed", "err", err)
+				}
+				if l.OnReload != nil {
+					l.OnReload(snap, err)
+				}
 			}
 		}
-	}
+	}()
+}
+
+// Run is Watch followed by a wait for ctx.
+func (l *Loader) Run(ctx context.Context) {
+	l.Watch(ctx)
+	<-ctx.Done()
 }

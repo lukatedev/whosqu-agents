@@ -273,21 +273,59 @@ func TestConfigHotReload_SIGHUP(t *testing.T) {
 	l.OnReload = func(s *config.Snapshot, err error) { done <- s }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go l.Run(ctx)
+	l.Watch(ctx) // handler is registered when Watch returns: a single SIGHUP is enough
 	a, _ := h.TenantDir("tenant-a")
 	write(t, filepath.Join(a, "profiles", "owner", "persona.md"), "after hup")
-	deadline := time.After(5 * time.Second)
-	for {
-		_ = syscall.Kill(os.Getpid(), syscall.SIGHUP) // Run may not have registered yet: retry
-		select {
-		case s := <-done:
-			if pc, _ := s.Profile("tenant-a", "owner"); pc.Instructions.Persona != "after hup" {
-				t.Fatalf("persona = %q", pc.Instructions.Persona)
-			}
-			return
-		case <-time.After(100 * time.Millisecond):
-		case <-deadline:
-			t.Fatal("SIGHUP did not reload")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case s := <-done:
+		if pc, _ := s.Profile("tenant-a", "owner"); pc.Instructions.Persona != "after hup" {
+			t.Fatalf("persona = %q", pc.Instructions.Persona)
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SIGHUP did not reload")
+	}
+}
+
+func TestReload_MissingAgentsDirAfterLoadKeepsSnapshot(t *testing.T) {
+	h := newHome(t, "tenant-a")
+	l, err := config.NewLoader(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(string(h), "agents")); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := l.Reload(context.Background())
+	if err == nil {
+		t.Fatal("missing agents dir after a good load must be an error")
+	}
+	if _, ok := snap.Tenants["tenant-a"]; !ok || len(l.Current().Tenants) != 1 {
+		t.Fatal("previous snapshot must be kept")
+	}
+}
+
+func TestReload_FailedTenantMarkedStale(t *testing.T) {
+	h := newHome(t, "tenant-a")
+	l, err := config.NewLoader(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := h.TenantDir("tenant-a")
+	write(t, filepath.Join(a, "profiles", "owner", "persona.md"), "evil\u202e")
+	snap, err := l.Reload(context.Background())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	tc := snap.Tenants["tenant-a"]
+	if !tc.Stale || tc.LoadErr == "" {
+		t.Fatalf("stale marker missing: %+v", tc)
+	}
+	write(t, filepath.Join(a, "profiles", "owner", "persona.md"), "fine")
+	snap, err = l.Reload(context.Background())
+	if err != nil || snap.Tenants["tenant-a"].Stale {
+		t.Fatalf("stale marker must clear after a good reload: %v", err)
 	}
 }
