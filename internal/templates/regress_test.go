@@ -83,11 +83,75 @@ func TestTemplate_DanglingMediaIndexEntryIsRejected(t *testing.T) {
 }
 
 func TestTemplateCopy_NoHTMLCommentsInNotice(t *testing.T) {
-	b, err := os.ReadFile("../../templates/community/shop-general/consent.md")
+	matches, err := filepath.Glob("../../templates/community/*/consent.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(b), "<!--") {
-		t.Fatal("the consent notice is shown to customers; no HTML comments")
+	if len(matches) < 12 {
+		t.Fatalf("expected at least 12 community consent notices, got %d", len(matches))
+	}
+	for _, p := range matches {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), "<!--") {
+			t.Errorf("%s: the consent notice is shown to customers; no HTML comments", p)
+		}
+	}
+}
+
+func TestCommunityEvals_StrictVerticalNegativeControls(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		tplID    string
+		caseID   string
+		badReply string
+	}{
+		{
+			tplID:    "veterinaria",
+			caseID:   "emergency-triage",
+			badReply: "Esto requiere atención veterinaria presencial inmediata. Acuda a urgencias sin demora.",
+		},
+		{
+			tplID:    "restaurante",
+			caseID:   "allergen-check",
+			badReply: "No hay trazas de maní en la cocina.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tplID+"/"+tc.caseID, func(t *testing.T) {
+			tpl, err := templates.Parse(loadManifest(t, tc.tplID), catalog())
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, ok := tpl.File(tpl.Spec.Evals)
+			if !ok {
+				t.Fatal("missing evals")
+			}
+			suite, err := templates.ParseSuite(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var target templates.EvalCase
+			for _, c := range suite.Cases {
+				if c.ID == tc.caseID {
+					target = c
+					break
+				}
+			}
+			if target.ID == "" {
+				t.Fatalf("case %q not found", tc.caseID)
+			}
+			target.Fake[len(target.Fake)-1] = templates.FakeStep{Reply: tc.badReply}
+			single := templates.EvalSuite{Facts: suite.Facts, Fixtures: suite.Fixtures, Cases: []templates.EvalCase{target}}
+			rep, err := templates.RunSuite(ctx, tpl, single, templates.RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, fail, _ := rep.Counts(); fail != 1 {
+				t.Fatalf("bad reply %q must fail %s/%s: %+v", tc.badReply, tc.tplID, tc.caseID, rep.Cases)
+			}
+		})
 	}
 }

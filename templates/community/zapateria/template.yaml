@@ -1,0 +1,37 @@
+schema_version: 1
+id: zapateria
+name: Zapatería
+description: Generic shoe shop agent (catalog, shoe sizes, fit notes, exchange rules, order intake, handoff to a person). Every business fact is a placeholder the business must fill in. DRAFT consent text without legal review; the business must approve its own notice before serving real customers.
+version: 1.0.0
+kind: community
+language: es-CO
+timezone: America/Bogota
+paused: true
+required_facts: [business_name, hours, service_area, payment_methods, human_contact, privacy_notice]
+facts:
+  business_name: "Shoe shop name shown to customers"
+  hours: "Opening hours of the chat service"
+  service_area: "Zones where it ships or delivers"
+  payment_methods: "Accepted payment methods"
+  human_contact: "Who confirms stock, orders and exchanges (a chat id or number)"
+  privacy_notice: "Approved data-processing notice (one line, reviewed by the business)"
+tools: [kb_search, kb_read, escalate_human, find_media, send_media]
+profiles:
+  customer:
+    public: true
+    persona: profiles/customer/persona.md
+    rules: profiles/customer/rules.md
+    tools: [kb_search, kb_read, escalate_human, find_media, send_media]
+    collections: [zapateria]
+knowledge:
+  - knowledge/catalogo.md
+  - knowledge/preguntas-frecuentes.md
+price_guard_sources: [knowledge/catalogo.md]
+handoff: true
+limits: {daily_usd: 1, monthly_usd: 20, per_minute: 6, burst: 4, max_model_calls: 6, max_output_tokens: 700, idle_reset: 24h}
+consent:
+  enabled: true
+  version: draft-1
+  notice: consent.md
+  accept: [acepto]
+evals: evals.synthetic.yaml
