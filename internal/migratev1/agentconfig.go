@@ -237,7 +237,8 @@ var channelKinds = map[string]string{"whatsmeow": "wa-bridge", "cloudapi": "clou
 
 var removedKinds = []string{"telegram", "discord"}
 
-var providerKinds = []string{"gemini", "openai", "responses", "anthropic"}
+// providerKinds are the provider factories of the v1 gateway (internal/gateway/providers.go).
+var providerKinds = []string{"gemini", "openai", "responses", "anthropic", "opencode-go"}
 
 var refSanitizer = regexp.MustCompile("[^A-Za-z0-9]+")
 
@@ -703,7 +704,7 @@ func (c *conv) providers(customerKeys []string) error {
 			kind = n
 		}
 		if !slices.Contains(providerKinds, kind) {
-			return fmt.Errorf("providers.%s: format must be gemini, openai, responses or anthropic", n)
+			return fmt.Errorf("providers.%s: format must be one of %s", n, strings.Join(providerKinds, ", "))
 		}
 		spec := gateway.ProviderSpec{Kind: kind, BaseURL: p.BaseURL, SecretRef: p.Secret}
 		if p.CustomerKey {
