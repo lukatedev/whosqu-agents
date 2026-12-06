@@ -20,7 +20,8 @@ type Item struct {
 
 // Outbox is the durable outbound queue of one tenant.
 type Outbox interface {
-	// Enqueue is a no-op when the idempotency key already exists.
+	// Enqueue is a no-op when the idempotency key already exists with the same
+	// payload, and returns ErrIdempotencyConflict when the payload differs.
 	Enqueue(ctx context.Context, msg core.OutboundMessage) error
 	// Claim leases pending or lease-expired items, oldest first.
 	Claim(ctx context.Context, limit int, lease time.Duration) ([]Item, error)

@@ -1,6 +1,8 @@
 package bus
 
 import (
+	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -44,7 +46,12 @@ func (e *Events) Publish(ev Event) {
 	e.mu.Unlock()
 	for _, f := range subs {
 		func() {
-			defer func() { _ = recover() }()
+			defer func() {
+				if p := recover(); p != nil {
+					// The value may carry content: log only the event kind and panic type.
+					slog.Error("bus: event subscriber panicked", "kind", ev.Kind, "panic_type", fmt.Sprintf("%T", p))
+				}
+			}()
 			f(ev)
 		}()
 	}

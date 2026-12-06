@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -16,6 +17,20 @@ import (
 
 // ErrTenantMismatch means a message or progress operation targets another tenant.
 var ErrTenantMismatch = errors.New("outbox: tenant mismatch")
+
+// ErrIdempotencyConflict means the idempotency key is already used by a message
+// with a different payload; the new message was NOT queued.
+var ErrIdempotencyConflict = errors.New("outbox: idempotency key already used by a different message")
+
+// ErrNotClaimed means the item is unknown or not currently claimed.
+var ErrNotClaimed = errors.New("outbox: item is not claimed")
+
+// MaxClaimAttempts caps how many times an item is claimed. An item that keeps
+// crashing the engine (claim, no Sent/Fail) is dead-lettered at the next claim
+// or recovery instead of being retried forever.
+const MaxClaimAttempts = 10
+
+const errMaxAttempts = "max claim attempts exceeded"
 
 // DB is the Outbox and OutboxProgress store of one tenant.
 type DB struct {
@@ -63,10 +78,29 @@ func Enqueue(ctx context.Context, db Execer, tenant core.TenantID, msg core.Outb
 	if err != nil {
 		return fmt.Errorf("outbox: encode: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO outbox (idempotency_key, channel, account, chat_id, payload_json, created_at)
+	res, err := db.ExecContext(ctx, `INSERT INTO outbox (idempotency_key, channel, account, chat_id, payload_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (idempotency_key) DO NOTHING`,
-		msg.IdempotencyKey, msg.Channel, msg.Account, msg.ChatID, string(payload), at); err != nil {
+		msg.IdempotencyKey, msg.Channel, msg.Account, msg.ChatID, string(payload), at)
+	if err != nil {
 		return fmt.Errorf("outbox: enqueue: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		return nil
+	}
+	// The key exists: a retry with the same payload is a no-op, a different
+	// payload must not be dropped silently.
+	q, ok := db.(interface {
+		QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	})
+	if !ok {
+		return nil
+	}
+	var stored string
+	if err := q.QueryRowContext(ctx, "SELECT payload_json FROM outbox WHERE idempotency_key = ?", msg.IdempotencyKey).Scan(&stored); err != nil {
+		return fmt.Errorf("outbox: enqueue: %w", err)
+	}
+	if stored != string(payload) {
+		return ErrIdempotencyConflict
 	}
 	return nil
 }
@@ -91,6 +125,9 @@ func (d *DB) claim(ctx context.Context, limit int, lease time.Duration, filter, 
 		return nil, nil
 	}
 	now := d.now()
+	if err := d.deadLetterExhausted(ctx, "state IN ('pending', 'claimed') AND attempts >= ?", MaxClaimAttempts); err != nil {
+		return nil, err
+	}
 	args := []any{now.Add(lease).UnixMilli(), now.UnixMilli(), limit}
 	if filter != "" {
 		args = append(args, pattern)
@@ -106,22 +143,28 @@ func (d *DB) claim(ctx context.Context, limit int, lease time.Duration, filter, 
 	}
 	defer rows.Close()
 	var got []Item
+	var poison []int64
 	for rows.Next() {
 		var it Item
 		var payload string
 		if err := rows.Scan(&it.ID, &payload, &it.Attempts); err != nil {
 			return nil, fmt.Errorf("outbox: claim: %w", err)
 		}
-		if err := json.Unmarshal([]byte(payload), &it.Message); err != nil {
-			return nil, fmt.Errorf("outbox: item %d: %w", it.ID, err)
-		}
-		if it.Message.TenantID != d.tenant {
-			return nil, fmt.Errorf("outbox: item %d: %w", it.ID, ErrTenantMismatch)
+		if err := json.Unmarshal([]byte(payload), &it.Message); err != nil || it.Message.TenantID != d.tenant {
+			poison = append(poison, it.ID)
+			continue
 		}
 		got = append(got, it)
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, fmt.Errorf("outbox: claim: %w", err)
+	}
+	// A corrupt or foreign row must not stall the queue: dead-letter it and go on.
+	for _, id := range poison {
+		slog.Error("outbox: dead-lettering unreadable item", "id", id)
+		if err := d.deadLetter(ctx, id, "unreadable or foreign-tenant payload"); err != nil {
+			return nil, err
+		}
 	}
 	slices.SortFunc(got, func(a, b Item) int { return cmp.Compare(a.ID, b.ID) })
 	return got, nil
@@ -134,9 +177,13 @@ func (d *DB) Sent(ctx context.Context, id int64, platformID string) error {
 		return fmt.Errorf("outbox: sent: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE outbox SET state = 'sent', platform_id = ?, sent_at = ?, lease_until = NULL, error = NULL, dead_at = NULL
-		WHERE id = ?`, platformID, d.now().UnixMilli(), id); err != nil {
+	res, err := tx.ExecContext(ctx, `UPDATE outbox SET state = 'sent', platform_id = ?, sent_at = ?, lease_until = NULL, error = NULL, dead_at = NULL
+		WHERE id = ? AND state = 'claimed'`, platformID, d.now().UnixMilli(), id)
+	if err != nil {
 		return fmt.Errorf("outbox: sent: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("outbox: sent %d: %w", id, ErrNotClaimed)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM outbox_progress WHERE outbox_id = ?`, id); err != nil {
 		return fmt.Errorf("outbox: clear progress: %w", err)
@@ -159,9 +206,13 @@ func (d *DB) Fail(ctx context.Context, id int64, reason string, retryAt time.Tim
 	if !retryAt.IsZero() {
 		state, next, deadAt = "pending", retryAt.UnixMilli(), nil
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE outbox SET state = ?, next_attempt_at = ?, lease_until = NULL, error = ?, dead_at = ? WHERE id = ?",
-		state, next, reason, deadAt, id); err != nil {
+	res, err := tx.ExecContext(ctx, "UPDATE outbox SET state = ?, next_attempt_at = ?, lease_until = NULL, error = ?, dead_at = ? WHERE id = ? AND state = 'claimed'",
+		state, next, reason, deadAt, id)
+	if err != nil {
 		return fmt.Errorf("outbox: fail: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("outbox: fail %d: %w", id, ErrNotClaimed)
 	}
 	if state == "dead" {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM outbox_progress WHERE outbox_id = ?`, id); err != nil {
@@ -173,11 +224,17 @@ func (d *DB) Fail(ctx context.Context, id int64, reason string, retryAt time.Tim
 
 // Recover makes every claimed regular item pending again after a restart.
 func (d *DB) Recover(ctx context.Context) error {
+	if err := d.deadLetterExhausted(ctx, "state = 'claimed' AND attempts >= ? AND idempotency_key NOT GLOB ?", MaxClaimAttempts, escapeGLOB(AlertPrefix)+"*"); err != nil {
+		return err
+	}
 	return d.exec(ctx, "UPDATE outbox SET state = 'pending', lease_until = NULL WHERE state = 'claimed' AND idempotency_key NOT GLOB ?", escapeGLOB(AlertPrefix)+"*")
 }
 
 // RecoverAlerts releases claims left by a previous engine run.
 func (d *DB) RecoverAlerts(ctx context.Context) error {
+	if err := d.deadLetterExhausted(ctx, "state = 'claimed' AND attempts >= ? AND idempotency_key GLOB ?", MaxClaimAttempts, escapeGLOB(AlertPrefix)+"*"); err != nil {
+		return err
+	}
 	return d.exec(ctx, "UPDATE outbox SET state = 'pending', lease_until = NULL WHERE state = 'claimed' AND idempotency_key GLOB ?", escapeGLOB(AlertPrefix)+"*")
 }
 
@@ -189,6 +246,33 @@ func (d *DB) Pending(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("outbox: pending: %w", err)
 	}
 	return ok, nil
+}
+
+// deadLetterExhausted dead-letters items matching where (and its args) and drops
+// their piece progress.
+func (d *DB) deadLetterExhausted(ctx context.Context, where string, args ...any) error {
+	res, err := d.db.ExecContext(ctx, "UPDATE outbox SET state = 'dead', dead_at = ?, lease_until = NULL, error = ? WHERE "+where,
+		append([]any{d.now().UnixMilli(), errMaxAttempts}, args...)...)
+	if err != nil {
+		return fmt.Errorf("outbox: dead-letter: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		slog.Error("outbox: dead-lettered items that exceeded the claim attempt cap", "count", n)
+		if _, err := d.db.ExecContext(ctx, "DELETE FROM outbox_progress WHERE outbox_id IN (SELECT id FROM outbox WHERE state = 'dead')"); err != nil {
+			return fmt.Errorf("outbox: clear dead progress: %w", err)
+		}
+	}
+	return nil
+}
+
+func (d *DB) deadLetter(ctx context.Context, id int64, reason string) error {
+	if _, err := d.db.ExecContext(ctx, "UPDATE outbox SET state = 'dead', dead_at = ?, lease_until = NULL, error = ? WHERE id = ?", d.now().UnixMilli(), reason, id); err != nil {
+		return fmt.Errorf("outbox: dead-letter: %w", err)
+	}
+	if _, err := d.db.ExecContext(ctx, "DELETE FROM outbox_progress WHERE outbox_id = ?", id); err != nil {
+		return fmt.Errorf("outbox: clear dead progress: %w", err)
+	}
+	return nil
 }
 
 func (d *DB) exec(ctx context.Context, q string, args ...any) error {

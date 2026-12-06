@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +18,16 @@ import (
 
 // ErrNotFound means the inbox has no such item.
 var ErrNotFound = errors.New("bus: unknown inbox item")
+
+// ErrNotClaimed means the item is unknown or not currently claimed.
+var ErrNotClaimed = errors.New("bus: item is not claimed")
+
+// MaxClaimAttempts caps how many times an item is claimed. An item that keeps
+// crashing the engine is dead-lettered at the next claim or recovery instead of
+// being replayed forever after each restart.
+const MaxClaimAttempts = 10
+
+const errMaxAttempts = "max claim attempts exceeded"
 
 // DB is the Inbox of one tenant, stored in its inbox table.
 type DB struct {
@@ -56,6 +67,9 @@ func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item,
 		return nil, nil
 	}
 	now := d.now()
+	if err := d.deadLetterExhausted(ctx, "state IN ('pending', 'claimed') AND attempts >= ?"); err != nil {
+		return nil, err
+	}
 	rows, err := d.db.QueryContext(ctx, `UPDATE inbox SET state = 'claimed', attempts = attempts + 1, lease_until = ?1
 		WHERE id IN (SELECT i.id FROM inbox i
 			WHERE ((i.state = 'pending' AND i.next_attempt_at <= ?2) OR (i.state = 'claimed' AND i.lease_until <= ?2))
@@ -72,6 +86,7 @@ func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item,
 		item      Item
 	}
 	var got []ordered
+	var poison []string
 	for rows.Next() {
 		var o ordered
 		var payload string
@@ -80,12 +95,20 @@ func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item,
 		}
 		o.item.ReceivedAt = time.UnixMilli(o.at)
 		if err := json.Unmarshal([]byte(payload), &o.item.Message); err != nil {
-			return nil, fmt.Errorf("bus: item %s: %w", o.item.ID, err)
+			poison = append(poison, o.item.ID)
+			continue
 		}
 		got = append(got, o)
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, fmt.Errorf("bus: claim: %w", err)
+	}
+	// A corrupt row must not stall the queue: dead-letter it and go on.
+	for _, id := range poison {
+		slog.Error("bus: dead-lettering unreadable inbox item", "id", id)
+		if err := d.exec(ctx, "UPDATE inbox SET state = 'dead', lease_until = NULL, error = ? WHERE id = ?", "unreadable payload", id); err != nil {
+			return nil, err
+		}
 	}
 	// RETURNING has no defined order.
 	slices.SortFunc(got, func(a, b ordered) int {
@@ -139,14 +162,14 @@ func (d *DB) Get(ctx context.Context, id string) (Item, error) {
 
 // Done implements Inbox.
 func (d *DB) Done(ctx context.Context, id string) error {
-	return d.exec(ctx, "UPDATE inbox SET state = 'done', lease_until = NULL, error = NULL WHERE id = ?", id)
+	return d.execOne(ctx, ErrNotClaimed, "UPDATE inbox SET state = 'done', lease_until = NULL, error = NULL WHERE id = ? AND state = 'claimed'", id)
 }
 
 // Redact removes PII content (Text, SenderName, Attachments, Vote) from a
 // stored inbox payload while keeping routing identifiers (channel, account,
 // chat, sender id, platform id) for deduplication and erasure.
 func (d *DB) Redact(ctx context.Context, id string) error {
-	return d.exec(ctx, `UPDATE inbox
+	return d.execOne(ctx, ErrNotFound, `UPDATE inbox
 		SET payload_json = json_set(json_remove(payload_json, '$.Attachments', '$.Vote'), '$.Text', '', '$.SenderName', '')
 		WHERE id = ?`, id)
 }
@@ -157,7 +180,7 @@ func (d *DB) Fail(ctx context.Context, id, reason string, retryAt time.Time) err
 	if !retryAt.IsZero() {
 		state, next = "pending", retryAt.UnixMilli()
 	}
-	return d.exec(ctx, "UPDATE inbox SET state = ?, next_attempt_at = ?, lease_until = NULL, error = ? WHERE id = ?",
+	return d.execOne(ctx, ErrNotClaimed, "UPDATE inbox SET state = ?, next_attempt_at = ?, lease_until = NULL, error = ? WHERE id = ? AND state = 'claimed'",
 		state, next, reason, id)
 }
 
@@ -170,6 +193,9 @@ func (d *DB) Release(ctx context.Context, id string) error {
 
 // Recover makes every claimed item pending again after a restart.
 func (d *DB) Recover(ctx context.Context) error {
+	if err := d.deadLetterExhausted(ctx, "state = 'claimed' AND attempts >= ?"); err != nil {
+		return err
+	}
 	return d.exec(ctx, "UPDATE inbox SET state = 'pending', lease_until = NULL WHERE state = 'claimed'")
 }
 
@@ -181,6 +207,29 @@ func (d *DB) Pending(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("bus: pending: %w", err)
 	}
 	return ok, nil
+}
+
+func (d *DB) deadLetterExhausted(ctx context.Context, where string) error {
+	res, err := d.db.ExecContext(ctx, "UPDATE inbox SET state = 'dead', lease_until = NULL, error = ? WHERE "+where, errMaxAttempts, MaxClaimAttempts)
+	if err != nil {
+		return fmt.Errorf("bus: dead-letter: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		slog.Error("bus: dead-lettered inbox items that exceeded the claim attempt cap", "count", n)
+	}
+	return nil
+}
+
+// execOne runs an update that must affect exactly one row, else it returns miss.
+func (d *DB) execOne(ctx context.Context, miss error, q string, args ...any) error {
+	res, err := d.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("bus: update: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return miss
+	}
+	return nil
 }
 
 func (d *DB) exec(ctx context.Context, q string, args ...any) error {
