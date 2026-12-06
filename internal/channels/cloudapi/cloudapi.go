@@ -34,8 +34,12 @@ const (
 	maxTextUnits       = 4096
 	maxCaptionRunes    = 1024
 	serviceWindow      = 24 * time.Hour
-	httpTimeout        = 30 * time.Second
+	httpTimeout        = 30 * time.Second // small API calls: connect, headers and body
 )
+
+// mediaTimeout bounds one media upload or download, body included; a variable
+// so that tests can shorten it.
+var mediaTimeout = 2 * time.Minute
 
 // Kind is the channel kind.
 const Kind = "cloudapi"
@@ -58,13 +62,17 @@ type Channel struct {
 	client        *http.Client
 	health        channels.Health
 	resume        channels.Resumer
-	now           func() time.Time
-	deps          channels.Deps
-	openAgentDB   func(context.Context) (*sql.DB, func(), error)
-	log           *slog.Logger
-	optIn         OptIn // nil refuses every template
-	limits        *sendLimits
-	pricing       pricing
+
+	// unknownPhone counts webhook payloads for another phone_number_id.
+	unknownPhone    atomic.Int64
+	unknownPhoneLog atomic.Int64 // unix nanoseconds of the last warning
+	now             func() time.Time
+	deps            channels.Deps
+	openAgentDB     func(context.Context) (*sql.DB, func(), error)
+	log             *slog.Logger
+	optIn           OptIn // nil refuses every template
+	limits          *sendLimits
+	pricing         pricing
 
 	mu     sync.Mutex
 	handle channels.Handler
@@ -177,7 +185,7 @@ func New(ctx context.Context, cfg ext.ChannelConfig, deps channels.Deps) (*Chann
 		apiVersion:    apiVersion,
 		listen:        listen,
 		webhookPath:   webhookPath,
-		client:        channels.HTTPClient(httpTimeout),
+		client:        newClient(),
 		now:           time.Now,
 		deps:          deps,
 		openAgentDB:   deps.OpenAgentDB,
@@ -186,8 +194,20 @@ func New(ctx context.Context, cfg ext.ChannelConfig, deps channels.Deps) (*Chann
 		limits:        limits,
 		pricing:       prices,
 	}
-	c.resume = channels.Resumer{Tenant: cfg.Tenant, Progress: deps.Progress}
+	c.resume = channels.Resumer{Tenant: cfg.Tenant, Progress: deps.Progress, Log: deps.Logger()}
 	return c, nil
+}
+
+// newClient returns a client without an overall timeout: the connect and
+// response-header waits are bounded here and every call sets a context deadline
+// that fits its size (httpTimeout, or mediaTimeout for a media body).
+func newClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSHandshakeTimeout = 10 * time.Second
+	tr.ResponseHeaderTimeout = httpTimeout
+	c := channels.HTTPClient(0)
+	c.Transport = tr
+	return c
 }
 
 func requireSecret(ctx context.Context, r ext.TenantSecretResolver, tenant core.TenantID, refs map[string]string, key string) (string, error) {
@@ -212,7 +232,13 @@ func (c *Channel) Name() string { return Kind }
 func (c *Channel) Account() string { return c.account }
 
 // Status implements ext.Reporter.
-func (c *Channel) Status(ctx context.Context) ext.ChannelStatus { return c.health.Status(ctx) }
+func (c *Channel) Status(ctx context.Context) ext.ChannelStatus {
+	st := c.health.Status(ctx)
+	if n := c.unknownPhone.Load(); n > 0 {
+		st.Detail += fmt.Sprintf("; webhook for unknown phone_number_id (%d dropped)", n)
+	}
+	return st
+}
 
 // State is the short state word.
 func (c *Channel) State() string { return c.health.State() }
@@ -256,10 +282,7 @@ func (c *Channel) Run(ctx context.Context, handle channels.Handler) error {
 	c.mu.Unlock()
 	c.health.Set("connected")
 
-	srv := &http.Server{
-		Handler:           c.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := c.newServer()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -279,6 +302,18 @@ func (c *Channel) Run(ctx context.Context, handle channels.Handler) error {
 		_ = srv.Shutdown(shutCtx)
 		<-errCh
 		return ctx.Err()
+	}
+}
+
+// newServer returns the webhook server. Its timeouts keep a slow or idle peer
+// from holding a connection before the signature is checked.
+func (c *Channel) newServer() *http.Server {
+	return &http.Server{
+		Handler:           c.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      deliverBudget + 15*time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 }
 
@@ -433,6 +468,8 @@ func (c *Channel) postMessage(ctx context.Context, chatID string, payload map[st
 	if err != nil {
 		return "", err
 	}
+	ctx, cancel := context.WithTimeout(ctx, httpTimeout)
+	defer cancel()
 	endpoint := fmt.Sprintf("%s/%s/%s/messages", c.baseURL, c.apiVersion, url.PathEscape(c.phoneNumberID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -448,6 +485,7 @@ func (c *Channel) postMessage(ctx context.Context, chatID string, payload map[st
 	// Once the request is written Meta may have accepted it, and the API has no
 	// idempotency key: an unanswered send is never repeated.
 	unknown := func(err error) error {
+		c.log.Error("cloudapi: send outcome unknown; not retried to avoid a duplicate", "account", c.account, "error", err)
 		c.deps.RecordAudit(ctx, "cloudapi_send", "deny", "send outcome unknown; not retried to avoid a duplicate")
 		return errors.Join(channels.ErrPermanent, fmt.Errorf("cloudapi: send outcome unknown: %w", err))
 	}
@@ -468,7 +506,7 @@ func (c *Channel) postMessage(ctx context.Context, chatID string, payload map[st
 		return "", errors.Join(errRetry, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseAPIError(resp.StatusCode, respBytes)
+		return "", c.apiError(ctx, resp.StatusCode, respBytes)
 	}
 
 	var parsed struct {
@@ -482,7 +520,7 @@ func (c *Channel) postMessage(ctx context.Context, chatID string, payload map[st
 	id := parsed.Messages[0].ID
 	if err := c.recordAccepted(ctx, id, kind, chatID); err != nil {
 		// Meta accepted the message. Returning an error here could resend it.
-		c.log.Warn("cloudapi: could not record accepted send")
+		c.log.Warn("cloudapi: could not record accepted send", "account", c.account, "message_id", id, "error", err)
 	}
 	return id, nil
 }

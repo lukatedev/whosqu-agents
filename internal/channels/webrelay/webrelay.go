@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -49,7 +50,13 @@ type Channel struct {
 	timeout              time.Duration
 	client               *http.Client
 	guard                channels.OutboundGuard
+	log                  *slog.Logger
 }
+
+// statusError is a non-2xx answer of the relay.
+type statusError struct{ code int }
+
+func (e statusError) Error() string { return fmt.Sprintf("webrelay: HTTP %d", e.code) }
 
 var (
 	_ ext.Channel  = (*Channel)(nil)
@@ -106,7 +113,7 @@ func New(ctx context.Context, cfg ext.ChannelConfig, deps channels.Deps) (*Chann
 		}
 	}
 	return &Channel{account: cfg.Account, base: strings.TrimRight(o["url"], "/"), token: token, tenant: cfg.Tenant, timeout: timeout,
-		client: channels.HTTPClient(timeout + 10*time.Second), guard: deps.Outbound}, nil
+		client: channels.HTTPClient(timeout + 10*time.Second), guard: deps.Outbound, log: deps.Logger()}, nil
 }
 func (c *Channel) Name() string    { return Kind }
 func (c *Channel) Account() string { return c.account }
@@ -133,18 +140,21 @@ func (c *Channel) request(ctx context.Context, method, path string, body any, re
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return errors.New("webrelay: request failed")
+		// The cause (DNS, TLS, timeout, refused) is kept; the URL it carries has no query secrets.
+		return fmt.Errorf("webrelay: %s %s: %w", method, strings.SplitN(path, "?", 2)[0], err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		e := fmt.Errorf("webrelay: HTTP %d", resp.StatusCode)
+		e := error(statusError{resp.StatusCode})
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429 {
 			return errors.Join(channels.ErrPermanent, e)
 		}
 		return e
 	}
 	if result != nil {
-		return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(result)
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(result); err != nil {
+			return fmt.Errorf("webrelay: decode %s answer: %w", method, err)
+		}
 	}
 	return nil
 }
@@ -160,7 +170,7 @@ func (c *Channel) Run(ctx context.Context, handle channels.Handler) error {
 		}
 		path := fmt.Sprintf("/api/relay/inbox?timeout=%d&ack=%s", int(c.timeout/time.Second), url.QueryEscape(ack))
 		if err := c.request(ctx, http.MethodGet, path, nil, &batch); err != nil {
-			c.Set("reconnecting")
+			c.pollFailed(err)
 			if !backoff.Wait(ctx, 0) {
 				break
 			}
@@ -173,10 +183,13 @@ func (c *Channel) Run(ctx context.Context, handle channels.Handler) error {
 		for _, m := range batch.Messages {
 			if m.Tenant != string(c.tenant) {
 				// A claim for another tenant (or none) is never delivered.
+				c.log.Warn("webrelay: message for another tenant dropped", "account", c.account, "message_id", m.ID)
 				foreign = true
 				continue
 			}
 			if !conversationID.MatchString(m.Conversation) || m.ID == "" || len([]rune(m.Text)) > 1000 || m.TS <= 0 {
+				c.log.Warn("webrelay: invalid message skipped", "account", c.account, "message_id", m.ID,
+					"valid_conversation", conversationID.MatchString(m.Conversation), "text_runes", len([]rune(m.Text)), "ts", m.TS)
 				continue
 			}
 			msg := core.InboundMessage{PlatformID: m.ID, Channel: c.Name(), Account: c.account, ChatID: m.Conversation, SenderID: "web:" + m.Conversation, SenderName: m.Name, Text: m.Text, SentAt: time.UnixMilli(m.TS)}
@@ -194,6 +207,19 @@ func (c *Channel) Run(ctx context.Context, handle channels.Handler) error {
 		}
 	}
 	return ctx.Err()
+}
+
+// pollFailed records a failed poll: it is logged with its cause, and a rejected
+// credential (401/403) is reported as its own state so the operator can see it.
+func (c *Channel) pollFailed(err error) {
+	var se statusError
+	if errors.As(err, &se) && (se.code == http.StatusUnauthorized || se.code == http.StatusForbidden) {
+		c.Set("unauthorized")
+		c.log.Error("webrelay: the relay rejected the token; renew the tenant secret", "account", c.account, "error", err)
+		return
+	}
+	c.Set("reconnecting")
+	c.log.Warn("webrelay: poll failed; retrying with backoff", "account", c.account, "error", err)
 }
 
 func (c *Channel) Send(ctx context.Context, msg core.OutboundMessage) (string, error) {

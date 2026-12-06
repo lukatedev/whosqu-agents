@@ -1,6 +1,7 @@
 package cloudapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -49,6 +50,21 @@ func (c *Channel) handleVerify(w http.ResponseWriter, r *http.Request) {
 // clockSkew is how far in the future a message time is still believed.
 const clockSkew = 5 * time.Minute
 
+// deliverBudget bounds how long one webhook request waits for the engine to
+// store its messages; a variable so that tests can shorten it.
+var deliverBudget = 20 * time.Second
+
+// noteUnknownPhone counts a payload for another or an empty phone_number_id and
+// logs at Warn, at most once a minute.
+func (c *Channel) noteUnknownPhone(got string) {
+	c.unknownPhone.Add(1)
+	now := c.now().UnixNano()
+	last := c.unknownPhoneLog.Load()
+	if now-last >= int64(time.Minute) && c.unknownPhoneLog.CompareAndSwap(last, now) {
+		c.log.Warn("cloudapi: webhook for another phone_number_id dropped; check options.phone_number_id and the Meta app routing",
+			"account", c.account, "received", got, "configured", c.phoneNumberID, "dropped_total", c.unknownPhone.Load())
+	}
+}
 func (c *Channel) handleEvent(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBody)
 	rawBody, err := io.ReadAll(r.Body)
@@ -86,6 +102,9 @@ func (c *Channel) handleEvent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	statusStoreFailed := false
+	// Deliver is bounded: past the budget the webhook answers 503 and Meta redelivers.
+	deliverCtx, cancelDeliver := context.WithTimeout(r.Context(), deliverBudget)
+	defer cancelDeliver()
 	for _, entry := range payload.Entry {
 		for _, change := range entry.Changes {
 			if change.Field != "messages" {
@@ -94,10 +113,12 @@ func (c *Channel) handleEvent(w http.ResponseWriter, r *http.Request) {
 			val := change.Value
 			// A payload without a phone_number_id, or for another number, is never ours (A12).
 			if val.Metadata.PhoneNumberID == "" || val.Metadata.PhoneNumberID != c.phoneNumberID {
+				c.noteUnknownPhone(val.Metadata.PhoneNumberID)
 				continue
 			}
 			for _, status := range val.Statuses {
 				if err := c.recordStatus(r.Context(), status); err != nil {
+					c.log.Warn("cloudapi: could not record delivery status", "account", c.account, "message_id", status.ID, "status", status.Status, "error", err)
 					statusStoreFailed = true
 				}
 			}
@@ -105,6 +126,8 @@ func (c *Channel) handleEvent(w http.ResponseWriter, r *http.Request) {
 			for _, m := range val.Messages {
 				inbound, allIDs, bsuids := c.toInbound(m, contactsByID)
 				if inbound.PlatformID == "" || inbound.SenderID == "" {
+					c.log.Warn("cloudapi: inbound message skipped: it has no id or sender", "account", c.account,
+						"has_id", inbound.PlatformID != "", "has_sender", inbound.SenderID != "")
 					continue
 				}
 				c.rememberBSUIDs(bsuids)
@@ -116,15 +139,16 @@ func (c *Channel) handleEvent(w http.ResponseWriter, r *http.Request) {
 						at = now
 					}
 					if err := c.recordInbound(r.Context(), allIDs, at); err != nil {
-						c.log.Warn("cloudapi: could not record inbound service window")
+						c.log.Warn("cloudapi: could not record inbound service window", "account", c.account, "message_id", inbound.PlatformID, "error", err)
 					}
 				}
 				if inbound.SentAt.IsZero() {
 					inbound.SentAt = now
 				}
 				b := channels.Backoff{Min: 100 * time.Millisecond, Max: 5 * time.Second}
-				if err := channels.Deliver(r.Context(), handle, inbound, b); err != nil {
-					http.Error(w, "delivery aborted", http.StatusInternalServerError)
+				if err := channels.Deliver(deliverCtx, handle, inbound, b); err != nil {
+					c.log.Warn("cloudapi: inbound not stored within the delivery budget; Meta will redeliver", "account", c.account, "message_id", inbound.PlatformID, "error", err)
+					http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 					return
 				}
 			}

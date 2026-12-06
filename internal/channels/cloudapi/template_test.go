@@ -138,7 +138,7 @@ func TestF085ErrorClassification(t *testing.T) {
 		}
 	}
 	// Unknown codes follow the HTTP status.
-	for status, retry := range map[int]bool{429: true, 503: true, 400: false, 401: false} {
+	for status, retry := range map[int]bool{429: true, 503: true, 400: false, 401: true} {
 		if err := parseAPIError(status, []byte(`{"error":{"code":999999}}`)); errors.Is(err, channels.ErrPermanent) == retry {
 			t.Fatalf("status %d: %v", status, err)
 		}

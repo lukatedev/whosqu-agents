@@ -99,8 +99,8 @@ func New(_ context.Context, cfg ext.ChannelConfig, deps channels.Deps) (*Channel
 	c := &Channel{tenant: cfg.Tenant, account: cfg.Account, socket: o["socket"], group: o["group_trigger"], accept: o["risk_acceptance"],
 		allow: slices.Clone(deps.Allow), guard: deps.Outbound, callWait: 3 * time.Minute,
 		retry: channels.Backoff{Min: time.Second, Max: 30 * time.Second}}
-	c.resume = channels.Resumer{Tenant: cfg.Tenant, Progress: deps.Progress}
 	lg := deps.Logger()
+	c.resume = channels.Resumer{Tenant: cfg.Tenant, Progress: deps.Progress, Log: lg}
 	c.log = lg.Warn
 	return c, nil
 }
@@ -190,7 +190,7 @@ func (c *Channel) serve(ctx context.Context, handle ext.Handler) error {
 				c.log("wabridge: inbound queue full", "account", c.account)
 			}
 		}
-	})
+	}, c.log)
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (c *Channel) serve(ctx context.Context, handle ext.Handler) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.done:
-			return errBridgeDown
+			return errors.Join(errBridgeDown, s.cause())
 		case e := <-inbound:
 			c.deliver(ctx, s, handle, e)
 		}
@@ -223,7 +223,12 @@ func (c *Channel) retryReset() { c.retry.Reset() }
 func (c *Channel) deliver(ctx context.Context, s *session, handle ext.Handler, e inboundEvent) {
 	m := e.Message
 	m.Channel, m.Account = c.Name(), c.account
-	ok := handle(ctx, m) == nil
+	herr := handle(ctx, m)
+	ok := herr == nil
+	if herr != nil {
+		c.log("wabridge: the engine did not store an inbound message; it is not acknowledged and WhatsApp will redeliver",
+			"account", c.account, "seq", e.Seq, "error", herr)
+	}
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if err := s.call(actx, "ack", ackParams{Account: c.account, Seq: e.Seq, OK: ok}, nil); err != nil {
@@ -370,7 +375,7 @@ func (c *Channel) Pair(ctx context.Context, onQR func(code string)) error {
 		if json.Unmarshal(m.Params, &e) == nil && e.Account == c.account {
 			onQR(e.Code)
 		}
-	})
+	}, c.log)
 	if err != nil {
 		return err
 	}
@@ -442,7 +447,7 @@ func (c *Channel) erase(ctx context.Context, tenant core.TenantID, db *sql.DB, p
 	if len(list) == 0 {
 		return nil
 	}
-	s, err := dial(ctx, c.socket, nil)
+	s, err := dial(ctx, c.socket, nil, c.log)
 	if err != nil {
 		return err
 	}

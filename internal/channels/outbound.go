@@ -112,30 +112,61 @@ func (g OutboundGuard) rel(p string) (string, error) {
 	return p, nil
 }
 
+// ioFailure marks an attachment error that may pass (descriptor exhaustion, a
+// busy disk, a file being rotated): the send is retried, not dead-lettered.
+type ioFailure struct{ err error }
+
+func (e ioFailure) Error() string { return e.err.Error() }
+func (e ioFailure) Unwrap() error { return e.err }
+
+// failure keeps the cause. A file that is gone or is not a plain file is a
+// refusal (permanent); any other I/O error is retryable.
+func failure(what string, err error) error {
+	err = fmt.Errorf("%s: %w", what, err)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EISDIR) {
+		return err
+	}
+	return ioFailure{err}
+}
+
+// refusal wraps an inspect error for the caller: permanent unless it is an I/O failure.
+func refusal(err error) error {
+	if errors.As(err, &ioFailure{}) {
+		return fmt.Errorf("channels: attachment: %w", err)
+	}
+	return errors.Join(ErrPermanent, fmt.Errorf("channels: attachment: %w", err))
+}
+
 // open opens the file confined to Root with O_NOFOLLOW and rejects links in any
 // component of the path.
 func (g OutboundGuard) open(rel string) (*os.File, error) {
 	root, err := os.OpenRoot(g.Root)
 	if err != nil {
-		return nil, errors.New("outbound directory unavailable")
+		return nil, failure("outbound directory unavailable", err)
 	}
 	defer root.Close()
 	parts := strings.Split(rel, "/")
 	for i := range parts {
 		info, err := root.Lstat(strings.Join(parts[:i+1], "/"))
-		if err != nil || info.Mode()&fs.ModeSymlink != 0 {
-			return nil, errors.New("not a regular file")
+		if err != nil {
+			return nil, failure("not a regular file", err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return nil, errors.New("not a regular file: link in path")
 		}
 	}
 	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, errors.New("cannot be opened")
+		return nil, failure("cannot be opened", err)
 	}
 	return f, nil
 }
 
-// inspect applies the file checks and returns the content hash.
-func (g OutboundGuard) inspect(att core.Attachment) (*os.File, string, int64, []byte, error) {
+// inspect applies the file checks and returns the content hash and the size of
+// the bytes it read. With keep it also returns an unlinked private copy of
+// exactly those bytes, positioned at 0: the sender reads the copy, so the token
+// covers what is sent even when the original changes after the check.
+func (g OutboundGuard) inspect(att core.Attachment, keep bool) (*os.File, string, int64, []byte, error) {
 	if !g.configured() {
 		return nil, "", 0, nil, errors.New("outbound guard is not configured")
 	}
@@ -146,54 +177,82 @@ func (g OutboundGuard) inspect(att core.Attachment) (*os.File, string, int64, []
 	if err != nil {
 		return nil, "", 0, nil, err
 	}
-	f, err := g.open(rel)
+	src, err := g.open(rel)
 	if err != nil {
 		return nil, "", 0, nil, err
 	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxOutboundAttachment {
-		f.Close()
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return nil, "", 0, nil, failure("cannot be read", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxOutboundAttachment {
 		return nil, "", 0, nil, errors.New("not a regular file, empty or too large")
 	}
-	h := sha256.New()
 	head := make([]byte, 512)
-	n, _ := io.ReadFull(f, head)
+	n, err := io.ReadFull(src, head)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, "", 0, nil, failure("cannot be read", err)
+	}
 	head = head[:n]
 	if !contentMatches(att.MIME, sniff(head)) {
-		f.Close()
 		return nil, "", 0, nil, fmt.Errorf("content does not match %s", att.MIME)
 	}
-	h.Write(head)
-	if _, err := io.Copy(h, io.LimitReader(f, MaxOutboundAttachment)); err != nil {
-		f.Close()
-		return nil, "", 0, nil, errors.New("cannot be read")
+	h := sha256.New()
+	var w io.Writer = h
+	var dst *os.File
+	if keep {
+		if dst, err = os.CreateTemp("", "whosqu-outbound-*"); err != nil {
+			return nil, "", 0, nil, failure("cannot be copied", err)
+		}
+		_ = os.Remove(dst.Name()) // anonymous from now on
+		w = io.MultiWriter(h, dst)
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		f.Close()
-		return nil, "", 0, nil, errors.New("cannot be read")
+	fail := func(err error) (*os.File, string, int64, []byte, error) {
+		if dst != nil {
+			dst.Close()
+		}
+		return nil, "", 0, nil, err
 	}
-	return f, rel, info.Size(), h.Sum(nil), nil
+	if _, err := w.Write(head); err != nil {
+		return fail(failure("cannot be copied", err))
+	}
+	rest, err := io.Copy(w, io.LimitReader(src, MaxOutboundAttachment+1-int64(n)))
+	if err != nil {
+		return fail(failure("cannot be read", err))
+	}
+	size := int64(n) + rest
+	if size == 0 || size > MaxOutboundAttachment {
+		return fail(errors.New("not a regular file, empty or too large"))
+	}
+	if dst != nil {
+		if _, err := dst.Seek(0, io.SeekStart); err != nil {
+			return fail(failure("cannot be read", err))
+		}
+	}
+	return dst, rel, size, h.Sum(nil), nil
 }
 
 // Sign returns the handle token for an attachment file. The tool that chooses
 // the file calls it; the outbox carries the token in Attachment.HandleToken.
 func (g OutboundGuard) Sign(att core.Attachment) (string, error) {
-	f, rel, size, sum, err := g.inspect(att)
+	_, rel, size, sum, err := g.inspect(att, false)
 	if err != nil {
-		return "", errors.Join(ErrPermanent, errors.New("channels: attachment: "+err.Error()))
+		return "", refusal(err)
 	}
-	f.Close()
 	return g.token(rel, att.MIME, size, sum), nil
 }
 
 // OpenOutbound opens the file of an outbound attachment. It refuses anything
 // outside Root, anything that is not a regular file (a link included), an
 // empty or oversized file, content that is not the type it is sent as, and a
-// missing or stale handle token. Every refusal is permanent.
+// missing or stale handle token. Refusals are permanent; a transient I/O error
+// keeps its cause and is retryable. The returned file is a private copy of the
+// bytes the token was computed over.
 func (g OutboundGuard) OpenOutbound(att core.Attachment) (*os.File, error) {
-	f, rel, size, sum, err := g.inspect(att)
+	f, rel, size, sum, err := g.inspect(att, true)
 	if err != nil {
-		return nil, errors.Join(ErrPermanent, errors.New("channels: attachment: "+err.Error()))
+		return nil, refusal(err)
 	}
 	want := g.token(rel, att.MIME, size, sum)
 	if !hmac.Equal([]byte(want), []byte(att.HandleToken)) {

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -279,10 +280,16 @@ const maxMemResume = 256
 type Resumer struct {
 	Tenant   core.TenantID
 	Progress ext.OutboxProgress
+	// Log receives the warnings of the Resumer; nil uses the default logger.
+	Log *slog.Logger
 
-	mu    sync.Mutex
-	mem   map[string]memProgress
-	order []string
+	// markDelay is the pause before the first retry of Progress.Mark (tests shorten it).
+	markDelay time.Duration
+
+	warnOnce sync.Once
+	mu       sync.Mutex
+	mem      map[string]memProgress
+	order    []string
 }
 
 type memProgress struct {
@@ -300,6 +307,17 @@ func (r *Resumer) Send(ctx context.Context, key string, n int, send func(i int) 
 	if outboxID, ok := OutboxID(ctx); ok && r.Progress != nil {
 		return r.durable(ctx, outboxID, n, send)
 	}
+	if n > 1 {
+		// Progress is lost on restart and after maxMemResume keys: a retry can repeat pieces.
+		r.warnOnce.Do(func() {
+			log := r.Log
+			if log == nil {
+				log = slog.Default()
+			}
+			log.Warn("channels: multi-piece send without durable progress; a retry after a restart may repeat pieces",
+				"tenant", r.Tenant, "pieces", n, "progress_wired", r.Progress != nil)
+		})
+	}
 	return r.memory(key, n, send)
 }
 
@@ -314,8 +332,16 @@ func (r *Resumer) durable(ctx context.Context, outboxID int64, n int, send func(
 			if pid, err = send(i); err != nil {
 				return "", err
 			}
-			if err := r.Progress.Mark(ctx, r.Tenant, outboxID, i, pid); err != nil {
-				return "", fmt.Errorf("channels: record send progress: %w", err)
+			if err := r.mark(ctx, outboxID, i, pid); err != nil {
+				// The piece is out but unrecorded: a retry would send it again, so the
+				// outcome is unknown and the message is not retried.
+				log := r.Log
+				if log == nil {
+					log = slog.Default()
+				}
+				log.Error("channels: piece sent but its progress could not be recorded; not retried to avoid a duplicate",
+					"tenant", r.Tenant, "outbox_id", outboxID, "piece", i, "error", err)
+				return "", errors.Join(ErrPermanent, fmt.Errorf("channels: record send progress (outcome unknown): %w", err))
 			}
 		}
 		if i == 0 {
@@ -323,6 +349,27 @@ func (r *Resumer) durable(ctx context.Context, outboxID int64, n int, send func(
 		}
 	}
 	return first, nil
+}
+
+// mark records a delivered piece, retrying briefly and past a cancelled ctx: the
+// send already happened, so recording it must not depend on the caller's deadline.
+func (r *Resumer) mark(ctx context.Context, outboxID int64, i int, pid string) error {
+	ctx = context.WithoutCancel(ctx)
+	delay := r.markDelay
+	if delay <= 0 {
+		delay = 100 * time.Millisecond
+	}
+	var err error
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			time.Sleep(delay)
+			delay *= 2
+		}
+		if err = r.Progress.Mark(ctx, r.Tenant, outboxID, i, pid); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func (r *Resumer) memory(key string, n int, send func(i int) (string, error)) (string, error) {

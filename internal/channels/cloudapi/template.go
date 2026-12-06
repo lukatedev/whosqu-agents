@@ -40,6 +40,11 @@ var (
 	ErrInvalidTemplate = errors.New("cloudapi: invalid template")
 )
 
+// CheckTemplate validates a template request the way Send does, without any I/O,
+// so that callers (admin API, CLI) can refuse an invalid template before they
+// enqueue it. The error wraps ErrInvalidTemplate.
+func CheckTemplate(t core.Template) error { return checkTemplate(t) }
+
 func checkTemplate(t core.Template) error {
 	if !templateName.MatchString(t.Name) {
 		return fmt.Errorf("%w: the name must be lowercase letters, digits and underscores", ErrInvalidTemplate)

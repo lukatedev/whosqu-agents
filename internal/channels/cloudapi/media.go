@@ -25,7 +25,9 @@ func (c *Channel) Fetch(ctx context.Context, att core.Attachment) (io.ReadCloser
 		return nil, errors.Join(channels.ErrPermanent, errors.New("cloudapi: invalid attachment ref"))
 	}
 	metaURL := fmt.Sprintf("%s/%s/%s", c.baseURL, c.apiVersion, url.PathEscape(att.Ref))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+	metaCtx, metaCancel := context.WithTimeout(ctx, httpTimeout)
+	defer metaCancel()
+	req, err := http.NewRequestWithContext(metaCtx, http.MethodGet, metaURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +43,7 @@ func (c *Channel) Fetch(ctx context.Context, att core.Attachment) (io.ReadCloser
 		return nil, readErr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, parseAPIError(resp.StatusCode, metaBytes)
+		return nil, c.apiError(ctx, resp.StatusCode, metaBytes)
 	}
 
 	var mediaInfo struct {
@@ -58,18 +60,24 @@ func (c *Channel) Fetch(ctx context.Context, att core.Attachment) (io.ReadCloser
 		return nil, errors.Join(channels.ErrPermanent, errors.New("cloudapi: media download URL host is not allowed"))
 	}
 
-	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaInfo.URL, nil)
+	// The deadline covers the body, which the caller reads after Fetch returns;
+	// it is released when the body is closed.
+	dlCtx, dlCancel := context.WithTimeout(ctx, mediaTimeout)
+	dlReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, mediaInfo.URL, nil)
 	if err != nil {
+		dlCancel()
 		return nil, err
 	}
 	dlReq.Header.Set("Authorization", "Bearer "+c.accessToken)
 
 	dlResp, err := c.client.Do(dlReq)
 	if err != nil {
+		dlCancel()
 		return nil, err
 	}
 	if dlResp.StatusCode < 200 || dlResp.StatusCode >= 300 {
 		dlResp.Body.Close()
+		dlCancel()
 		err := fmt.Errorf("cloudapi: media download http %d", dlResp.StatusCode)
 		if dlResp.StatusCode >= 400 && dlResp.StatusCode < 500 && dlResp.StatusCode != http.StatusTooManyRequests {
 			return nil, errors.Join(channels.ErrPermanent, err)
@@ -78,11 +86,13 @@ func (c *Channel) Fetch(ctx context.Context, att core.Attachment) (io.ReadCloser
 	}
 	if dlResp.ContentLength > channels.MaxAttachment {
 		dlResp.Body.Close()
+		dlCancel()
 		return nil, errors.Join(channels.ErrPermanent, fmt.Errorf("cloudapi: attachment exceeds max size (%d > %d)", dlResp.ContentLength, channels.MaxAttachment))
 	}
 	return &limitedReadCloser{
-		rc:    dlResp.Body,
-		limit: channels.MaxAttachment,
+		rc:     dlResp.Body,
+		limit:  channels.MaxAttachment,
+		cancel: dlCancel,
 	}, nil
 }
 
@@ -144,6 +154,8 @@ func (c *Channel) uploadMedia(ctx context.Context, att core.Attachment) (string,
 		return "", err
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, mediaTimeout)
+	defer cancel()
 	endpoint := fmt.Sprintf("%s/%s/%s/media", c.baseURL, c.apiVersion, url.PathEscape(c.phoneNumberID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
 	if err != nil {
@@ -163,7 +175,7 @@ func (c *Channel) uploadMedia(ctx context.Context, att core.Attachment) (string,
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseAPIError(resp.StatusCode, respBytes)
+		return "", c.apiError(ctx, resp.StatusCode, respBytes)
 	}
 	var out struct {
 		ID string `json:"id"`
@@ -181,6 +193,8 @@ type limitedReadCloser struct {
 	rc    io.ReadCloser
 	limit int64
 	read  int64
+	// cancel releases the download deadline.
+	cancel context.CancelFunc
 }
 
 func (l *limitedReadCloser) Read(p []byte) (int, error) {
@@ -198,9 +212,15 @@ func (l *limitedReadCloser) Read(p []byte) (int, error) {
 	}
 	n, err := l.rc.Read(p)
 	l.read += int64(n)
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("cloudapi: media download body timed out after %s (%d bytes read): %w", mediaTimeout, l.read, err)
+	}
 	return n, err
 }
 
 func (l *limitedReadCloser) Close() error {
+	if l.cancel != nil {
+		defer l.cancel()
+	}
 	return l.rc.Close()
 }

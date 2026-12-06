@@ -83,9 +83,20 @@ type session struct {
 	done    chan struct{}
 	err     error
 	onEvent func(message)
+	warn    func(msg string, args ...any)
 }
 
-func dial(ctx context.Context, path string, onEvent func(message)) (*session, error) {
+// cause returns why the read loop ended (EOF, an oversized line, a reset).
+func (s *session) cause() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+func dial(ctx context.Context, path string, onEvent func(message), warn func(msg string, args ...any)) (*session, error) {
+	if warn == nil {
+		warn = func(string, ...any) {}
+	}
 	if err := verifySocket(path); err != nil {
 		return nil, errors.Join(errBridgeDown, err)
 	}
@@ -94,7 +105,7 @@ func dial(ctx context.Context, path string, onEvent func(message)) (*session, er
 	if err != nil {
 		return nil, errors.Join(errBridgeDown, err)
 	}
-	s := &session{nc: nc, enc: json.NewEncoder(nc), calls: map[int64]chan message{}, done: make(chan struct{}), onEvent: onEvent}
+	s := &session{nc: nc, enc: json.NewEncoder(nc), calls: map[int64]chan message{}, done: make(chan struct{}), onEvent: onEvent, warn: warn}
 	go s.read()
 	return s, nil
 }
@@ -104,7 +115,8 @@ func (s *session) read() {
 	sc.Buffer(make([]byte, 64<<10), maxLine)
 	for sc.Scan() {
 		var m message
-		if json.Unmarshal(sc.Bytes(), &m) != nil {
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			s.warn("wabridge: malformed line from the bridge skipped", "bytes", len(sc.Bytes()), "error", err)
 			continue
 		}
 		if m.Event != "" {
@@ -117,7 +129,12 @@ func (s *session) read() {
 		ch := s.calls[m.ID]
 		s.mu.Unlock()
 		if ch != nil {
-			ch <- m
+			// One reply per call: a duplicate id must not block the reader.
+			select {
+			case ch <- m:
+			default:
+				s.warn("wabridge: duplicate reply from the bridge dropped", "id", m.ID)
+			}
 		}
 	}
 	err := sc.Err()

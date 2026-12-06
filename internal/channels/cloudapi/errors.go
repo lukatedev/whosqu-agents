@@ -1,6 +1,7 @@
 package cloudapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -38,10 +39,19 @@ var permanentCodes = map[int]bool{
 	131053: true, // media upload failed
 }
 
+// authFailure reports a credential or permission problem: an expired or revoked
+// access token (code 190, HTTP 401), a permission denial (code 10) or a
+// permission error (codes 200-299). It does not fix itself, but fixing the token
+// makes the message deliverable, so it is retried and the operator is alerted
+// instead of dead-lettering every queued reply.
+func authFailure(status, code int) bool {
+	return status == http.StatusUnauthorized || code == 190 || code == 10 || (code >= 200 && code <= 299)
+}
+
 // classify reports whether an error code must be retried with backoff.
 func classify(status, code int) (retry bool) {
 	switch {
-	case retryCodes[code]:
+	case authFailure(status, code), retryCodes[code]:
 		return true
 	case permanentCodes[code], code >= 132000 && code <= 132016: // template errors
 		return false
@@ -53,20 +63,55 @@ func classify(status, code int) (retry bool) {
 // errRetry marks a failure the outbox retries with backoff.
 var errRetry = errors.New("cloudapi: temporary failure, retried with backoff")
 
+// errAuth marks a credential or permission failure (always also errRetry): the
+// operator must renew the access token or fix the app permissions.
+var errAuth = errors.New("cloudapi: access token or permission rejected; renew the credential")
+
 func parseAPIError(status int, body []byte) error {
 	var apiErr struct {
 		Error struct {
-			Code int `json:"code"`
+			Type      string `json:"type"`
+			Code      int    `json:"code"`
+			Subcode   int    `json:"error_subcode"`
+			FBTraceID string `json:"fbtrace_id"`
 		} `json:"error"`
 	}
-	_ = json.Unmarshal(body, &apiErr)
+	parseErr := json.Unmarshal(body, &apiErr)
 
 	msg := "cloudapi: http " + strconv.Itoa(status)
-	if apiErr.Error.Code != 0 {
-		msg += " code " + strconv.Itoa(apiErr.Error.Code)
+	if parseErr != nil {
+		msg += " (body is not a Graph API error)"
+	}
+	if x := apiErr.Error; x.Code != 0 {
+		msg += " code " + strconv.Itoa(x.Code)
+		if x.Subcode != 0 {
+			msg += "/" + strconv.Itoa(x.Subcode)
+		}
+		if x.Type != "" {
+			msg += " " + x.Type
+		}
+		if x.FBTraceID != "" {
+			msg += " fbtrace_id " + x.FBTraceID
+		}
+	}
+	err := errors.New(msg)
+	if authFailure(status, apiErr.Error.Code) {
+		return errors.Join(errRetry, errAuth, err)
 	}
 	if classify(status, apiErr.Error.Code) {
-		return errors.Join(errRetry, errors.New(msg))
+		return errors.Join(errRetry, err)
 	}
-	return errors.Join(channels.ErrPermanent, errors.New(msg))
+	return errors.Join(channels.ErrPermanent, err)
+}
+
+// apiError builds the error of an API answer and alerts the operator when the
+// credential was rejected.
+func (c *Channel) apiError(ctx context.Context, status int, body []byte) error {
+	err := parseAPIError(status, body)
+	if errors.Is(err, errAuth) {
+		c.log.Error("cloudapi: access token or permission rejected; messages are retried until the credential is fixed",
+			"account", c.account, "error", err)
+		c.deps.RecordAudit(ctx, "cloudapi_auth", "deny", "access token or permission rejected; renew the credential")
+	}
+	return err
 }
