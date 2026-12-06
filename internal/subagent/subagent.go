@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
@@ -188,6 +189,8 @@ func (t delegate) Call(ctx context.Context, inv core.Invocation) (core.ToolResul
 		case errors.Is(err, loop.ErrModelCallLimit):
 			return refuse("the subagent used all its model calls without a result")
 		default:
+			slog.Warn("subagent: delegated task failed", "tenant", parent.Tenant, "profile", parent.Profile,
+				"turn", child.Turn, "class", errorClass(err), "err", err)
 			return refuse("the delegated task failed")
 		}
 	}
@@ -238,7 +241,26 @@ func (r readOnly) DefsFor(id core.Identity, p core.Profile, tainted bool) []core
 	return out
 }
 
-var errBudget = errors.New("subagent: budget exhausted")
+var (
+	errBudget = errors.New("subagent: budget exhausted")
+	errCost   = errors.New("subagent: could not determine model cost")
+)
+
+// errorClass names the kind of failure for logs: a priced-model misconfiguration
+// reads differently from a provider outage.
+func errorClass(err error) string {
+	var provider *ext.ProviderError
+	switch {
+	case errors.Is(err, errCost):
+		return "cost"
+	case errors.As(err, &provider):
+		return "provider"
+	case errors.Is(err, core.ErrPermissionDenied):
+		return "permission"
+	default:
+		return "engine"
+	}
+}
 
 // metered enforces turn-local spending on top of the tenant gateway. The final
 // bill can exceed the remaining budget by the request's input cost.
@@ -263,8 +285,11 @@ func (m *metered) Generate(ctx context.Context, req ext.ModelRequest) (ext.Model
 	}
 	if m.cost != nil {
 		cost, err := m.cost(resp)
-		if err != nil || cost < 0 {
-			return ext.ModelResponse{}, errors.New("subagent: could not determine model cost")
+		if err != nil {
+			return ext.ModelResponse{}, fmt.Errorf("%w: %w", errCost, err)
+		}
+		if cost < 0 {
+			return ext.ModelResponse{}, fmt.Errorf("%w: negative cost", errCost)
 		}
 		m.microUSD -= min(m.microUSD, cost)
 	}
