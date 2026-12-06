@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/config"
@@ -545,6 +546,66 @@ type HomeOptions struct {
 	// LegacyIdentity is the legacy age identity file that decrypts customer-keys.age; it
 	// defaults to <legacy home>/customer-keys.identity.
 	LegacyIdentity string
+	// Plans overrides the v1 plan name for specific tenants (--plan <tenant>=<plan>).
+	// Any migrated tenant with neither a --plan override nor a legacy plan defaults to "development".
+	Plans map[core.TenantID]string
+	// DropProfiles removes the named profiles (and routes/jobs targeting them) from the
+	// converted config of each tenant while keeping all database rows intact (--drop-profile <tenant>/<profile>).
+	DropProfiles map[core.TenantID][]string
+}
+
+// ParsePlanFlag parses a --plan "<tenant>=<plan>" flag value.
+func ParsePlanFlag(spec string) (core.TenantID, string, error) {
+	tenant, plan, ok := strings.Cut(spec, "=")
+	if !ok || tenant == "" || plan == "" {
+		return "", "", fmt.Errorf("migratev1: --plan %q must have format <tenant>=<plan>", spec)
+	}
+	tid := core.TenantID(tenant)
+	if !core.ValidTenantID(tid) {
+		return "", "", fmt.Errorf("migratev1: --plan %q: invalid tenant id %q", spec, tenant)
+	}
+	if !config.ValidID(plan) {
+		return "", "", fmt.Errorf("migratev1: --plan %q: invalid plan name %q", spec, plan)
+	}
+	return tid, plan, nil
+}
+
+// ParseDropProfileFlag parses a --drop-profile "<tenant>/<profile>" flag value.
+func ParseDropProfileFlag(spec string) (core.TenantID, string, error) {
+	tenant, profile, ok := strings.Cut(spec, "/")
+	if !ok || tenant == "" || profile == "" || strings.Contains(profile, "/") {
+		return "", "", fmt.Errorf("migratev1: --drop-profile %q must have format <tenant>/<profile>", spec)
+	}
+	tid := core.TenantID(tenant)
+	if !core.ValidTenantID(tid) {
+		return "", "", fmt.Errorf("migratev1: --drop-profile %q: invalid tenant id %q", spec, tenant)
+	}
+	if !config.ValidID(profile) {
+		return "", "", fmt.Errorf("migratev1: --drop-profile %q: invalid profile id %q", spec, profile)
+	}
+	return tid, profile, nil
+}
+
+func validateHomeOptions(opts HomeOptions) error {
+	for tid, plan := range opts.Plans {
+		if !core.ValidTenantID(tid) {
+			return fmt.Errorf("migratev1: invalid tenant id %q in Plans", tid)
+		}
+		if !config.ValidID(plan) {
+			return fmt.Errorf("migratev1: invalid plan name %q for tenant %s", plan, tid)
+		}
+	}
+	for tid, profs := range opts.DropProfiles {
+		if !core.ValidTenantID(tid) {
+			return fmt.Errorf("migratev1: invalid tenant id %q in DropProfiles", tid)
+		}
+		for _, p := range profs {
+			if !config.ValidID(p) {
+				return fmt.Errorf("migratev1: invalid profile id %q for tenant %s", p, tid)
+			}
+		}
+	}
+	return nil
 }
 
 // HomeSkipKey is the key under which UpgradeHome reports entries of the legacy home that
@@ -563,6 +624,9 @@ func UpgradeHome(ctx context.Context, srcHome, dstHome config.Home) (map[string]
 // UpgradeHomeOpts is UpgradeHome with options.
 func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts HomeOptions) (map[string]Report, error) {
 	reports := map[string]Report{}
+	if err := validateHomeOptions(opts); err != nil {
+		return reports, err
+	}
 	if opts.LegacyIdentity == "" {
 		opts.LegacyIdentity = filepath.Join(string(srcHome), "customer-keys.identity")
 	}
@@ -602,12 +666,15 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 		}
 	}
 	var homeSkipped []string
+	seenTenants := map[core.TenantID]bool{}
+	var syncedTenants []core.Tenant
 	for _, e := range entries {
 		id := core.TenantID(e.Name())
 		if !e.IsDir() || !core.ValidTenantID(id) {
 			homeSkipped = append(homeSkipped, "agents/"+e.Name()+": not a valid tenant directory")
 			continue
 		}
+		seenTenants[id] = true
 		srcDir, _ := srcHome.TenantDir(id)
 		dstDir, _ := dstHome.TenantDir(id)
 		if err := os.MkdirAll(dstDir, 0o700); err != nil {
@@ -630,15 +697,69 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 		rep.Skipped = append(skipped, rep.Skipped...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s: %w", id, err))
-		} else if cerr := convertTenantFiles(ctx, srcDir, dstHome, id, opts, &rep); cerr != nil {
+		} else if tenant, cerr := convertTenantFiles(ctx, srcDir, dstHome, id, opts, &rep); cerr != nil {
 			errs = append(errs, fmt.Errorf("tenant %s config: %w", id, cerr))
+		} else {
+			syncedTenants = append(syncedTenants, tenant)
 		}
 		reports[string(id)] = rep
+	}
+	for tid := range opts.Plans {
+		if !seenTenants[tid] {
+			errs = append(errs, fmt.Errorf("migratev1: --plan references unknown tenant %q", tid))
+		}
+	}
+	for tid := range opts.DropProfiles {
+		if !seenTenants[tid] {
+			errs = append(errs, fmt.Errorf("migratev1: --drop-profile references unknown tenant %q", tid))
+		}
+	}
+	if engineErr == nil && len(syncedTenants) > 0 {
+		if serr := syncEngineTenants(ctx, dstHome.EngineDB(), syncedTenants); serr != nil {
+			errs = append(errs, fmt.Errorf("engine.db tenant sync: %w", serr))
+		} else {
+			for _, t := range syncedTenants {
+				r := reports[string(t.ID)]
+				r.Converted = append(r.Converted, fmt.Sprintf("engine.db tenants row synced (plan=%s, timezone=%s)", t.Plan, t.Timezone))
+				reports[string(t.ID)] = r
+			}
+		}
 	}
 	if len(homeSkipped) > 0 {
 		reports[HomeSkipKey] = Report{Skipped: homeSkipped}
 	}
 	return reports, errors.Join(errs...)
+}
+
+func syncEngineTenants(ctx context.Context, engineDBPath string, tenants []core.Tenant) error {
+	db, err := store.Open(ctx, engineDBPath, migrations.KindEngine)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	for _, t := range tenants {
+		tz := t.Timezone
+		if tz == "" {
+			tz = "UTC"
+		}
+		lead := 0
+		if t.Lead {
+			lead = 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tenants (id, name, paused, plan, timezone, lead, created_at)
+			VALUES (?, ?, 0, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET plan = excluded.plan, timezone = excluded.timezone, lead = excluded.lead`,
+			string(t.ID), t.Name, t.Plan, tz, lead, now); err != nil {
+			return fmt.Errorf("tenant %s: %w", t.ID, err)
+		}
+	}
+	return tx.Commit()
 }
 
 // copyTree copies the files of a tenant directory. The skip rules for the database, its

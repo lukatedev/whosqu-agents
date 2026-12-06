@@ -118,8 +118,21 @@ func TestConvertAgentConfig_MapsEveryField(t *testing.T) {
 	if p := rt.Providers["custom"]; p.Kind != "openai" || p.BaseURL != "https://llm.example.com/v1" || p.SecretRef != "CUSTOM_API_KEY" {
 		t.Errorf("custom provider: %+v", p)
 	}
-	if !rt.Consent.Enabled || rt.Consent.Version != "v2" || rt.Consent.NoticeFile != noticeFileName || !slices.Equal(rt.Consent.Accept, []string{"acepto"}) || res.notice != "Synthetic notice text" {
+	if !rt.Consent.Enabled || rt.Consent.Version != "v2" || rt.Consent.NoticeFile != noticeFileName ||
+		!slices.Equal(rt.Consent.Accept, []string{"acepto"}) ||
+		!slices.Equal(rt.Consent.OptOut, []string{"stop"}) ||
+		!slices.Equal(rt.Consent.OptIn, []string{"alta"}) ||
+		res.notice != "Synthetic notice text" {
 		t.Errorf("consent: %+v", rt.Consent)
+	}
+	if !rt.Handoff.Enabled || !slices.Equal(rt.Handoff.Keywords, []string{"asesor"}) {
+		t.Errorf("handoff: %+v", rt.Handoff)
+	}
+	if got := rt.Prices["gemini/gemini-2.5-flash"]; got != (engine.PriceSpec{Input: 1, Cached: 0.1, Output: 2}) {
+		t.Errorf("prices: %+v", rt.Prices)
+	}
+	if rt.RetentionDays != 365 {
+		t.Errorf("retention_days: %d", rt.RetentionDays)
 	}
 	if !slices.Equal(rt.PriceGuard.Sources, []string{"knowledge/catalog.md"}) {
 		t.Errorf("price guard: %+v", rt.PriceGuard)
@@ -143,10 +156,17 @@ func TestConvertAgentConfig_MapsEveryField(t *testing.T) {
 		t.Errorf("embeddings: %+v", rt.Embeddings)
 	}
 
+	// Ported fields (prices, handoff, retention_days, consent.opt_out/opt_in) must NOT be skipped.
+	for _, ported := range []string{"prices", "handoff", "retention_days", "consent.opt_out/opt_in"} {
+		if hasPrefixIn(res.skipped, ported) {
+			t.Errorf("ported field %q was still reported as skipped in %q", ported, res.skipped)
+		}
+	}
+
 	// Everything with no v1 home is reported, never silently dropped.
-	for _, want := range []string{"execution", "demo", "consolidation", "prices", "handoff", "retention_days",
+	for _, want := range []string{"execution", "demo", "consolidation",
 		"guest_share_percent", "memory_judge", "embeddings", "loop.tool_timeout", "loop.turn_timeout",
-		"rate_limits.chat", "rate_limits.agent", "consent.opt_out/opt_in", "outbound.allow/allow_owners",
+		"rate_limits.chat", "rate_limits.agent", "outbound.allow/allow_owners",
 		"outbound.files.dirs", "alerts.channel_grace", "alerts.queue_age", "alerts.cooldown", "alerts.backup_max_age",
 		"profile owner mcp_servers", "removed channel kind telegram", "removed platform telegram"} {
 		if !hasPrefixIn(res.skipped, want) {
@@ -163,6 +183,13 @@ func TestConvertAgentConfig_LegacyDefaultsStayExplicit(t *testing.T) {
 	res, err := convertAgentConfig("min", []byte(min), nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	a, err := config.ParseAgent("min", res.agentYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Tenant.Plan != "development" {
+		t.Fatalf("missing legacy plan should default to development, got %q", a.Tenant.Plan)
 	}
 	rt, err := engine.ParseRuntime(res.runtimeYAML)
 	if err != nil {

@@ -224,6 +224,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 			Secrets:                e.opts.Secrets,
 			Factories:              e.opts.ProviderFactories,
 			Hooks:                  hookList,
+			Prices:                 rtCfg.MergedPrices(),
 			Fair:                   e.fair,
 			Logger:                 e.opts.Log.With("tenant", string(tid)),
 			AllowLoopbackEndpoints: e.opts.AllowLoopbackProviders,
@@ -509,9 +510,23 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	// Register scheduler handlers: reminder, retention, backfill, agent_prompt.
 	sched.Register(scheduler.KindReminder, rt.runReminderJob)
 	sched.Register(scheduler.KindRetention, func(ctx context.Context, _ core.Identity, _ scheduler.Job) error {
-		_, err := memDB.PurgeTrash(ctx)
-		return err
+		if _, err := memDB.PurgeTrash(ctx); err != nil {
+			return err
+		}
+		if rtCfg.RetentionDays > 0 {
+			return Retain(ctx, db, dir, rt.now().AddDate(0, 0, -rtCfg.RetentionDays))
+		}
+		return nil
 	})
+	if rtCfg.RetentionDays > 0 {
+		if err := sched.Ensure(ctx, rt.systemIdentity(), scheduler.KindRetention, "30 3 * * *"); err != nil {
+			rt.log.Warn("retention job schedule failed", "error", e.redact(err))
+		}
+	} else {
+		if _, err := db.ExecContext(ctx, "DELETE FROM jobs WHERE kind = ? AND id LIKE 'system:%'", scheduler.KindRetention); err != nil {
+			rt.log.Warn("retention job cleanup failed", "error", e.redact(err))
+		}
+	}
 	if len(rtCfg.Jobs) > 0 {
 		ajCfg := agentjob.Config{
 			Tenant:           tid,
@@ -638,7 +653,7 @@ func (rt *runtime) maintenanceLoop() {
 	backfillTick := time.NewTicker(backfillInterval)
 	defer backfillTick.Stop()
 	var lastPurge time.Time
-	if rt.purgeAudit(rt.pumpCtx) {
+	if rt.purgeAudit(rt.pumpCtx) && rt.purgeRetention(rt.pumpCtx) {
 		lastPurge = rt.now()
 	}
 
@@ -650,7 +665,7 @@ func (rt *runtime) maintenanceLoop() {
 			if _, err := rt.budget.Sweep(rt.pumpCtx); err != nil && rt.pumpCtx.Err() == nil {
 				rt.log.Warn("periodic budget sweep failed", "error", rt.e.redact(err))
 			}
-			if rt.now().Sub(lastPurge) >= 24*time.Hour && rt.purgeAudit(rt.pumpCtx) {
+			if rt.now().Sub(lastPurge) >= 24*time.Hour && rt.purgeAudit(rt.pumpCtx) && rt.purgeRetention(rt.pumpCtx) {
 				lastPurge = rt.now()
 			}
 		case <-backfillTick.C:
@@ -679,6 +694,17 @@ func (rt *runtime) purgeAudit(ctx context.Context) bool {
 		return false
 	}
 	rt.log.Debug("audit retention purge complete", "deleted", deleted)
+	return true
+}
+
+func (rt *runtime) purgeRetention(ctx context.Context) bool {
+	if rt.rtCfg.RetentionDays <= 0 {
+		return true
+	}
+	if err := Retain(ctx, rt.db, rt.dir, rt.now().AddDate(0, 0, -rt.rtCfg.RetentionDays)); err != nil {
+		rt.log.Warn("data retention purge failed", "error", rt.e.redact(err))
+		return false
+	}
 	return true
 }
 
@@ -715,6 +741,17 @@ func (rt *runtime) resolveCurrentTrust(ctx context.Context, profile core.Profile
 }
 
 func (rt *runtime) runReminderJob(ctx context.Context, id core.Identity, job scheduler.Job) error {
+	// Ley 1581 (F-089): a contact who opted out receives no reminders.
+	if id.Principal != "" {
+		state, err := rt.router.Consent(ctx, id.Principal)
+		if err != nil && !errors.Is(err, router.ErrUnknownContact) {
+			return err
+		}
+		if err == nil && !state.OptOutAt.IsZero() {
+			rt.recordAudit(ctx, id, "opt_out", core.Deny, "reminder not sent")
+			return nil
+		}
+	}
 	var p struct {
 		Message string `json:"message"`
 	}
@@ -941,8 +978,11 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 		return err
 	}
 	if started {
-		if err := e.rt.SendAlert(ctx, fmt.Sprintf("handoff:%s", id.Conversation),
-			fmt.Sprintf("Escalamiento en %s (%s): %s — %s", e.rt.tenant, id.Profile, reason, summary)); err != nil {
+		alertText := fmt.Sprintf("Escalamiento en %s (%s): %s — %s", e.rt.tenant, id.Profile, reason, summary)
+		if e.rt.rtCfg.Handoff.Enabled {
+			alertText += "\n" + HandoffHelp(e.rt.tenant, id.Conversation)
+		}
+		if err := e.rt.SendAlert(ctx, fmt.Sprintf("handoff:%s", id.Conversation), alertText); err != nil {
 			e.rt.log.Warn("handoff alert incomplete", "conversation", id.Conversation)
 		}
 	}

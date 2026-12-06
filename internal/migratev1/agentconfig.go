@@ -119,6 +119,11 @@ type (
 		Enabled  bool     `yaml:"enabled"`
 		Keywords []string `yaml:"keywords"`
 	}
+	lPrice struct {
+		Input  float64 `yaml:"input"`
+		Cached float64 `yaml:"cached"`
+		Output float64 `yaml:"output"`
+	}
 	lPriceGuard struct {
 		Sources []string `yaml:"sources"`
 	}
@@ -181,7 +186,7 @@ type legacyAgent struct {
 	Consolidation yaml.Node             `yaml:"consolidation"`
 	MCP           map[string]mcp.Server `yaml:"mcp"`
 	Delegate      lDelegate             `yaml:"delegate"`
-	Prices        yaml.Node             `yaml:"prices"`
+	Prices        map[string]lPrice     `yaml:"prices"`
 	RetentionDays int                   `yaml:"retention_days"`
 	Outbound      lOutbound             `yaml:"outbound"`
 	Jobs          []lJob                `yaml:"jobs"`
@@ -229,6 +234,7 @@ const (
 	legacyThinking      = "low" // an empty legacy thinking meant "low"; v1 reads empty as "off"
 	legacyKeyRefPrefix  = "CUSTOMER_KEY_"
 	noticeFileName      = "consent-notice.v0.txt"
+	defaultMigratedPlan = "development"
 )
 
 // channelKinds maps the legacy channel kinds to the v1 channel kinds. Removed kinds
@@ -244,10 +250,16 @@ var refSanitizer = regexp.MustCompile("[^A-Za-z0-9]+")
 
 // converted is the result of one agent.yaml conversion.
 type converted struct {
+	tenant                 core.Tenant
 	agentYAML, runtimeYAML []byte
 	notice                 string // legacy consent notice text; stored in noticeFileName
 	// skipped lists legacy settings with no v1 equivalent; info lists decisions to review.
 	skipped, info []string
+}
+
+type convertOptions struct {
+	Plan         string
+	DropProfiles []string
 }
 
 // keyRef returns the vault reference under which the legacy customer key of a provider is
@@ -263,6 +275,10 @@ func present(n yaml.Node) bool {
 // convertAgentConfig converts legacy agent.yaml bytes. customerKeys lists the providers that
 // have an entry in the legacy customer key file (names only, never values).
 func convertAgentConfig(id core.TenantID, data []byte, customerKeys []string) (converted, error) {
+	return convertAgentConfigOpts(id, data, customerKeys, convertOptions{})
+}
+
+func convertAgentConfigOpts(id core.TenantID, data []byte, customerKeys []string, opts convertOptions) (converted, error) {
 	var out converted
 	var f legacyAgent
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -277,7 +293,10 @@ func convertAgentConfig(id core.TenantID, data []byte, customerKeys []string) (c
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return out, errors.New("agent.yaml: only one YAML document is allowed")
 	}
-	c := &conv{f: &f, out: &out}
+	c := &conv{id: id, f: &f, opts: opts, out: &out, dropSet: map[string]bool{}}
+	for _, p := range opts.DropProfiles {
+		c.dropSet[p] = true
+	}
 	if err := c.run(id, customerKeys); err != nil {
 		return out, err
 	}
@@ -289,20 +308,25 @@ func convertAgentConfig(id core.TenantID, data []byte, customerKeys []string) (c
 		return out, err
 	}
 	// The v1 loaders are the judges of the result.
-	if _, err := config.ParseAgent(id, out.agentYAML); err != nil {
+	parsedAgent, err := config.ParseAgent(id, out.agentYAML)
+	if err != nil {
 		return out, fmt.Errorf("converted agent.yaml rejected by the v1 loader: %w", err)
 	}
 	if _, err := engine.ParseRuntime(out.runtimeYAML); err != nil {
 		return out, fmt.Errorf("converted runtime.yaml rejected by the v1 loader: %w", err)
 	}
+	out.tenant = parsedAgent.Tenant
 	return out, nil
 }
 
 type conv struct {
-	f     *legacyAgent
-	out   *converted
-	agent v1Agent
-	rt    engine.RuntimeConfig
+	id      core.TenantID
+	f       *legacyAgent
+	opts    convertOptions
+	dropSet map[string]bool
+	out     *converted
+	agent   v1Agent
+	rt      engine.RuntimeConfig
 }
 
 func (c *conv) skip(field, why string) {
@@ -325,13 +349,25 @@ func (c *conv) kind(where, k string) (string, bool, error) {
 
 func (c *conv) run(id core.TenantID, customerKeys []string) error {
 	f := c.f
-	c.agent = v1Agent{Name: f.Name, Timezone: f.Timezone, Plan: f.Plan, Lead: f.Lead, Profiles: map[string]v1Profile{}}
+	plan := strings.TrimSpace(f.Plan)
+	if c.opts.Plan != "" {
+		if plan != "" && plan != c.opts.Plan {
+			c.out.info = append(c.out.info, fmt.Sprintf("plan: %s -> %s (--plan)", plan, c.opts.Plan))
+		} else {
+			c.out.info = append(c.out.info, fmt.Sprintf("plan: set to %s (--plan)", c.opts.Plan))
+		}
+		plan = c.opts.Plan
+	} else if plan == "" {
+		plan = defaultMigratedPlan
+		c.out.info = append(c.out.info, fmt.Sprintf("plan: defaulted to %s (legacy agent.yaml had no plan)", defaultMigratedPlan))
+	}
+	c.agent = v1Agent{Name: f.Name, Timezone: f.Timezone, Plan: plan, Lead: f.Lead, Profiles: map[string]v1Profile{}}
 	if strings.TrimSpace(f.Name) == "" || f.Timezone == "" || f.Timezone == "Local" {
 		return errors.New("agent.yaml: name and an IANA timezone are required")
 	}
 	c.rt.Paused = f.Paused
 	steps := []func() error{c.profiles, c.channelsAndContacts, c.routes, c.budget, c.limits, c.models,
-		c.consent, c.outboundAndJobs, c.dropped}
+		c.consent, c.handoff, c.prices, c.outboundAndJobs, c.dropped}
 	for _, step := range steps {
 		if err := step(); err != nil {
 			return err
@@ -340,13 +376,26 @@ func (c *conv) run(id core.TenantID, customerKeys []string) error {
 	return c.providers(customerKeys)
 }
 
+func isHostExecTool(name string) bool {
+	return name == "pc_exec" || strings.HasPrefix(name, "claude_")
+}
+
 func (c *conv) profiles() error {
+	for _, dp := range c.opts.DropProfiles {
+		if _, ok := c.f.Profiles[dp]; !ok {
+			return fmt.Errorf("drop-profile: tenant %s has no profile %q", c.id, dp)
+		}
+	}
 	names := make([]string, 0, len(c.f.Profiles))
 	for n := range c.f.Profiles {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
+		if c.dropSet[n] {
+			c.out.info = append(c.out.info, fmt.Sprintf("profile %s: dropped from config (--drop-profile; database rows kept)", n))
+			continue
+		}
 		p := c.f.Profiles[n]
 		kind := "owner"
 		if p.Public {
@@ -356,7 +405,19 @@ func (c *conv) profiles() error {
 			// profile admits owners only, so a sender routed to it loses access (fails closed).
 			c.out.info = append(c.out.info, fmt.Sprintf("profile %s: private -> kind owner", n))
 		}
-		out := v1Profile{Kind: kind, Tools: p.Tools, Collections: p.Collections, Models: p.Models,
+		var normalizedTools []string
+		for _, tool := range p.Tools {
+			if isHostExecTool(tool) {
+				c.out.info = append(c.out.info, fmt.Sprintf("profile %s: removed host-exec tool %s (security normalisation; moves to the separate host-exec instance)", n, tool))
+				continue
+			}
+			if kind == "public" && tool == "send_file" {
+				c.out.info = append(c.out.info, fmt.Sprintf("profile %s: removed tool send_file from public profile (security normalisation)", n))
+				continue
+			}
+			normalizedTools = append(normalizedTools, tool)
+		}
+		out := v1Profile{Kind: kind, Tools: normalizedTools, Collections: p.Collections, Models: p.Models,
 			Grounding: p.Grounding, Thinking: p.Thinking, UnattendedSearch: p.SearchWithoutApproval}
 		if out.Thinking == "" {
 			out.Thinking = legacyThinking
@@ -376,6 +437,9 @@ func (c *conv) profiles() error {
 			c.skip("profile "+n+" mcp_servers", "v1 grants MCP per tool (mcp:SERVER:TOOL in tools); list the tools explicitly. Dropped: the profile loses these MCP servers")
 		}
 		c.agent.Profiles[n] = out
+	}
+	if len(c.agent.Profiles) == 0 {
+		return errors.New("agent.yaml: cannot drop all profiles; at least one profile is required")
 	}
 	return nil
 }
@@ -459,7 +523,11 @@ func (c *conv) routes() error {
 			}
 			ch = k
 		}
-		if _, ok := c.f.Profiles[r.Profile]; !ok {
+		if c.dropSet[r.Profile] {
+			c.out.info = append(c.out.info, fmt.Sprintf("route %d: dropped (referenced dropped profile %s)", i+1, r.Profile))
+			continue
+		}
+		if _, ok := c.agent.Profiles[r.Profile]; !ok {
 			return fmt.Errorf("route %d: unknown profile %q", i+1, r.Profile)
 		}
 		c.rt.Routes = append(c.rt.Routes, engine.RouteSpec{Match: r.Match, Channel: ch, Account: r.Account, Value: r.Value, Profile: core.ProfileID(r.Profile)})
@@ -583,6 +651,10 @@ func (c *conv) limits() error {
 		}
 	}
 	c.rt.PriceGuard.Sources = f.PriceGuard.Sources
+	if f.RetentionDays < 0 {
+		return errors.New("retention_days cannot be negative")
+	}
+	c.rt.RetentionDays = f.RetentionDays
 	return nil
 }
 
@@ -599,13 +671,36 @@ func (c *conv) models() error {
 
 func (c *conv) consent() error {
 	k := c.f.Consent
-	c.rt.Consent = engine.ConsentSpec{Enabled: k.Enabled, Version: k.Version, Accept: k.Accept}
+	c.rt.Consent = engine.ConsentSpec{
+		Enabled: k.Enabled,
+		Version: k.Version,
+		Accept:  k.Accept,
+		OptOut:  k.OptOut,
+		OptIn:   k.OptIn,
+	}
 	if k.Notice != "" {
 		c.out.notice = k.Notice
 		c.rt.Consent.NoticeFile = noticeFileName
 	}
-	if len(k.OptOut) > 0 || len(k.OptIn) > 0 {
-		c.skip("consent.opt_out/opt_in", "no v1 equivalent; v1 uses its default keywords")
+	return nil
+}
+
+func (c *conv) handoff() error {
+	h := c.f.Handoff
+	c.rt.Handoff = engine.HandoffSpec{
+		Enabled:  h.Enabled,
+		Keywords: h.Keywords,
+	}
+	return nil
+}
+
+func (c *conv) prices() error {
+	if len(c.f.Prices) == 0 {
+		return nil
+	}
+	c.rt.Prices = make(map[string]engine.PriceSpec, len(c.f.Prices))
+	for model, p := range c.f.Prices {
+		c.rt.Prices[model] = engine.PriceSpec{Input: p.Input, Cached: p.Cached, Output: p.Output}
 	}
 	return nil
 }
@@ -645,6 +740,10 @@ func (c *conv) outboundAndJobs() error {
 	}
 	for i, j := range c.f.Jobs {
 		where := fmt.Sprintf("jobs[%d]", i+1)
+		if c.dropSet[j.Profile] {
+			c.out.info = append(c.out.info, fmt.Sprintf("job %q: dropped (referenced dropped profile %s)", j.Name, j.Profile))
+			continue
+		}
 		if j.Kind != "" && j.Kind != "agent_prompt" {
 			return fmt.Errorf("%s: unsupported job kind %q", where, j.Kind)
 		}
@@ -675,9 +774,6 @@ func (c *conv) dropped() error {
 		{"execution", present(f.Execution)},
 		{"demo", present(f.Demo)},
 		{"consolidation", present(f.Consolidation)},
-		{"prices", present(f.Prices)},
-		{"handoff", f.Handoff.Enabled || len(f.Handoff.Keywords) > 0},
-		{"retention_days", f.RetentionDays != 0},
 		{"guest_share_percent", f.GuestShare != 0},
 	} {
 		if d.set {

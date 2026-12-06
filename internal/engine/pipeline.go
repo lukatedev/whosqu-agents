@@ -38,6 +38,9 @@ func (rt *runtime) send(ctx context.Context, id core.Identity, msg core.Outbound
 	if pc, ok := rt.tCfg.Profiles[id.Profile]; ok {
 		prof = pc.Profile
 	}
+	if err := rt.checkRecipientOptOut(ctx, id, msg); err != nil {
+		return err
+	}
 	verdict := rt.hooks.Run(ctx, ext.Event{
 		Stage:    ext.StagePreOutbound,
 		Identity: id,
@@ -242,7 +245,7 @@ func (rt *runtime) processItem(ctx context.Context, it bus.Item, itemIDs []strin
 		release()
 		return
 	}
-	retryLater, err := rt.handle(ctx, it)
+	retryLater, err := rt.handleWithIDs(ctx, it, itemIDs)
 	switch {
 	case ctx.Err() != nil:
 		release()
@@ -271,6 +274,10 @@ func (rt *runtime) backoff(tries int) time.Duration {
 // StagePreInbound hooks on dequeue so config/policy/profile changes applied via
 // Reload take effect immediately for already-queued messages!
 func (rt *runtime) handle(ctx context.Context, it bus.Item) (retryLater bool, err error) {
+	return rt.handleWithIDs(ctx, it, []string{it.ID})
+}
+
+func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []string) (retryLater bool, err error) {
 	msg := it.Message
 	// 1. Re-route under current config.
 	m, err := rt.router.Route(ctx, msg)
@@ -374,6 +381,11 @@ func (rt *runtime) handle(ctx context.Context, it bus.Item) (retryLater bool, er
 		return false, nil
 	}
 
+	// 5b. Opt-out / opt-in enforcement (Ley 1581, F-089).
+	if handled, err := rt.optOut(ctx, id, it, itemIDs); handled || err != nil {
+		return err != nil, err
+	}
+
 	// 6. Public consent gate (Ley 1581) if configured.
 	if pc.Profile.Kind == core.ProfilePublic && rt.rtCfg.Consent.Enabled && rt.rtCfg.Consent.Version != "" {
 		c, err := rt.router.Consent(ctx, m.Principal)
@@ -405,21 +417,19 @@ func (rt *runtime) handle(ctx context.Context, it bus.Item) (retryLater bool, er
 					return true, err
 				}
 			}
+			if err := rt.redactInbox(ctx, itemIDs); err != nil {
+				return true, err
+			}
 			return false, nil
 		}
 	}
 
-	// 7. Open/get conversation and check active human handoff.
+	// 7. Open/get conversation and check active or keyword-triggered human handoff.
 	convID, err := rt.sessions.Conversation(ctx, msg, pc.Profile.ID, m.Principal)
 	if err != nil {
 		return true, err
 	}
-	if active, err := rt.handoff.Active(ctx, convID); err != nil {
-		return true, err
-	} else if active {
-		// Record user message into transcript but do not run the model while a human owns the chat.
-		id.Conversation = convID
-		err := rt.ctxMgr.Append(ctx, id, userMessageFromInbound(msg, id.Trust), id.Trust == core.TrustUntrusted)
+	if handled, err := rt.handoffFlow(ctx, id, it, convID); handled || err != nil {
 		return err != nil, err
 	}
 
@@ -749,8 +759,9 @@ func (rt *runtime) failOutboxItem(ctx context.Context, it outbox.Item, alert boo
 }
 
 func (rt *runtime) matchesConsentAccept(text string) bool {
+	kw := Keyword(text)
 	norm := strings.ToLower(strings.TrimSpace(text))
-	if norm == "" {
+	if kw == "" && norm == "" {
 		return false
 	}
 	accepts := rt.rtCfg.Consent.Accept
@@ -758,7 +769,7 @@ func (rt *runtime) matchesConsentAccept(text string) bool {
 		accepts = []string{"acepto", "accept", "si", "sí"}
 	}
 	for _, a := range accepts {
-		if norm == strings.ToLower(strings.TrimSpace(a)) {
+		if norm == strings.ToLower(strings.TrimSpace(a)) || (kw != "" && kw == Keyword(a)) {
 			return true
 		}
 	}

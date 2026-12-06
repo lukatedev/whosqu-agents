@@ -53,10 +53,13 @@ func (p Price) cost(usage core.Usage, searches int) (int64, error) {
 	return cost + int64(searches)*p.Search, nil
 }
 
+// DefaultPriceDate is the verification date of the baseline catalog.
+const DefaultPriceDate = "2026-11-27"
+
 // DefaultPrices returns the baseline catalog. Assembly may supply a dated
 // replacement table for configured models and provider contracts.
 func DefaultPrices() map[string]Price {
-	const date = "2026-11-27"
+	const date = DefaultPriceDate
 	return map[string]Price{
 		"gemini/gemini-2.5-flash":       {Date: date, Input: 300_000, CachedInput: 30_000, Output: 2_500_000, Search: 35_000},
 		"gemini/gemini-2.5-flash-lite":  {Date: date, Input: 100_000, CachedInput: 10_000, Output: 400_000, Search: 35_000},

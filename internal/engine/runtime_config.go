@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
+	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 
@@ -89,12 +93,81 @@ type OutboundSpec struct {
 	PerHour int               `yaml:"per_hour,omitempty" json:"per_hour,omitempty"`
 }
 
-// ConsentSpec configures public-profile privacy consent prompts (Ley 1581).
+// ConsentSpec configures public-profile privacy consent prompts and Ley 1581
+// opt-out/opt-in keywords.
 type ConsentSpec struct {
 	Enabled    bool     `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	Version    string   `yaml:"version,omitempty" json:"version,omitempty"`
 	NoticeFile string   `yaml:"notice_file,omitempty" json:"notice_file,omitempty"`
 	Accept     []string `yaml:"accept,omitempty" json:"accept,omitempty"`
+	OptOut     []string `yaml:"opt_out,omitempty" json:"opt_out,omitempty"`
+	OptIn      []string `yaml:"opt_in,omitempty" json:"opt_in,omitempty"`
+}
+
+// HandoffSpec configures human takeover keywords (F-088).
+type HandoffSpec struct {
+	Enabled  bool     `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Keywords []string `yaml:"keywords,omitempty" json:"keywords,omitempty"`
+}
+
+// PriceSpec is an operator model price override in USD per million tokens,
+// matching the legacy agent.yaml prices block.
+type PriceSpec struct {
+	Input  float64 `yaml:"input" json:"input"`
+	Cached float64 `yaml:"cached,omitempty" json:"cached,omitempty"`
+	Output float64 `yaml:"output" json:"output"`
+}
+
+// Default keywords compared after Keyword normalization.
+var (
+	DefaultOptOut = []string{
+		"baja", "darme de baja", "dar de baja", "salir",
+		"cancelar suscripcion", "stop", "no mas mensajes",
+	}
+	DefaultOptIn           = []string{"alta", "reanudar", "suscribirme"}
+	DefaultHandoffKeywords = []string{
+		"asesor", "humano", "persona",
+		"hablar con una persona", "hablar con un asesor", "hablar con un humano",
+	}
+)
+
+var (
+	keywordAccents = strings.NewReplacer(
+		"á", "a", "à", "a", "ä", "a", "â", "a",
+		"é", "e", "è", "e", "ë", "e", "ê", "e",
+		"í", "i", "ì", "i", "ï", "i", "î", "i",
+		"ó", "o", "ò", "o", "ö", "o", "ô", "o",
+		"ú", "u", "ù", "u", "ü", "u", "û", "u",
+		"ñ", "n",
+	)
+	priceModelRef = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
+)
+
+// Keyword reduces a whole message to the form opt-out, opt-in, and handoff
+// keywords are compared in: lower case, without accents, punctuation, or
+// repeated spaces.
+func Keyword(text string) string {
+	text = keywordAccents.Replace(strings.ToLower(text))
+	return strings.Join(strings.FieldsFunc(text, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}), " ")
+}
+
+func normalizeKeywords(list, def []string) ([]string, error) {
+	if len(list) == 0 {
+		list = def
+	}
+	out := make([]string, 0, len(list))
+	for _, w := range list {
+		k := Keyword(w)
+		if k == "" {
+			return nil, fmt.Errorf("keyword %q has no letters", w)
+		}
+		if !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	return out, nil
 }
 
 // PriceGuardSpec configures catalog files parsed by priceguard.
@@ -148,6 +221,9 @@ type RuntimeConfig struct {
 	Outbound       OutboundSpec                    `yaml:"outbound,omitempty" json:"outbound,omitempty"`
 	Jobs           []agentjob.Job                  `yaml:"jobs,omitempty" json:"jobs,omitempty"`
 	Consent        ConsentSpec                     `yaml:"consent,omitempty" json:"consent,omitempty"`
+	Handoff        HandoffSpec                     `yaml:"handoff,omitempty" json:"handoff,omitempty"`
+	Prices         map[string]PriceSpec            `yaml:"prices,omitempty" json:"prices,omitempty"`
+	RetentionDays  int                             `yaml:"retention_days,omitempty" json:"retention_days,omitempty"`
 	PriceGuard     PriceGuardSpec                  `yaml:"price_guard,omitempty" json:"price_guard,omitempty"`
 	Embeddings     EmbeddingsSpec                  `yaml:"embeddings,omitempty" json:"embeddings,omitempty"`
 	Debounce       DebounceSpec                    `yaml:"debounce,omitempty" json:"debounce,omitempty"`
@@ -257,10 +333,75 @@ func (c *RuntimeConfig) Validate() error {
 			return fmt.Errorf("runtime.yaml: invalid route match %q", r.Match)
 		}
 	}
+	if c.RetentionDays < 0 {
+		return errors.New("runtime.yaml: retention_days cannot be negative")
+	}
+	if c.Consent.Enabled {
+		var err error
+		if c.Consent.OptOut, err = normalizeKeywords(c.Consent.OptOut, DefaultOptOut); err != nil {
+			return fmt.Errorf("runtime.yaml: consent.opt_out: %w", err)
+		}
+		if c.Consent.OptIn, err = normalizeKeywords(c.Consent.OptIn, DefaultOptIn); err != nil {
+			return fmt.Errorf("runtime.yaml: consent.opt_in: %w", err)
+		}
+		for _, w := range c.Consent.OptIn {
+			if slices.Contains(c.Consent.OptOut, w) {
+				return fmt.Errorf("runtime.yaml: consent: %q is both an opt-out and an opt-in keyword", w)
+			}
+		}
+	} else if len(c.Consent.OptOut) > 0 || len(c.Consent.OptIn) > 0 {
+		return errors.New("runtime.yaml: consent: opt_out and opt_in need enabled: true")
+	}
+	if c.Handoff.Enabled {
+		var err error
+		if c.Handoff.Keywords, err = normalizeKeywords(c.Handoff.Keywords, DefaultHandoffKeywords); err != nil {
+			return fmt.Errorf("runtime.yaml: handoff.keywords: %w", err)
+		}
+	} else if len(c.Handoff.Keywords) > 0 {
+		return errors.New("runtime.yaml: handoff: keywords need enabled: true")
+	}
+	for model, p := range c.Prices {
+		if !priceModelRef.MatchString(model) {
+			return fmt.Errorf("runtime.yaml: prices: %q must be provider/model", model)
+		}
+		for _, v := range []float64{p.Input, p.Cached, p.Output} {
+			if !(v >= 0 && v <= 1e6) {
+				return fmt.Errorf("runtime.yaml: prices.%s: invalid amount", model)
+			}
+		}
+		if p.Cached > p.Input {
+			return fmt.Errorf("runtime.yaml: prices.%s: cached rate cannot exceed input rate", model)
+		}
+	}
 	if c.Alerts != nil && len(c.Alerts.Destinations) == 0 {
 		c.Alerts = nil
 	}
 	return nil
+}
+
+// MergedPrices merges operator model price overrides over gateway.DefaultPrices.
+// PriceSpec amounts are USD per million tokens; gateway.Price uses micro-USD per
+// million tokens.
+func (c RuntimeConfig) MergedPrices() map[string]gateway.Price {
+	out := maps.Clone(gateway.DefaultPrices())
+	for model, p := range c.Prices {
+		price, known := out[model]
+		if !known {
+			price.Date = gateway.DefaultPriceDate
+			provider, _, _ := strings.Cut(model, "/")
+			switch provider {
+			case "gemini":
+				price.Search = 14_000
+			case "openai", "responses", "anthropic":
+				price.Search = 10_000
+			}
+		}
+		price.Input = int64(math.Round(p.Input * 1_000_000))
+		price.CachedInput = int64(math.Round(p.Cached * 1_000_000))
+		price.Output = int64(math.Round(p.Output * 1_000_000))
+		out[model] = price
+	}
+	return out
 }
 
 // RouterConfig builds a router.Config from the tenant config and RuntimeConfig.
