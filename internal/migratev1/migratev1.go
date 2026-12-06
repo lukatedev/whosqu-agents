@@ -328,6 +328,7 @@ type column struct {
 	notNull bool
 	hasDef  bool
 	typ     string
+	pk      bool
 }
 
 // tablesIn lists the ordinary tables of a schema ("main" or "old"), without virtual (FTS)
@@ -386,14 +387,37 @@ func columns(ctx context.Context, conn dbx, schema, table string) ([]column, err
 		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
 			return nil, err
 		}
-		cols = append(cols, column{name: name, notNull: notnull == 1, hasDef: dflt.Valid, typ: strings.ToUpper(typ)})
+		cols = append(cols, column{name: name, notNull: notnull == 1, hasDef: dflt.Valid, typ: strings.ToUpper(typ), pk: pk > 0})
 	}
 	return cols, rows.Err()
 }
 
 func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
-var trustColumns = map[string]bool{"trust": true, "provenance": true}
+// legacyValues maps legacy enum values to their v1 equivalents, per column name (PLAN.md 6.2/6.3):
+// the 4-tier trust model had 'guest' (now 'customer') and tool_calls.effect had a single
+// 'write' (now 'write_sensitive', the conservative choice).
+var legacyValues = map[string]map[string]string{
+	"trust":      {"guest": "customer"},
+	"provenance": {"guest": "customer"},
+	"effect":     {"write": "write_sensitive"},
+}
+
+// mapExpr builds a CASE expression applying the legacy value mapping of a column.
+func mapExpr(col string, m map[string]string) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("CASE")
+	for _, k := range keys {
+		fmt.Fprintf(&b, " WHEN %s = '%s' THEN '%s'", quoteIdent(col), k, m[k])
+	}
+	fmt.Fprintf(&b, " ELSE %s END", quoteIdent(col))
+	return b.String()
+}
 
 // copyTable copies rows of p.src (database "old") into p.dst (database "main") and verifies
 // that every source row arrived. It returns -1 when the source has no such table and the
@@ -414,18 +438,26 @@ func copyTable(ctx context.Context, conn dbx, p plan, rep *Report) (int64, error
 		return 0, err
 	}
 	have := map[string]bool{}
+	srcType := map[string]string{}
 	for _, c := range srcCols {
 		have[c.name] = true
+		srcType[c.name] = c.typ
 	}
+	ordered := false
 	var names, exprs []string
 	for _, c := range dstCols {
 		var e string
 		switch {
 		case p.expr[c.name] != "":
 			e = p.expr[c.name]
-		case have[c.name] && trustColumns[c.name]:
-			// The legacy 4-tier model had 'guest'; it maps to 'customer'.
-			e = fmt.Sprintf("CASE WHEN %[1]s = 'guest' THEN 'customer' ELSE %[1]s END", quoteIdent(c.name))
+		case have[c.name] && c.pk && c.typ == "INTEGER" && !strings.Contains(srcType[c.name], "INT"):
+			// The legacy key was text (e.g. outbox.id); an INTEGER PRIMARY KEY cannot hold it.
+			// Rows get fresh autoincrement ids in legacy rowid order, and nothing references them.
+			rep.Skipped = append(rep.Skipped, fmt.Sprintf("column:%s.%s: legacy %s ids replaced by new integer ids", p.dst, c.name, srcType[c.name]))
+			ordered = true
+			continue
+		case have[c.name] && legacyValues[c.name] != nil:
+			e = mapExpr(c.name, legacyValues[c.name])
 		case have[c.name]:
 			e = quoteIdent(c.name)
 		case c.notNull && !c.hasDef:
@@ -442,6 +474,9 @@ func copyTable(ctx context.Context, conn dbx, p plan, rep *Report) (int64, error
 		exprs = append(exprs, e)
 	}
 	q := fmt.Sprintf("INSERT INTO main.%s (%s) SELECT %s FROM old.%s", quoteIdent(p.dst), strings.Join(names, ", "), strings.Join(exprs, ", "), quoteIdent(p.src))
+	if ordered {
+		q += " ORDER BY rowid"
+	}
 	res, err := conn.ExecContext(ctx, q)
 	if err != nil {
 		return 0, err
@@ -496,6 +531,10 @@ type HomeOptions struct {
 	// upgraded. Without it, either one missing is an error, so a wrong source path cannot
 	// produce an empty "successful" upgrade.
 	AllowMissing bool
+	// DryRun converts the legacy data into a throwaway home (database conversion only, no
+	// customer files) and removes it, so the report shows what a real run would do and fails
+	// the same way. dstHome is not touched.
+	DryRun bool
 }
 
 // HomeSkipKey is the key under which UpgradeHome reports entries of the legacy home that
@@ -514,7 +553,14 @@ func UpgradeHome(ctx context.Context, srcHome, dstHome config.Home) (map[string]
 // UpgradeHomeOpts is UpgradeHome with options.
 func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts HomeOptions) (map[string]Report, error) {
 	reports := map[string]Report{}
-	if entries, err := os.ReadDir(string(dstHome)); err == nil && len(entries) > 0 {
+	if opts.DryRun {
+		tmp, err := os.MkdirTemp("", "whosqu-migratev1-dry-*")
+		if err != nil {
+			return reports, err
+		}
+		defer os.RemoveAll(tmp)
+		dstHome = config.Home(filepath.Join(tmp, "home"))
+	} else if entries, err := os.ReadDir(string(dstHome)); err == nil && len(entries) > 0 {
 		return reports, fmt.Errorf("migratev1: destination home %s is not empty", dstHome)
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return reports, fmt.Errorf("migratev1: read destination home: %w", err)
@@ -555,7 +601,11 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 			errs = append(errs, err)
 			continue
 		}
-		skipped, err := copyTree(srcDir, dstDir)
+		var skipped []string
+		var err error
+		if !opts.DryRun {
+			skipped, err = copyTree(srcDir, dstDir)
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s files: %w", id, err))
 			reports[string(id)] = Report{Skipped: skipped}
