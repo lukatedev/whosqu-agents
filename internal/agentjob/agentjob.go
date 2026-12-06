@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -216,20 +217,39 @@ func Handler(c Config) (scheduler.Handler, error) {
 			return err
 		}
 		if c.Now().Sub(run.NextRun) > time.Duration(job.CatchupMinutes)*time.Minute+slack {
+			slog.Warn("agentjob: scheduled run skipped, the catch-up window passed", "tenant", c.Tenant, "job", job.Name, "run", run.ID, "late", c.Now().Sub(run.NextRun))
+			c.notify(ctx, "job-missed", job.Name, fmt.Sprintf("Scheduled job %q was skipped: it ran too late after a shutdown.", job.Name))
 			return c.record(ctx, id, core.Deny, "missed the catch-up window")
 		}
 		text, files, err := c.turn(tools.WithTaint(ctx, dirty), id, profile, job)
 		if errors.Is(err, core.ErrBudgetExceeded) || errors.Is(err, core.ErrQuotaExceeded) {
-			return c.record(ctx, id, core.Deny, "budget or plan limit reached")
+			slog.Warn("agentjob: scheduled run skipped, budget or plan limit reached", "tenant", c.Tenant, "job", job.Name, "run", run.ID, "err", err)
+			c.notify(ctx, "job-budget", job.Name, fmt.Sprintf("Scheduled job %q was skipped: the budget or plan limit was reached.", job.Name))
+			return c.record(ctx, id, core.Deny, "budget or plan limit reached: "+err.Error())
 		}
 		if err != nil {
 			return err
 		}
 		if text == "" && len(files) == 0 {
+			slog.Warn("agentjob: scheduled run produced no output", "tenant", c.Tenant, "job", job.Name, "run", run.ID)
+			c.notify(ctx, "job-empty", job.Name, fmt.Sprintf("Scheduled job %q produced no message to deliver.", job.Name))
 			return c.record(ctx, id, core.Allow, "no output to deliver")
 		}
 		return c.deliver(ctx, id, run, job, text, files)
 	}, nil
+}
+
+// notify tells the operator, best effort: a failure is logged and never fails the
+// run, because a retry would repeat the paid model turn. The key holds the job
+// and the day, so one problem notifies once a day.
+func (c Config) notify(ctx context.Context, kind, job, text string) {
+	if c.Notify == nil {
+		return
+	}
+	key := fmt.Sprintf("%s:%s:%s", kind, job, c.Now().UTC().Format("2006-01-02"))
+	if err := c.Notify(context.WithoutCancel(ctx), key, text); err != nil {
+		slog.Error("agentjob: operator notification failed", "tenant", c.Tenant, "job", job, "key", key, "err", err)
+	}
 }
 
 func (c Config) record(ctx context.Context, id core.Identity, decision core.Decision, reason string) error {
@@ -287,6 +307,8 @@ func (c Config) checkPrice(ctx context.Context, id core.Identity, text string) (
 	for _, source := range c.PriceSources {
 		data, err := c.PriceHome.ReadTenantFile(id.Tenant, source)
 		if err != nil {
+			slog.Error("agentjob: price list unreadable", "tenant", id.Tenant, "source", source, "err", err)
+			c.notify(ctx, "job-price", string(id.Principal), "A scheduled job could not read its price list; prices were replaced by a notice.")
 			return priceguard.TextPriceUnknown, c.record(ctx, id, core.Deny, "price list unreadable")
 		}
 		all.Write(data)
@@ -304,10 +326,13 @@ func (c Config) deliver(ctx context.Context, id core.Identity, run scheduler.Job
 		key := fmt.Sprintf("job:%s:%d:%d", run.ID, run.NextRun.UnixMilli(), i)
 		base := core.OutboundMessage{TenantID: id.Tenant, Channel: target.Channel, Account: target.Account, ChatID: target.Chat}
 		failed := false
+		var cause error
 		send := func(msg core.OutboundMessage) {
 			err := c.Send(ctx, id, msg)
 			if errors.Is(err, channels.ErrPermanent) || errors.Is(err, core.ErrPermissionDenied) {
 				failed = true
+				cause = err
+				slog.Warn("agentjob: delivery refused", "tenant", id.Tenant, "job", job.Name, "target", i+1, "err", err)
 			} else if err != nil {
 				errs = append(errs, err)
 			}
@@ -324,11 +349,9 @@ func (c Config) deliver(ctx context.Context, id core.Identity, run scheduler.Job
 			send(msg)
 		}
 		if failed {
-			errs = append(errs, c.record(ctx, id, core.Deny, fmt.Sprintf("delivery to target %d refused", i+1)))
-			if c.Notify != nil {
-				errs = append(errs, c.Notify(ctx, fmt.Sprintf("job-target:%s:%d", job.Name, i),
-					fmt.Sprintf("Scheduled job %q could not deliver to target %d.", job.Name, i+1)))
-			}
+			errs = append(errs, c.record(ctx, id, core.Deny, fmt.Sprintf("delivery to target %d refused: %v", i+1, cause)))
+			c.notify(ctx, fmt.Sprintf("job-target%d", i), job.Name,
+				fmt.Sprintf("Scheduled job %q could not deliver to target %d.", job.Name, i+1))
 		}
 	}
 	return errors.Join(errs...)
