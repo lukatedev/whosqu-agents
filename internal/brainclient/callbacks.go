@@ -50,7 +50,7 @@ func (c *Callbacks) issue(ctx context.Context, id core.Identity, purpose string,
 	}
 	token := rand.Text()
 	c.mu.Lock()
-	c.grants[token] = grant{ctx, id, purpose, count, time.Now().Add(2 * time.Minute)}
+	c.grants[token] = grant{ctx, id, purpose, count, time.Now().Add(time.Duration(count) * 2 * time.Minute)}
 	c.mu.Unlock()
 	return token, func() {
 		c.mu.Lock()

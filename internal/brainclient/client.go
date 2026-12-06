@@ -31,19 +31,60 @@ const maxWireBytes = 6*MaxBytes + 2<<20
 
 var ErrTooLarge = errors.New("brain: payload exceeds 10 MiB")
 
+// Errors for the HTTP statuses of the brain. A *StatusError matches the one for
+// its status with errors.Is, so callers can tell bad input (400, do not retry)
+// from an unavailable sandbox or model server (503, retry later).
+var (
+	ErrBadRequest   = errors.New("brain: invalid request or document") // 400
+	ErrUnauthorized = errors.New("brain: unauthorized")                // 401
+	ErrForbidden    = errors.New("brain: forbidden")                   // 403
+	ErrUnavailable  = errors.New("brain: backend unavailable")         // 503
+)
+
+// StatusError is a non-200 reply of the brain.
+type StatusError struct {
+	Status  int
+	Message string
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("brain: HTTP %d: %s", e.Status, e.Message) }
+
+// Is maps the status to the sentinel errors. 413 matches ErrTooLarge.
+func (e *StatusError) Is(target error) bool {
+	switch target {
+	case ErrBadRequest:
+		return e.Status == http.StatusBadRequest
+	case ErrUnauthorized:
+		return e.Status == http.StatusUnauthorized
+	case ErrForbidden:
+		return e.Status == http.StatusForbidden
+	case ErrTooLarge:
+		return e.Status == http.StatusRequestEntityTooLarge
+	case ErrUnavailable:
+		return e.Status == http.StatusServiceUnavailable
+	}
+	return false
+}
+
+// Retryable reports whether a later attempt with the same input can succeed.
+func Retryable(err error) bool { return errors.Is(err, ErrUnavailable) }
+
 // Config is supplied by trusted engine assembly. Key is 32 random bytes shared
 // with this brain process via an inherited descriptor.
 type Config struct {
 	Socket    string
 	Key       []byte
 	Callbacks *Callbacks
-	Timeout   time.Duration
+	// Timeout bounds one brain request; zero means two minutes. Setup makes two
+	// sequential model callbacks and gets twice this time.
+	Timeout time.Duration
 }
 
 type UnixClient struct {
 	key       []byte
 	http      *http.Client
 	callbacks *Callbacks
+	timeout   time.Duration
 }
 
 var _ Client = (*UnixClient)(nil)
@@ -64,8 +105,8 @@ func New(c Config) (*UnixClient, error) {
 			return dialer.DialContext(ctx, "unix", c.Socket)
 		},
 	}
-	return &UnixClient{key: bytes.Clone(c.Key), callbacks: c.Callbacks, http: &http.Client{
-		Transport: tr, Timeout: c.Timeout,
+	return &UnixClient{key: bytes.Clone(c.Key), callbacks: c.Callbacks, timeout: c.Timeout, http: &http.Client{
+		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }
@@ -104,6 +145,13 @@ func sign(key []byte, route string, tenant core.TenantID, body []byte) string {
 }
 
 func (c *UnixClient) call(ctx context.Context, id core.Identity, route string, payload, dest any) error {
+	return c.callWithin(ctx, c.timeout, id, route, payload, dest)
+}
+
+// callWithin is call with an explicit time limit covering the whole exchange.
+func (c *UnixClient) callWithin(ctx context.Context, limit time.Duration, id core.Identity, route string, payload, dest any) error {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	if !id.Valid() {
 		return core.ErrInvalidIdentity
 	}
@@ -130,7 +178,7 @@ func (c *UnixClient) call(ctx context.Context, id core.Identity, route string, p
 			Error string `json:"error"`
 		}
 		_ = json.NewDecoder(io.LimitReader(res.Body, 1024)).Decode(&reply)
-		return fmt.Errorf("brain: HTTP %d: %s", res.StatusCode, reply.Error)
+		return &StatusError{Status: res.StatusCode, Message: reply.Error}
 	}
 	return readJSON(res.Body, maxWireBytes, dest)
 }
@@ -254,7 +302,7 @@ func (c *UnixClient) Setup(ctx context.Context, req SetupRequest) (out SetupResp
 		return out, err
 	}
 	defer revoke()
-	err = c.call(ctx, req.Identity, "/v1/setup", struct {
+	err = c.callWithin(ctx, 2*c.timeout, req.Identity, "/v1/setup", struct {
 		SetupRequest
 		Callback string `json:"callback_token"`
 	}{req, token}, &out)
