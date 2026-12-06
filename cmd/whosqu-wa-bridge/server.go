@@ -81,7 +81,7 @@ func (s *server) serve(ln net.Listener) error {
 func checkPeer(nc net.Conn) error {
 	uc, ok := nc.(*net.UnixConn)
 	if !ok {
-		return nil
+		return fmt.Errorf("peer credentials cannot be checked on a %T connection", nc)
 	}
 	raw, err := uc.SyscallConn()
 	if err != nil {
@@ -138,16 +138,25 @@ func (c *conn) deliver(ctx context.Context, account string, msg Inbound) bool {
 	c.amu.Unlock()
 	defer func() { c.amu.Lock(); delete(c.pending, seq); c.amu.Unlock() }()
 	if err := c.event("inbound", InboundEvent{Account: account, Seq: seq, Message: msg}); err != nil {
+		slog.Warn("bridge: could not push an inbound message to the core; WhatsApp will redeliver", "account", account, "seq", seq, "error", err)
 		return false
 	}
+	timer := time.NewTimer(ackTimeout)
+	defer timer.Stop()
 	select {
 	case ok := <-ch:
+		if !ok {
+			slog.Warn("bridge: the core did not store an inbound message; WhatsApp will redeliver", "account", account, "seq", seq)
+		}
 		return ok
 	case <-c.closed:
+		slog.Warn("bridge: core connection closed before acknowledging an inbound message", "account", account, "seq", seq)
 		return false
 	case <-ctx.Done():
+		slog.Warn("bridge: inbound delivery cancelled before the core acknowledged", "account", account, "seq", seq)
 		return false
-	case <-time.After(ackTimeout):
+	case <-timer.C:
+		slog.Warn("bridge: the core did not acknowledge an inbound message in time", "account", account, "seq", seq, "timeout", ackTimeout)
 		return false
 	}
 }

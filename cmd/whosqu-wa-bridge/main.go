@@ -66,6 +66,7 @@ func run(dir, sock string) error {
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
+		slog.Warn("bridge: shutdown timed out; connections were still open")
 	}
 	_ = os.Remove(sock)
 	return err

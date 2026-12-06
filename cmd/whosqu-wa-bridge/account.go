@@ -83,6 +83,9 @@ type acct struct {
 	fatal  time.Duration
 	settle time.Duration // wait after pairing for the first login
 
+	// retryMin and retryMax bound the growing wait after a failed attempt (5 s and 5 min when zero).
+	retryMin, retryMax time.Duration
+
 	state atomic.Value // string
 	sink  atomic.Pointer[sinkBox]
 
@@ -159,22 +162,59 @@ func (c *acct) isAllowed(jid string) bool {
 // loop keeps the account connected until ctx ends. A session that ended
 // (banned, replaced, logged out) is held back before the next attempt.
 func (c *acct) loop(ctx context.Context) {
-	wait := 5 * time.Second
+	delay := retryDelay{min: c.retryMin, max: c.retryMax}
 	for ctx.Err() == nil {
+		started := time.Now()
 		hold, err := c.run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Warn("bridge: session ended", "account", c.account, "error", err)
-		if hold <= 0 {
-			hold = wait
+		if time.Since(started) > time.Minute {
+			delay.reset() // it ran for a while: start again from the minimum
 		}
+		if hold <= 0 {
+			hold = delay.next()
+		}
+		slog.Warn("bridge: session ended; reconnecting later", "account", c.account, "error", err, "retry_in", hold)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(hold):
 		}
 	}
+}
+
+// retryDelay doubles from min to max (5 s and 5 min when zero).
+type retryDelay struct {
+	min, max time.Duration
+	cur      time.Duration
+}
+
+func (r *retryDelay) next() time.Duration {
+	lo, hi := r.min, r.max
+	if lo <= 0 {
+		lo = 5 * time.Second
+	}
+	if hi <= 0 {
+		hi = 5 * time.Minute
+	}
+	r.cur = min(max(2*r.cur, lo), hi)
+	return r.cur
+}
+
+func (r *retryDelay) reset() { r.cur = 0 }
+
+// connectFailureHold decides how long to wait after a connect failure. A
+// logged-out, banned or outdated client is retried only after the fatal delay:
+// reconnecting every few seconds can make a ban worse. Other reasons (server
+// errors) return 0 and fall under the growing backoff of loop.
+func connectFailureHold(r events.ConnectFailureReason, fatal time.Duration) time.Duration {
+	switch {
+	case r.IsLoggedOut(), r == events.ConnectFailureTempBanned, r == events.ConnectFailureClientOutdated,
+		r == events.ConnectFailureBadUserAgent, r == events.ConnectFailureCATExpired, r == events.ConnectFailureCATInvalid:
+		return fatal
+	}
+	return 0
 }
 
 // run connects and blocks until the session ends. It returns how long to wait
@@ -227,7 +267,8 @@ func (c *acct) run(ctx context.Context) (time.Duration, error) {
 		case *events.TemporaryBan:
 			finish("temporarily banned", max(c.fatal, e.Expire))
 		case *events.ConnectFailure:
-			finish("connection refused", 0)
+			slog.Warn("bridge: connection refused", "account", c.account, "reason", e.Reason.String())
+			finish("connection refused ("+e.Reason.NumberString()+")", connectFailureHold(e.Reason, c.fatal))
 		case *events.Message:
 			msg, chats, ok := c.inbound(cli, e)
 			if e.Message.GetPollUpdateMessage() != nil {
