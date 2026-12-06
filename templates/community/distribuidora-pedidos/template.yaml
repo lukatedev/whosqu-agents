@@ -1,0 +1,38 @@
+schema_version: 1
+id: distribuidora-pedidos
+name: Distribuidora — pedidos
+description: Generic wholesale B2B order agent (catalog, price tiers, order minimums, delivery routes, credit rules, repeat order draft intake, handoff to a person). Every business fact is a placeholder the business must fill in. DRAFT consent text without legal review; the business must approve its own notice before serving real customers.
+version: 1.0.0
+kind: community
+language: es-CO
+timezone: America/Bogota
+paused: true
+required_facts: [business_name, hours, delivery_routes, minimum_order, payment_methods, human_contact, privacy_notice]
+facts:
+  business_name: "Wholesale distributor name shown to commercial buyers"
+  hours: "Order desk opening hours"
+  delivery_routes: "Published dispatch routes and cutoff days"
+  minimum_order: "Minimum order rule for dispatch"
+  payment_methods: "Accepted B2B payment conditions"
+  human_contact: "Who confirms wholesale drafts, routes and invoicing (a chat id or number)"
+  privacy_notice: "Approved data-processing notice (one line, reviewed by the business)"
+tools: [kb_search, kb_read, escalate_human]
+profiles:
+  customer:
+    public: true
+    persona: profiles/customer/persona.md
+    rules: profiles/customer/rules.md
+    tools: [kb_search, kb_read, escalate_human]
+    collections: [distribuidora]
+knowledge:
+  - knowledge/catalogo.md
+  - knowledge/politicas-comerciales.md
+price_guard_sources: [knowledge/catalogo.md]
+handoff: true
+limits: {daily_usd: 1, monthly_usd: 20, per_minute: 6, burst: 4, max_model_calls: 6, max_output_tokens: 700, idle_reset: 24h}
+consent:
+  enabled: true
+  version: draft-1
+  notice: consent.md
+  accept: [acepto]
+evals: evals.synthetic.yaml

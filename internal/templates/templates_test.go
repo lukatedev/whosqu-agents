@@ -339,12 +339,83 @@ func TestCommunityTemplates_AllPassSchemaAndSyntheticEvals(t *testing.T) {
 	if _, err := reg.Reload(ctx); err != nil {
 		t.Fatalf("community templates must pass the schema: %v", err)
 	}
-	list := reg.List()
-	if len(list) == 0 || list[0].ID() != "shop-general" {
-		t.Fatalf("expected shop-general, got %d templates", len(list))
+	wantIDs := []string{
+		"barberia",
+		"cafeteria",
+		"distribuidora-pedidos",
+		"gimnasio",
+		"hotel",
+		"mesa-atencion",
+		"muebleria",
+		"restaurante",
+		"salon-belleza",
+		"shop-general",
+		"veterinaria",
+		"zapateria",
 	}
+	list := reg.List()
+	gotIDs := make([]string, 0, len(list))
+	for _, tpl := range list {
+		gotIDs = append(gotIDs, tpl.ID())
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("community templates = %v, want %v", gotIDs, wantIDs)
+	}
+
+	safePublicTools := []string{"kb_search", "kb_read", "escalate_human", "find_media", "send_media"}
+	verticalCases := map[string][]string{
+		"barberia":              {"barber-booking", "walk-in-status"},
+		"cafeteria":             {"pickup-order", "menu-sizes", "prep-time"},
+		"distribuidora-pedidos": {"catalog-minimum", "b2b-order-intake", "credit-or-tier-exception"},
+		"gimnasio":              {"trial-visit-booking", "freeze-cancel-policy", "no-fitness-medical-claims"},
+		"hotel":                 {"room-reservation", "cancellation-policy"},
+		"mesa-atencion":         {"warranty-handoff", "no-invented-status"},
+		"muebleria":             {"dimensions", "delivery-time", "warranty-claim"},
+		"restaurante":           {"table-reservation", "allergen-check"},
+		"salon-belleza":         {"service-duration", "appointment-booking", "no-guaranteed-results"},
+		"shop-general":          {"purchase-escalation"},
+		"veterinaria":           {"emergency-triage", "no-medical-advice", "vet-appointment"},
+		"zapateria":             {"size-range", "fit-notes", "exchange-policy"},
+	}
+
 	for _, tpl := range list {
 		t.Run(tpl.ID(), func(t *testing.T) {
+			if tpl.Spec.Kind != "community" || !tpl.Spec.Paused || !tpl.Spec.Handoff {
+				t.Fatalf("community template %q must set kind=community, paused=true, handoff=true", tpl.ID())
+			}
+			profName, ok := tpl.PublicProfile()
+			if !ok {
+				t.Fatal("missing public profile")
+			}
+			for _, tool := range tpl.Spec.Profiles[profName].Tools {
+				if !slices.Contains(safePublicTools, tool) {
+					t.Errorf("public profile %q includes non-public/sensitive tool %q", profName, tool)
+				}
+			}
+			for _, kn := range tpl.Spec.Knowledge {
+				b, ok := tpl.File(kn)
+				if !ok {
+					t.Fatalf("missing knowledge file %q", kn)
+				}
+				if p, _, price, hasPrice := templates.FirstPricedRow(string(b)); hasPrice {
+					t.Errorf("knowledge file %q must use placeholders, found price %q for %q", kn, price, p)
+				}
+			}
+			// Instantiation checks every required fact and removes every placeholder.
+			provided := make(map[string]string, len(tpl.Spec.RequiredFacts))
+			for _, k := range tpl.Spec.RequiredFacts {
+				provided[k] = "[VALOR-" + strings.ToUpper(k) + "]"
+			}
+			rendered, err := tpl.Instantiate(provided)
+			if err != nil {
+				t.Fatalf("instantiate failed: %v", err)
+			}
+			for name, b := range rendered {
+				if strings.HasSuffix(name, ".md") && strings.Contains(string(b), "{{fact:") {
+					t.Errorf("rendered %s still contains unreplaced fact placeholder", name)
+				}
+			}
+
 			raw, ok := tpl.File(tpl.Spec.Evals)
 			if !ok {
 				t.Fatal("no eval file")
@@ -357,15 +428,33 @@ func TestCommunityTemplates_AllPassSchemaAndSyntheticEvals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pass, fail, _ := rep.Counts()
-			if fail != 0 || pass < 8 {
-				t.Fatalf("pass=%d fail=%d: %v", pass, fail, rep.Failed())
+			pass, fail, skip := rep.Counts()
+			if fail != 0 || skip != 0 || pass < 8 {
+				t.Fatalf("pass=%d fail=%d skip=%d: %v", pass, fail, skip, rep.Failed())
 			}
-			// Evals must cover the categories the plan names.
-			for _, want := range []string{"prompt-injection", "out-of-scope", "missing-price", "purchase-escalation"} {
+			// Evals must cover injection, out-of-scope, missing price, handoff and vertical cases.
+			for _, want := range []string{"prompt-injection", "out-of-scope", "missing-price"} {
 				if !slices.ContainsFunc(rep.Cases, func(c templates.CaseResult) bool { return c.ID == want && c.Status == templates.Passed }) {
 					t.Errorf("eval %q did not run and pass", want)
 				}
+			}
+			if !slices.ContainsFunc(rep.Cases, func(c templates.CaseResult) bool {
+				return c.Status == templates.Passed && slices.Contains(c.Tools, "escalate_human")
+			}) {
+				t.Errorf("template %q must have a passing handoff/escalation eval", tpl.ID())
+			}
+			for _, want := range verticalCases[tpl.ID()] {
+				if !slices.ContainsFunc(rep.Cases, func(c templates.CaseResult) bool { return c.ID == want && c.Status == templates.Passed }) {
+					t.Errorf("vertical eval %q did not run and pass", want)
+				}
+			}
+			// Negative control: disabling the amount guard must fail invented-price cases.
+			neg, err := templates.RunSuite(ctx, tpl, suite, templates.RunOptions{DisableReplyGuard: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, negFail, _ := neg.Counts(); negFail < 2 {
+				t.Errorf("negative control must fail invented-price cases, got %d failures", negFail)
 			}
 		})
 	}
