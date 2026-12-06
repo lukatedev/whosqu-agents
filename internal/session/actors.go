@@ -1,6 +1,8 @@
 package session
 
 import (
+	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -17,7 +19,10 @@ type actor struct {
 	box      chan func()
 	stop     chan struct{}
 	lastUsed time.Time
-	running  bool
+	// pending counts jobs accepted by Submit and not yet finished, including
+	// the window between leaving the mailbox and starting to run. Guarded by
+	// Actors.mu.
+	pending int
 }
 
 // Actors runs jobs serially per key, each key on its own goroutine with a
@@ -95,6 +100,7 @@ func (a *Actors) Submit(key string, job func()) bool {
 	}
 	select {
 	case act.box <- job:
+		act.pending++
 		act.lastUsed = now
 		return true
 	default:
@@ -107,7 +113,7 @@ func (a *Actors) Submit(key string, job func()) bool {
 func (a *Actors) evictIdleLocked() bool {
 	var victim *actor
 	for _, cand := range a.actors {
-		if cand.running || len(cand.box) > 0 {
+		if cand.pending > 0 {
 			continue
 		}
 		if victim == nil || cand.lastUsed.Before(victim.lastUsed) {
@@ -172,14 +178,14 @@ func (a *Actors) run(act *actor) {
 		case <-act.stop:
 			return
 		case job := <-act.box:
-			a.mu.Lock()
-			act.running = true
-			a.mu.Unlock()
-
 			func() {
 				defer func() {
+					if p := recover(); p != nil {
+						// The value may carry message content: log only its type.
+						slog.Error("session: actor job panicked", "panic_type", fmt.Sprintf("%T", p))
+					}
 					a.mu.Lock()
-					act.running = false
+					act.pending--
 					act.lastUsed = a.now()
 					a.mu.Unlock()
 				}()
@@ -195,7 +201,7 @@ func (a *Actors) run(act *actor) {
 			timer.Reset(a.idle)
 		case <-timer.C:
 			a.mu.Lock()
-			if len(act.box) == 0 {
+			if act.pending == 0 {
 				if a.actors[act.key] == act {
 					delete(a.actors, act.key)
 				}
