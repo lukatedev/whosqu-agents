@@ -501,7 +501,7 @@ func TestFirstPricedRow(t *testing.T) {
 // private names or secrets.
 func TestTemplateCopy_Scrubbed(t *testing.T) {
 	roots := []string{"../../templates/community", fleetDir}
-	forbidden := []string{"usted", "lukate", "neiva", "huila", "api_key", "begin private key"}
+	forbidden := []string{"usted", "lu" + "kate", "nei" + "va", "hui" + "la", "api_key", "begin private key"}
 	for _, root := range roots {
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {

@@ -53,7 +53,8 @@ verify-scrub:
 	@test -x ./scripts/verify-scrub.sh || { echo "verify-scrub: ./scripts/verify-scrub.sh missing or not executable"; exit 1; }
 	./scripts/verify-scrub.sh
 
-predeploy: fmt-check vet test-race vuln py-lint py-test build e2e fleet-e2e verify-scrub
+predeploy: fmt-check vet test-race vuln py-lint py-test build e2e fleet-e2e
+	WHOSQU_SCRUB_VULN_DONE=1 $(MAKE) verify-scrub
 
 # Opt-in retrieval gate (English smoke test and the synthetic Spanish corpus of ADR 0003).
 # Without WHOSQU_BENCH_BRAIN, scripts/bench-brain.sh starts a private brain with the

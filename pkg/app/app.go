@@ -1,5 +1,5 @@
 // Package app is the stable public builder for composing whosqu-agents core
-// (and private editions such as whosqu-studio) from compile-time ext.Extension
+// (and private editions) from compile-time ext.Extension
 // hooks, providers, channels, plans, branding, templates, and subject handlers.
 package app
 
