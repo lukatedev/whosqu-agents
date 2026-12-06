@@ -16,6 +16,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
+	"github.com/lukatedev/whosqu-agents/internal/outbox"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
@@ -670,4 +671,148 @@ func TestMigrateV1_DryRunCopyTreeUnmappedColAndSymlinkWAL(t *testing.T) {
 			t.Fatal("symlink -wal accepted")
 		}
 	})
+}
+
+func TestMigrateV1_RejectsEmptyAndNestedDestinationBeforeStaging(t *testing.T) {
+	ctx := context.Background()
+
+	assertNoStaging := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", dir, err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".whosqu-migratev1-stage-") {
+				t.Fatalf("staging directory %q created in %s", e.Name(), dir)
+			}
+		}
+	}
+
+	t.Run("empty dstHome rejected before staging", func(t *testing.T) {
+		src := legacyHome(t)
+		for _, bad := range []config.Home{"", "   "} {
+			if _, err := UpgradeHomeOpts(ctx, src, bad, HomeOptions{}); err == nil || !strings.Contains(err.Error(), "destination home is required") {
+				t.Fatalf("empty dstHome %q accepted: %v", bad, err)
+			}
+		}
+		assertNoStaging(t, string(src))
+	})
+
+	t.Run("dstHome equal to srcHome rejected even when srcHome is empty", func(t *testing.T) {
+		parent := t.TempDir()
+		emptySrc := config.Home(filepath.Join(parent, "empty-src"))
+		if err := os.MkdirAll(string(emptySrc), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := UpgradeHomeOpts(ctx, emptySrc, emptySrc, HomeOptions{AllowMissing: true}); err == nil || !strings.Contains(err.Error(), "equal to or inside source home") {
+			t.Fatalf("dstHome == srcHome accepted: %v", err)
+		}
+		assertNoStaging(t, parent)
+		assertNoStaging(t, string(emptySrc))
+	})
+
+	t.Run("dstHome nested under srcHome rejected before staging", func(t *testing.T) {
+		src := legacyHome(t)
+		nested := config.Home(filepath.Join(string(src), "sub", "v1"))
+		if _, err := UpgradeHomeOpts(ctx, src, nested, HomeOptions{}); err == nil || !strings.Contains(err.Error(), "equal to or inside source home") {
+			t.Fatalf("nested dstHome accepted: %v", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(string(src), "sub")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("parent directory inside srcHome was created before rejection: %v", statErr)
+		}
+		assertNoStaging(t, string(src))
+
+		// Symlinked alias resolving inside srcHome must also be rejected.
+		link := filepath.Join(t.TempDir(), "src-alias")
+		if err := os.Symlink(string(src), link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := UpgradeHomeOpts(ctx, src, config.Home(filepath.Join(link, "v1")), HomeOptions{}); err == nil || !strings.Contains(err.Error(), "equal to or inside source home") {
+			t.Fatalf("symlink-nested dstHome accepted: %v", err)
+		}
+		assertNoStaging(t, string(src))
+	})
+
+	t.Run("sibling dstHome sharing prefix is allowed", func(t *testing.T) {
+		src := legacyHome(t)
+		dst := config.Home(string(src) + "-v1")
+		t.Cleanup(func() { _ = os.RemoveAll(string(dst)) })
+		if _, err := UpgradeHomeOpts(ctx, src, dst, HomeOptions{}); err != nil {
+			t.Fatalf("sibling dstHome rejected: %v", err)
+		}
+	})
+}
+
+func TestMigrateV1_PendingOutboxPayloadGetsTenantIDForClaim(t *testing.T) {
+	ctx := context.Background()
+	src := legacyHome(t)
+	shopDB := filepath.Join(string(src), "agents", "shop", "agent.db")
+	execOn(t, shopDB, `
+INSERT INTO outbox (id, idempotency_key, channel, account, chat_id, payload_json, state, created_at) VALUES
+  ('legacy-1', 'k-wa', 'whatsmeow', 'main', '573000000011@s.whatsapp.net',
+   '{"IdempotencyKey":"k-wa","Channel":"whatsmeow","Account":"main","ChatID":"573000000011@s.whatsapp.net","Text":"synthetic wa"}', 'pending', 10),
+  ('legacy-2', 'k-cloud', 'cloudapi', 'main', '573000000022',
+   '{"IdempotencyKey":"k-cloud","Channel":"cloudapi","Account":"main","ChatID":"573000000022","Text":"synthetic cloud"}', 'pending', 20),
+  ('legacy-3', 'k-claimed', 'cloudapi', 'main', '573000000033',
+   '{"IdempotencyKey":"k-claimed","TenantID":"","Channel":"cloudapi","Account":"main","ChatID":"573000000033","Text":"synthetic claimed"}', 'claimed', 30),
+  ('legacy-4', 'k-foreign', 'cloudapi', 'main', '573000000044',
+   '{"IdempotencyKey":"k-foreign","TenantID":"other-tenant","Channel":"cloudapi","Account":"main","ChatID":"573000000044","Text":"foreign"}', 'pending', 40),
+  ('legacy-5', 'k-sent', 'cloudapi', 'main', '573000000055',
+   '{"IdempotencyKey":"k-sent","Channel":"cloudapi","Account":"main","ChatID":"573000000055","Text":"already sent"}', 'sent', 50);
+`)
+
+	dst := config.Home(filepath.Join(t.TempDir(), "new"))
+	if _, err := UpgradeHome(ctx, src, dst); err != nil {
+		t.Fatalf("UpgradeHome: %v", err)
+	}
+
+	db := openNew(t, filepath.Join(string(dst), "agents", "shop", "agent.db"))
+	ob, err := outbox.New(db, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ob.Recover(ctx); err != nil {
+		t.Fatalf("outbox.Recover: %v", err)
+	}
+	items, err := ob.Claim(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatalf("outbox.Claim: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("claimed %d items, want 3: %+v", len(items), items)
+	}
+	byKey := map[string]core.OutboundMessage{}
+	for _, it := range items {
+		byKey[it.Message.IdempotencyKey] = it.Message
+	}
+	for key, wantChan := range map[string]string{
+		"k-wa":      "wa-bridge",
+		"k-cloud":   "cloudapi",
+		"k-claimed": "cloudapi",
+	} {
+		msg, ok := byKey[key]
+		if !ok {
+			t.Fatalf("expected %s to be claimed, got keys %+v", key, byKey)
+		}
+		if msg.TenantID != "shop" {
+			t.Errorf("%s TenantID = %q, want shop", key, msg.TenantID)
+		}
+		if msg.Channel != wantChan {
+			t.Errorf("%s Channel = %q, want %q", key, msg.Channel, wantChan)
+		}
+	}
+
+	// Foreign-tenant payload must NOT be hijacked into shop and must be dead-lettered on Claim.
+	if n := count(t, db, "SELECT count(*) FROM outbox WHERE idempotency_key = 'k-foreign' AND state = 'dead'"); n != 1 {
+		t.Fatalf("foreign-tenant outbox row should be dead-lettered, count=%d", n)
+	}
+	// Terminal sent row remains untouched without TenantID backfill.
+	var sentPayload string
+	if err := db.QueryRow("SELECT payload_json FROM outbox WHERE idempotency_key = 'k-sent' AND state = 'sent'").Scan(&sentPayload); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(sentPayload, "TenantID") {
+		t.Fatalf("sent outbox row should not have been rewritten: %s", sentPayload)
+	}
 }

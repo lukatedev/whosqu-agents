@@ -66,15 +66,15 @@ var legacyDropped = map[string]bool{}
 // UpgradeAgentDB converts a legacy agent.db at src into a new v1 database at dst. dst must
 // not exist.
 func UpgradeAgentDB(ctx context.Context, src, dst string) (Report, error) {
-	return upgrade(ctx, src, dst, migrations.KindAgent, LegacyAgentVersion)
+	return upgrade(ctx, src, dst, migrations.KindAgent, LegacyAgentVersion, "")
 }
 
 // UpgradeEngineDB converts a legacy engine.db at src into a new v1 database at dst.
 func UpgradeEngineDB(ctx context.Context, src, dst string) (Report, error) {
-	return upgrade(ctx, src, dst, migrations.KindEngine, LegacyEngineVersion)
+	return upgrade(ctx, src, dst, migrations.KindEngine, LegacyEngineVersion, "")
 }
 
-func upgrade(ctx context.Context, src, dst string, kind migrations.Kind, legacyVersion int) (rep Report, err error) {
+func upgrade(ctx context.Context, src, dst string, kind migrations.Kind, legacyVersion int, tenant core.TenantID) (rep Report, err error) {
 	if _, statErr := os.Lstat(dst); statErr == nil {
 		return rep, fmt.Errorf("migratev1: destination %s already exists", dst)
 	} else if !errors.Is(statErr, fs.ErrNotExist) {
@@ -116,7 +116,7 @@ func upgrade(ctx context.Context, src, dst string, kind migrations.Kind, legacyV
 	if out, err = store.Open(ctx, dst, kind); err != nil {
 		return rep, err
 	}
-	return convert(ctx, out, snap, kind)
+	return convert(ctx, out, snap, kind, tenant)
 }
 
 // snapshot copies a database and its WAL (if any) into a private location.
@@ -181,7 +181,7 @@ type dbx interface {
 	QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row
 }
 
-func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind) (Report, error) {
+func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind, tenant core.TenantID) (Report, error) {
 	rep := Report{Rows: map[string]int64{}}
 	conn, err := out.Conn(ctx)
 	if err != nil {
@@ -249,8 +249,9 @@ func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind
 		return rep, fmt.Errorf("migratev1: legacy tables with no destination (would be dropped): %s", strings.Join(unmapped, ", "))
 	}
 	if kind == migrations.KindAgent {
-		// Rewrite legacy whatsmeow channel names inside non-terminal queue payloads.
-		if err := rewriteQueueChannelJSON(ctx, tx); err != nil {
+		// Rewrite legacy whatsmeow channel names and backfill missing outbox TenantID
+		// inside non-terminal queue payloads.
+		if err := rewriteQueuePayloads(ctx, tx, tenant); err != nil {
 			return rep, err
 		}
 		// Backfill conversations.principal_id for migrated direct chats.
@@ -675,10 +676,22 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 	}
 	var dstAbs string
 	if !opts.DryRun {
+		if strings.TrimSpace(string(dstHome)) == "" {
+			return reports, errors.New("migratev1: destination home is required")
+		}
 		var err error
 		dstAbs, err = filepath.Abs(string(dstHome))
 		if err != nil {
 			return reports, fmt.Errorf("migratev1: resolve destination home: %w", err)
+		}
+		if strings.TrimSpace(string(srcHome)) != "" {
+			srcAbs, err := filepath.Abs(string(srcHome))
+			if err != nil {
+				return reports, fmt.Errorf("migratev1: resolve source home: %w", err)
+			}
+			if pathEqualOrUnder(srcAbs, dstAbs) || pathEqualOrUnder(resolveExistingPrefix(srcAbs), resolveExistingPrefix(dstAbs)) {
+				return reports, fmt.Errorf("migratev1: destination home %s must not be equal to or inside source home %s", dstHome, srcHome)
+			}
 		}
 		if info, err := os.Lstat(dstAbs); err == nil {
 			if !info.IsDir() {
@@ -790,7 +803,7 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 			reports[string(id)] = Report{Skipped: skipped}
 			continue
 		}
-		rep, err := UpgradeAgentDB(ctx, filepath.Join(srcDir, "agent.db"), filepath.Join(dstDir, "agent.db"))
+		rep, err := upgrade(ctx, filepath.Join(srcDir, "agent.db"), filepath.Join(dstDir, "agent.db"), migrations.KindAgent, LegacyAgentVersion, id)
 		rep.Skipped = append(skipped, rep.Skipped...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s: %w", id, err))
@@ -824,6 +837,35 @@ func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts Hom
 		}
 	}
 	return reports, nil
+}
+
+func pathEqualOrUnder(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func resolveExistingPrefix(abs string) string {
+	cur := abs
+	var tail []string
+	for {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, real)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func sortedTenantKeys[V any](m map[core.TenantID]V) []core.TenantID {
@@ -1105,9 +1147,11 @@ func copyTree(src, dst string, dryRun bool) ([]string, error) {
 	return skipped, err
 }
 
-// rewriteQueueChannelJSON rewrites legacy "whatsmeow" channel references inside
-// non-terminal inbox and outbox payload_json blobs so pending sends deliver on wa-bridge.
-func rewriteQueueChannelJSON(ctx context.Context, conn dbx) error {
+// rewriteQueuePayloads rewrites legacy "whatsmeow" channel references inside
+// non-terminal inbox and outbox payload_json blobs so pending sends deliver on wa-bridge,
+// and backfills missing TenantID on non-terminal outbox payloads so outbox.Claim does not
+// dead-letter in-flight legacy rows.
+func rewriteQueuePayloads(ctx context.Context, conn dbx, tenant core.TenantID) error {
 	for _, tbl := range []string{"inbox", "outbox"} {
 		rows, err := conn.QueryContext(ctx, fmt.Sprintf("SELECT id, payload_json FROM %s WHERE state IN ('pending', 'claimed')", tbl))
 		if err != nil {
@@ -1141,6 +1185,9 @@ func rewriteQueueChannelJSON(ctx context.Context, conn dbx) error {
 					changed = true
 				}
 			}
+			if tbl == "outbox" && tenant != "" && setMissingTenantID(doc, tenant) {
+				changed = true
+			}
 			if !changed {
 				continue
 			}
@@ -1154,6 +1201,29 @@ func rewriteQueueChannelJSON(ctx context.Context, conn dbx) error {
 		}
 	}
 	return nil
+}
+
+func setMissingTenantID(doc map[string]any, tenant core.TenantID) bool {
+	hasTenant := false
+	for k, v := range doc {
+		if !strings.EqualFold(k, "TenantID") {
+			continue
+		}
+		if v == nil {
+			delete(doc, k)
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			delete(doc, k)
+			continue
+		}
+		hasTenant = true
+	}
+	if hasTenant {
+		return false
+	}
+	doc["TenantID"] = string(tenant)
+	return true
 }
 
 // backfillConversationPrincipals populates conversations.principal_id (new in v1) for
