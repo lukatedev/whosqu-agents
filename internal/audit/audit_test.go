@@ -259,3 +259,48 @@ func TestAudit_RechainLegacyRows(t *testing.T) {
 		t.Fatalf("after rechain: %d %v", n, err)
 	}
 }
+
+func TestAudit_ZeroLengthSaltIsReplacedAndStable(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t, migrations.KindAgent)
+	if _, err := db.Exec("INSERT INTO contacts (id, created_at, audit_hmac_salt) VALUES ('c1', 1, x'')"); err != nil {
+		t.Fatal(err)
+	}
+	l, err := New(db, "a", literal("zzz-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := l.Record(ctx, Event{Identity: identity("a", "c1"), Stage: "s", Decision: core.Allow}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	if err := db.QueryRow("SELECT length(audit_hmac_salt) FROM contacts WHERE id = 'c1'").Scan(&n); err != nil || n == 0 {
+		t.Fatalf("salt not stored: %d %v", n, err)
+	}
+	var distinct int
+	if err := db.QueryRow("SELECT COUNT(DISTINCT principal_hmac) FROM audit_log").Scan(&distinct); err != nil || distinct != 1 {
+		t.Fatalf("principal hmac not stable: %d %v", distinct, err)
+	}
+}
+
+func TestAudit_RechainTxIsAtomicWithCaller(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t, migrations.KindAgent)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec("INSERT INTO audit_log (at, profile_id, stage, decision, prev_hash, row_hash) VALUES (1, 'p', 's', 'allow', '', '')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RechainAgentLogTx(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	tx.Rollback()
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM audit_log").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("rollback left rows: %d %v", n, err)
+	}
+}

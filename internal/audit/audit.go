@@ -124,8 +124,22 @@ func (l *Log) principal(ctx context.Context, tx *sql.Tx, p string) (string, stri
 		if _, err := rand.Read(salt); err != nil {
 			return "", "", err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE contacts SET audit_hmac_salt = ? WHERE id = ? AND audit_hmac_salt IS NULL", salt, p); err != nil {
+		res, err := tx.ExecContext(ctx, "UPDATE contacts SET audit_hmac_salt = ? WHERE id = ? AND (audit_hmac_salt IS NULL OR length(audit_hmac_salt) = 0)", salt, p)
+		if err != nil {
 			return "", "", err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return "", "", err
+		}
+		if n != 1 {
+			// Someone else stored a salt first (or the contact vanished): use the stored one.
+			if err := tx.QueryRowContext(ctx, "SELECT audit_hmac_salt FROM contacts WHERE id = ?", p).Scan(&salt); err != nil {
+				return "", "", fmt.Errorf("audit: re-read salt: %w", err)
+			}
+			if len(salt) == 0 {
+				return "", "", errors.New("audit: contact has no usable HMAC salt")
+			}
 		}
 	}
 	m := hmac.New(sha256.New, salt)

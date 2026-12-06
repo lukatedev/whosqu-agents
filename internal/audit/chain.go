@@ -10,6 +10,11 @@ import (
 	"strings"
 )
 
+// The chain is an unkeyed SHA-256 chain: it detects modification and deletion in the middle of
+// the table, but not truncation of the tail nor a full rewrite by someone who can write the
+// database file. Detecting those needs a keyed MAC or an externally stored head checkpoint;
+// that is deferred (tracked as a follow-up) because it needs a per-tenant key from secrets.
+
 // ErrChainBroken means the hash chain of an audit table does not verify.
 var ErrChainBroken = errors.New("audit: hash chain broken")
 
@@ -140,6 +145,14 @@ func (t table) rechain(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := t.rechainTx(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// rechainTx does the work of rechain inside a caller-owned transaction.
+func (t table) rechainTx(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, "SELECT id, "+t.quoted()+" FROM "+t.name+" ORDER BY id")
 	if err != nil {
 		return err
@@ -172,11 +185,15 @@ func (t table) rechain(ctx context.Context, db *sql.DB) error {
 		}
 		prev = h
 	}
-	return tx.Commit()
+	return nil
 }
 
 // RechainAgentLog re-links every audit_log row of an agent database.
 func RechainAgentLog(ctx context.Context, db *sql.DB) error { return agentTable.rechain(ctx, db) }
+
+// RechainAgentLogTx is RechainAgentLog inside a caller-owned transaction, so a migration can
+// copy and re-link atomically.
+func RechainAgentLogTx(ctx context.Context, tx *sql.Tx) error { return agentTable.rechainTx(ctx, tx) }
 
 // RechainAdminLog re-links every admin_audit row of an engine database.
 func RechainAdminLog(ctx context.Context, db *sql.DB) error { return adminTable.rechain(ctx, db) }
