@@ -75,7 +75,17 @@ func runParser(ctx context.Context, executable string, args []string, input, wor
 	if err != nil {
 		return nil, err
 	}
-	return cmd.Output()
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+		tail := bytes.TrimSpace(exit.Stderr)
+		if len(tail) > 500 {
+			tail = tail[:500]
+		}
+		err = fmt.Errorf("%w: %s", err, tail)
+	}
+	return out, err
 }
 
 // Inspect probes a local operator file in a network-isolated sandbox.
@@ -245,11 +255,20 @@ func prepare(ctx context.Context, path, workDir string, run parserRunner) (Prepa
 	}
 	info, err := inspect(ctx, input, run)
 	if err != nil {
-		return Prepared{}, errors.Join(ErrUnsupported, err)
+		// Only a file ffprobe refused is "unsupported"; a missing sandbox, a missing
+		// binary or a cancelled context is an environment fault the caller must see.
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return Prepared{}, errors.Join(ErrUnsupported, err)
+		}
+		return Prepared{}, err
 	}
 	plan, err := Decide(info, size)
 	if err != nil {
 		return Prepared{}, err
+	}
+	if !(info.Duration > 0) || math.IsInf(info.Duration, 0) {
+		return Prepared{}, errors.New("ownermedia: the file has no readable duration")
 	}
 	prep := Prepared{Path: path, MIME: plan.MIME,
 		Seconds: clampUint32(math.Round(info.Duration)),

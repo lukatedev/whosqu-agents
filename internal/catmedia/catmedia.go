@@ -7,9 +7,11 @@ package catmedia
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -393,7 +395,7 @@ func Add(home storage.Home, id core.Identity, quota storage.Quota, product, sour
 		return Item{}, err
 	}
 	defer tenant.Close()
-	lock, err := storage.LockWrites(tenant)
+	lock, err := storage.LockWrites(context.Background(), tenant)
 	if err != nil {
 		return Item{}, err
 	}
@@ -457,7 +459,7 @@ func Remove(home storage.Home, id core.Identity, itemID string) error {
 		return err
 	}
 	defer tenant.Close()
-	lock, err := storage.LockWrites(tenant)
+	lock, err := storage.LockWrites(context.Background(), tenant)
 	if err != nil {
 		return err
 	}
@@ -488,8 +490,11 @@ func Remove(home storage.Home, id core.Identity, itemID string) error {
 		return err
 	}
 	if item.File != "" && !slices.ContainsFunc(library.items, func(other Item) bool { return other.File == item.File }) {
+		// The index no longer lists the item, so a retry would get ErrNotFound and the
+		// file would stay forever: report success and make the leftover visible.
 		if err := root.Remove(item.File); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			slog.Warn("catmedia: the item was removed from the index but its file could not be deleted",
+				"tenant", id.Tenant, "item", itemID, "file", item.File, "err", err)
 		}
 	}
 	return nil

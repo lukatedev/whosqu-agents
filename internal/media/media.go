@@ -11,18 +11,23 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/lukatedev/whosqu-agents/internal/media/storage"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 )
+
+// downloadTimeout bounds the fetch and read of one attachment.
+var downloadTimeout = 60 * time.Second
 
 const (
 	maxPerMessage    = 10
@@ -58,9 +63,19 @@ type Config struct {
 	// TranscriptionModel returns a preferred model for a channel account.
 	TranscriptionModel func(channel, account string) string
 	Quota              storage.Quota
+	// Log receives the causes of refused attachments and disabled transcription.
+	// Nil means slog.Default().
+	Log *slog.Logger
 }
 
 type Processor struct{ cfg Config }
+
+func (p *Processor) log() *slog.Logger {
+	if p.cfg.Log != nil {
+		return p.cfg.Log
+	}
+	return slog.Default()
+}
 
 func New(cfg Config) (*Processor, error) {
 	if cfg.Home == nil || !core.ValidTenantID(cfg.Tenant) || cfg.Fetch == nil {
@@ -112,6 +127,7 @@ func (p *Processor) Prepare(ctx context.Context, id core.Identity, msg core.Inbo
 		saved, err := p.save(ctx, id, tenant, dir, msg, att)
 		var refused *storage.QuotaError
 		if errors.As(err, &refused) || errors.Is(err, ErrTooLarge) || errors.Is(err, ErrUnavailable) {
+			p.log().Warn("media: attachment was not stored", "tenant", id.Tenant, "channel", msg.Channel, "attachment", i+1, "err", err)
 			note("attachment %d was received but could not be stored", i+1)
 			continue
 		}
@@ -165,14 +181,28 @@ func (p *Processor) save(ctx context.Context, id core.Identity, tenant, dir *os.
 	if att.Size > maxAttachment {
 		return core.Attachment{}, ErrTooLarge
 	}
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
+	defer cancel()
+	// A slow or stalled channel server makes the attachment unavailable; it does
+	// not fail the whole message. A cancelled caller still fails it.
+	fetchFailed := func(err error) error {
+		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: download timed out: %w", ErrUnavailable, err)
+		}
+		return fmt.Errorf("media: fetch: %w", err)
+	}
 	r, err := p.cfg.Fetch(ctx, msg, att)
 	if err != nil {
-		return core.Attachment{}, fmt.Errorf("media: fetch: %w", err)
+		return core.Attachment{}, fetchFailed(err)
 	}
 	defer r.Close()
+	// Closing the body when the deadline passes unblocks a stalled read.
+	stop := context.AfterFunc(ctx, func() { r.Close() })
+	defer stop()
 	data, err := io.ReadAll(io.LimitReader(r, maxAttachment+1))
 	if err != nil {
-		return core.Attachment{}, fmt.Errorf("media: fetch: %w", err)
+		return core.Attachment{}, fetchFailed(err)
 	}
 	if len(data) > maxAttachment {
 		return core.Attachment{}, ErrTooLarge
@@ -187,14 +217,14 @@ func (p *Processor) save(ctx context.Context, id core.Identity, tenant, dir *os.
 	}
 	sum := sha256.Sum256(data)
 	name := hex.EncodeToString(sum[:]) + ext
-	if err := p.store(id, tenant, dir, name, data, true); err != nil {
+	if err := p.store(ctx, id, tenant, dir, name, data, true); err != nil {
 		return core.Attachment{}, err
 	}
 	return core.Attachment{Path: path.Join(ContactDir(id.Principal), name), Name: name, MIME: kind, Size: int64(len(data))}, nil
 }
 
-func (p *Processor) store(id core.Identity, tenant, dir *os.Root, name string, data []byte, reuse bool) error {
-	lock, err := storage.LockWrites(tenant)
+func (p *Processor) store(ctx context.Context, id core.Identity, tenant, dir *os.Root, name string, data []byte, reuse bool) error {
+	lock, err := storage.LockWrites(ctx, tenant)
 	if err != nil {
 		return err
 	}
@@ -262,10 +292,18 @@ func (p *Processor) transcript(ctx context.Context, tenant, dir *os.Root, id cor
 	})
 	if err != nil {
 		var provider *ext.ProviderError
-		if ctx.Err() == nil && (errors.Is(err, core.ErrPermissionDenied) || (errors.As(err, &provider) && !provider.Retryable)) {
-			return "", nil
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("media: transcription: %w", err)
 		}
-		return "", fmt.Errorf("media: transcription: %w", err)
+		// A refused or failing transcription degrades to the stored attachment, so
+		// one voice note never fails the whole inbound message. The cause is logged.
+		class := "transient"
+		if errors.Is(err, core.ErrPermissionDenied) || (errors.As(err, &provider) && !provider.Retryable) {
+			class = "permanent"
+		}
+		p.log().Warn("media: transcription unavailable, passing the voice note as an attachment",
+			"tenant", id.Tenant, "class", class, "err", err)
+		return "", nil
 	}
 	var b strings.Builder
 	for _, part := range resp.Message.Parts {
@@ -279,7 +317,7 @@ func (p *Processor) transcript(ctx context.Context, tenant, dir *os.Root, id cor
 	if text == "" {
 		return "", nil
 	}
-	if err := p.store(id, tenant, dir, cache, []byte(text), false); err != nil {
+	if err := p.store(ctx, id, tenant, dir, cache, []byte(text), false); err != nil {
 		var refused *storage.QuotaError
 		if !errors.As(err, &refused) {
 			return "", err

@@ -2,6 +2,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -10,9 +11,19 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
+
+// LockTimeout bounds the wait for the media write lock.
+const (
+	LockTimeout = 30 * time.Second
+	lockPoll    = 20 * time.Millisecond
+)
+
+// ErrLockTimeout means the media write lock stayed busy.
+var ErrLockTimeout = errors.New("storage: the media write lock is busy")
 
 // Home is implemented by config.Home.
 type Home interface {
@@ -116,16 +127,31 @@ func WriteAtomic(root *os.Root, name string, data []byte) error {
 
 // LockWrites serializes tenant media quota checks, their writes and catalog
 // index updates. Closing the returned file releases the lock.
-func LockWrites(tenant *os.Root) (*os.File, error) {
+// It gives up with ErrLockTimeout when ctx ends first (or after LockTimeout when
+// ctx has no earlier deadline), so a stalled writer cannot block everyone.
+func LockWrites(ctx context.Context, tenant *os.Root) (*os.File, error) {
+	ctx, cancel := context.WithTimeout(ctx, LockTimeout)
+	defer cancel()
 	f, err := OpenRegular(tenant, ".media-lock", os.O_RDWR|os.O_CREATE)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		return nil, err
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: %w", ErrLockTimeout, ctx.Err())
+		case <-time.After(lockPoll):
+		}
 	}
-	return f, nil
 }
 
 // CheckQuota counts existing tenant media before reserving the observed size
