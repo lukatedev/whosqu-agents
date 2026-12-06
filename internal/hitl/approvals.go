@@ -26,7 +26,10 @@ const MaxTTL = 5 * time.Minute
 // OwnerTTL is the lifetime of an owner execution-tool approval.
 const OwnerTTL = 10 * time.Minute
 
-const maxSummaryBytes = 240
+// maxSummaryBytes bounds the args shown to an approver. A longer summary is cut
+// with an explicit marker carrying the total size and the args hash prefix, so
+// truncation is never silent and the approver can tell the view is partial.
+const maxSummaryBytes = 2000
 
 var (
 	ErrNotFound    = errors.New("hitl: approval not found")
@@ -118,7 +121,7 @@ func New(cfg Config) (*DB, error) {
 	}, nil
 }
 
-func (d *DB) redactSummary(raw string) string {
+func (d *DB) redactSummary(raw, argsHash string) string {
 	s := raw
 	if d.redact != nil {
 		s = d.redact(s)
@@ -131,7 +134,8 @@ func (d *DB) redactSummary(raw string) string {
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
 			cut--
 		}
-		s = s[:cut] + "..."
+		total := len(s)
+		s = fmt.Sprintf("%s... [TRUNCATED: showing %d of %d bytes; args sha256:%.12s]", s[:cut], cut, total, argsHash)
 	}
 	return s
 }
@@ -204,7 +208,7 @@ func (d *DB) Create(ctx context.Context, r Request) (Approval, error) {
 	if summarySource == "" {
 		summarySource = args
 	}
-	summary := d.redactSummary(summarySource)
+	summary := d.redactSummary(summarySource, hash)
 
 	now := d.now()
 	if _, err := d.db.ExecContext(ctx, `INSERT INTO approvals

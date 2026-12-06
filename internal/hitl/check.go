@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -17,6 +18,7 @@ import (
 func (d *DB) Check(ctx context.Context, r Request) (core.Decision, string, core.ApprovalReceipt, error) {
 	a, err := d.Create(ctx, r)
 	if errors.Is(err, ErrMismatch) {
+		slog.Warn("hitl: approval origin or args mismatch; denying", "turn", r.Identity.Turn, "call", r.Call.ID)
 		return core.Deny, "", core.ApprovalReceipt{}, nil
 	}
 	if err != nil {
@@ -62,7 +64,15 @@ func (d *DB) Require(ctx context.Context, inv core.Invocation, summaryRedacted s
 	}
 	toolName := existingTool
 	if toolName == "" {
+		// ext.ApprovalGate carries no tool name. Without a row created by the
+		// loop, the name is only trusted when the summary starts with an explicit
+		// "tool_name:" identifier; anything else fails closed. Known gap until the
+		// contract carries the tool name: a tool controls its own summary prefix.
 		toolName = inferToolName(summaryRedacted)
+		if toolName == "" {
+			slog.Warn("hitl: require without a tool row or explicit tool name; denying")
+			return core.ApprovalReceipt{}, core.ErrPermissionDenied
+		}
 	}
 	call := core.ToolCall{ID: inv.CallID, Name: toolName, Args: inv.Args}
 	decision, _, receipt, err := d.Check(ctx, Request{
@@ -83,21 +93,19 @@ func (d *DB) Require(ctx context.Context, inv core.Invocation, summaryRedacted s
 	}
 }
 
+// inferToolName returns the identifier before the first ':' of the summary, or
+// "" when the summary has no well-formed "tool_name:" prefix.
 func inferToolName(summary string) string {
-	s := strings.TrimSpace(summary)
-	if s == "" {
-		return "tool"
+	name, _, ok := strings.Cut(strings.TrimSpace(summary), ":")
+	if !ok || name == "" || len(name) > 64 {
+		return ""
 	}
-	if name, _, ok := strings.Cut(s, ":"); ok {
-		name = strings.TrimSpace(name)
-		if name != "" && !strings.ContainsAny(name, " \t\n") {
-			return name
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return ""
 		}
 	}
-	if fields := strings.Fields(s); len(fields) > 0 && len(fields[0]) <= 64 {
-		return fields[0]
-	}
-	return "tool"
+	return name
 }
 
 // Pending returns the approvals that can still be decided, oldest first.
