@@ -74,7 +74,7 @@ func TestFakeApprovalGate_FailClosedAndSealsReceipt(t *testing.T) {
 	if !receipt.Valid() {
 		t.Fatalf("returned receipt must be Valid()")
 	}
-	msg := core.SealApproved(core.OutboundMessage{TenantID: "tenant-a", Text: "ok"}, receipt)
+	msg := core.SealApproved(core.OutboundMessage{TenantID: "tenant-a", Text: "ok"}, receipt, receipt.CallID(), receipt.ArgsHash())
 	if !msg.IsApproved() {
 		t.Fatalf("SealApproved with fake receipt must approve message")
 	}

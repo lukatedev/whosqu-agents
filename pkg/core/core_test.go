@@ -118,6 +118,7 @@ func TestCoreIdentity_ClampsTrustToProfileKind(t *testing.T) {
 		{"tenant mismatch", "tenant-a", core.Profile{ID: "p1", TenantID: "tenant-b"}, "u1", core.OriginDirect},
 		{"empty profile id", "tenant-a", core.Profile{ID: "", TenantID: "tenant-a"}, "u1", core.OriginDirect},
 		{"empty principal", "tenant-a", core.Profile{ID: "p1", TenantID: "tenant-a"}, "", core.OriginDirect},
+		{"empty origin", "tenant-a", core.Profile{ID: "p1", TenantID: "tenant-a"}, "u1", core.TurnOrigin("")},
 		{"invalid origin", "tenant-a", core.Profile{ID: "p1", TenantID: "tenant-a"}, "u1", core.TurnOrigin("bogus")},
 	}
 	for _, tc := range badCases {
@@ -210,26 +211,19 @@ func TestOutbound_CannotSetApprovedWithoutReceipt(t *testing.T) {
 	}
 
 	// Zero ApprovalReceipt cannot approve.
-	if sealed := core.SealApproved(msg, core.ApprovalReceipt{}); sealed.IsApproved() {
+	if sealed := core.SealApproved(msg, core.ApprovalReceipt{}, "call-1", "h"); sealed.IsApproved() {
 		t.Fatalf("zero ApprovalReceipt must not approve OutboundMessage")
 	}
 
-	// Unsealed forged struct literal with all exported fields filled cannot approve.
-	forged := core.ApprovalReceipt{
-		ApprovalID: "apr-1",
-		Tenant:     "tenant-a",
-		Profile:    "owner",
-		Principal:  "owner-1",
-		Turn:       "turn-1",
-		CallID:     "call-1",
-		ArgsHash:   "deadbeef",
-		Approver:   "owner-1",
-		ApprovedAt: time.Now().UTC(),
+	// A receipt forged through JSON cannot approve: its fields are unexported.
+	var forged core.ApprovalReceipt
+	if err := json.Unmarshal([]byte(`{"ApprovalID":"apr-1","Tenant":"tenant-a","Profile":"owner","Principal":"owner-1","Turn":"turn-1","CallID":"call-1","ArgsHash":"deadbeef","Approver":"owner-1"}`), &forged); err != nil {
+		t.Fatalf("unmarshal forged receipt: %v", err)
 	}
 	if forged.Valid() {
-		t.Fatalf("forged unsealed ApprovalReceipt must not report Valid()")
+		t.Fatalf("forged ApprovalReceipt must not report Valid()")
 	}
-	if sealed := core.SealApproved(msg, forged); sealed.IsApproved() {
+	if sealed := core.SealApproved(msg, forged, "call-1", "deadbeef"); sealed.IsApproved() {
 		t.Fatalf("forged ApprovalReceipt must not approve OutboundMessage")
 	}
 
@@ -243,7 +237,7 @@ func TestOutbound_CannotSetApprovedWithoutReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewApprovalReceipt tenant-b: %v", err)
 	}
-	if sealed := core.SealApproved(msg, receiptB); sealed.IsApproved() {
+	if sealed := core.SealApproved(msg, receiptB, "call-b", "hash-b"); sealed.IsApproved() {
 		t.Fatalf("foreign tenant receipt must not approve OutboundMessage")
 	}
 
@@ -257,13 +251,13 @@ func TestOutbound_CannotSetApprovedWithoutReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewApprovalReceipt tenant-a: %v", err)
 	}
-	approved := core.SealApproved(msg, receiptA)
+	approved := core.SealApproved(msg, receiptA, "call-a", "hash-a")
 	if !approved.IsApproved() {
 		t.Fatalf("valid matching ApprovalReceipt must approve OutboundMessage")
 	}
 
 	// Re-sealing an already approved message with an invalid receipt must fail closed back to false.
-	if revoked := core.SealApproved(approved, core.ApprovalReceipt{}); revoked.IsApproved() {
+	if revoked := core.SealApproved(approved, core.ApprovalReceipt{}, "call-a", "hash-a"); revoked.IsApproved() {
 		t.Fatalf("SealApproved with invalid receipt must clear approved flag")
 	}
 }
