@@ -209,6 +209,18 @@ func TestConvertAgentConfig_RejectsUnknownAndUnconvertible(t *testing.T) {
 	}
 }
 
+func TestConvertAgentConfig_BuiltinProviderNamesNeedNoFormat(t *testing.T) {
+	y := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\nproviders:\n  opencode-go: {secret: OPENCODE_KEY}\n"
+	res, err := convertAgentConfig("s", []byte(y), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := engine.ParseRuntime(res.runtimeYAML)
+	if err != nil || rt.Providers["opencode-go"].Kind != "opencode-go" || rt.Providers["opencode-go"].SecretRef != "OPENCODE_KEY" {
+		t.Fatalf("%+v %v", rt.Providers, err)
+	}
+}
+
 func TestConvertAgentConfig_CustomerKeyRefsMustNotCollide(t *testing.T) {
 	base := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\n"
 	if _, err := convertAgentConfig("s", []byte(base), []string{"my-provider", "my_provider"}); err == nil {
