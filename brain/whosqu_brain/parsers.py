@@ -67,16 +67,12 @@ def _office(data, suffix):
         if suffix == ".docx":
             roots = [_xml(archive, "word/document.xml")]
         elif suffix == ".pptx":
-            slides = [
-                name for name in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)
-            ]
+            slides = [name for name in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)]
             slides.sort(key=lambda name: int(re.search(r"(\d+)\.xml$", name)[1]))
             roots = (_xml(archive, name) for name in slides)
         else:
             return _spreadsheet(archive, names)
-        return "\n".join(
-            _text(el) for root in roots for el in root.iter() if _name(el) == "p"
-        )
+        return "\n".join(_text(el) for root in roots for el in root.iter() if _name(el) == "p")
 
 
 def _spreadsheet(archive, names):
@@ -113,14 +109,36 @@ def _spreadsheet(archive, names):
     return output.getvalue()
 
 
+MAX_PDF_PAGES = 2000
+
+
+def _pdf(data):
+    try:
+        import pypdf
+    except ImportError as exc:
+        raise ValueError("parser dependency not installed") from exc
+    reader = pypdf.PdfReader(io.BytesIO(data))
+    if reader.is_encrypted:
+        raise ValueError("encrypted PDF")
+    if len(reader.pages) > MAX_PDF_PAGES:
+        raise TooLarge("PDF has too many pages")
+    output, size = [], 0
+    for page in reader.pages:
+        text = page.extract_text() or ""
+        size += len(text.encode("utf-8")) + 2
+        if size > MAX_BYTES:
+            raise TooLarge("PDF text exceeds 10 MiB")
+        output.append(text)
+    return "\n\n".join(output)
+
+
 def parse(data: bytes, filename: str, mime: str = "") -> dict:
     check_size(data)
     path = PurePath(filename)
     suffix = path.suffix.lower()
     if suffix == ".pdf" or mime == "application/pdf":
-        # TODO: add PDF support once a parser dependency is approved.
-        raise ValueError("parser dependency not installed")
-    if suffix in (".docx", ".xlsx", ".pptx"):
+        text = _pdf(data)
+    elif suffix in (".docx", ".xlsx", ".pptx"):
         text = _office(data, suffix)
     elif suffix in (".txt", ".md", ".markdown", ".csv", ".json", ".html", ".htm"):
         text = data.decode("utf-8-sig")

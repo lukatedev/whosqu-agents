@@ -39,7 +39,7 @@ def chunk(markdown: str, strategy: str = "heading", max_tokens: int = 512) -> li
                 current += prefix + raw[start:]
                 break
             # Slice only the next chunk, without re-encoding the whole remainder.
-            part = raw[start:start + max(room, 0)].decode("utf-8", errors="ignore")
+            part = raw[start : start + max(room, 0)].decode("utf-8", errors="ignore")
             if not part:
                 if current:
                     emit()

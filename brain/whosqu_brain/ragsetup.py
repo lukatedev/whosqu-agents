@@ -41,8 +41,12 @@ def setup(token: str, markdown: str, max_tokens: int = 512) -> dict:
         raise ValueError("invalid chunk limit")
     chunks = chunk.chunk(markdown, strategy, min(limit, max_tokens))
     metadata = config.get("metadata", {})
-    if not isinstance(metadata, dict) or len(metadata) > 8 or any(
-        not isinstance(k, str) or len(k) > 64 or not isinstance(v, str) or len(v) > 128 for k, v in metadata.items()
+    if (
+        not isinstance(metadata, dict)
+        or len(metadata) > 8
+        or any(
+            not isinstance(k, str) or len(k) > 64 or not isinstance(v, str) or len(v) > 128 for k, v in metadata.items()
+        )
     ):
         raise ValueError("invalid metadata")
     for item in chunks:
@@ -63,13 +67,13 @@ def setup(token: str, markdown: str, max_tokens: int = 512) -> dict:
     for case in cases:
         ordinal = case.get("expected_ordinal")
         if (
-            not isinstance(case.get("question"), str) or not case["question"].strip() or len(case["question"]) > 512
+            not isinstance(case.get("question"), str)
+            or not case["question"].strip()
+            or len(case["question"]) > 512
             or type(ordinal) is not int
             or ordinal not in ordinals
         ):
             raise ValueError("invalid case")
-    if not any(c["expected_ordinal"] == -1 for c in cases) or not any(
-        c["expected_ordinal"] >= 0 for c in cases
-    ):
+    if not any(c["expected_ordinal"] == -1 for c in cases) or not any(c["expected_ordinal"] >= 0 for c in cases):
         raise ValueError("both case types required")
     return {"strategy": strategy, "chunks": chunks, "cases": cases}

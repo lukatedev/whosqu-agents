@@ -41,9 +41,15 @@ def test_parse_chunk_unified_10mib_limit(contract, monkeypatch):
     request = {"path": "boundary.txt", "data": base64.b64encode(text.encode()).decode()}
     parsed = server.dispatch("/v1/parse", request, None)
     assert parsed["markdown"] == text
-    chunks = server.dispatch("/v1/chunk", {
-        "markdown": parsed["markdown"], "strategy": "paragraph", "max_tokens": 2048,
-    }, None)
+    chunks = server.dispatch(
+        "/v1/chunk",
+        {
+            "markdown": parsed["markdown"],
+            "strategy": "paragraph",
+            "max_tokens": 2048,
+        },
+        None,
+    )
     assert "".join(c["text"] for c in chunks["chunks"]) == text
 
     oversized = text + "a"
@@ -61,30 +67,44 @@ def test_parse_chunk_unified_10mib_limit(contract, monkeypatch):
 
 def test_parser_routes_fail_closed(monkeypatch, contract):
     monkeypatch.setattr(sandbox.shutil, "which", lambda *_args, **_kw: None)
-    monkeypatch.setattr(sandbox.subprocess, "run", lambda *_args, **_kw: pytest.fail("worker started without bubblewrap"))
+    monkeypatch.setattr(
+        sandbox.subprocess, "run", lambda *_args, **_kw: pytest.fail("worker started without bubblewrap")
+    )
     for route in ("/v1/parse", "/v1/chat-import"):
         with pytest.raises(sandbox.Unavailable):
             server.dispatch(route, contract["parse"]["request"], None)
     request = dict(contract["parse"]["request"], path="sample.pdf")
+    # PDFs also go through the sandbox: without bubblewrap they fail closed too.
+    with pytest.raises(sandbox.Unavailable):
+        server.dispatch("/v1/parse", request, None)
+    # Without the pypdf package the route refuses before starting any worker.
+    monkeypatch.setattr(sandbox, "pypdf_directory", lambda: None)
     with pytest.raises(ValueError, match="parser dependency not installed"):
         server.dispatch("/v1/parse", request, None)
 
 
 def test_eval_counts_empty_go_results_as_misses():
-    result = server.dispatch("/v1/eval", {
-        "cases": [
-            {"question": "Find the locker", "expected_ordinal": 1},
-            {"question": "Unsupported question", "expected_ordinal": -1},
-        ],
-        "results": [None, None],
-    }, None)
+    result = server.dispatch(
+        "/v1/eval",
+        {
+            "cases": [
+                {"question": "Find the locker", "expected_ordinal": 1},
+                {"question": "Unsupported question", "expected_ordinal": -1},
+            ],
+            "results": [None, None],
+        },
+        None,
+    )
     assert result == {"recall": 0, "rejection": 1, "passed": False, "status": "draft"}
 
 
-@pytest.mark.parametrize("invalid_fields", [
-    {"title": ["invalid"], "tags": [{"invalid": True}]},
-    {"content": "\ud800"},
-])
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {"title": ["invalid"], "tags": [{"invalid": True}]},
+        {"content": "\ud800"},
+    ],
+)
 def test_extract_drops_single_bad_op(contract, monkeypatch, invalid_fields):
     example = contract["extract"]
     valid = dict(example["response"]["ops"][0], scope="public", provenance="system")

@@ -5,13 +5,13 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 from .gateway import UnixConnection
 from .limits import MAX_BYTES, check_size
@@ -39,7 +39,16 @@ class LocalEmbeddings:
         self.models = models
         self.lock = threading.RLock()
         self.process = self.directory = self.path = self.model = None
+        self.last_use = time.monotonic()
         atexit.register(self.close)
+
+    def reap_idle(self, timeout):
+        """Stop the llama-server child when it has been unused for `timeout` seconds."""
+        with self.lock:
+            if self.process is not None and time.monotonic() - self.last_use >= timeout:
+                self.close()
+                return True
+        return False
 
     def close(self):
         with self.lock:
@@ -85,15 +94,37 @@ class LocalEmbeddings:
             self.path = os.path.join(self.directory.name, "llama.sock")
             launcher = Path(__file__).with_name("llama_exec.py")
             command = [
-                sys.executable, "-I", "-B", str(launcher), self.binary,
-                "-m", f"/proc/self/fd/{source.fileno()}", "--embedding",
-                "--host", self.path, "--offline", "--no-ui", "-c", "2048",
-                "-b", "2048", "-ub", "2048", "-np", "1", "--cache-ram", "0",
+                sys.executable,
+                "-I",
+                "-B",
+                str(launcher),
+                self.binary,
+                "-m",
+                f"/proc/self/fd/{source.fileno()}",
+                "--embedding",
+                "--host",
+                self.path,
+                "--offline",
+                "--no-ui",
+                "-c",
+                "2048",
+                "-b",
+                "2048",
+                "-ub",
+                "2048",
+                "-np",
+                "1",
+                "--cache-ram",
+                "0",
             ]
             try:
                 self.process = subprocess.Popen(
-                    command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, pass_fds=(source.fileno(),), env={"LANG": "C.UTF-8"},
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    pass_fds=(source.fileno(),),
+                    env={"LANG": "C.UTF-8"},
                 )
             except OSError:
                 self.close()
@@ -112,8 +143,10 @@ class LocalEmbeddings:
     def embed(self, model, query, texts):
         name = model.removeprefix("local/")
         if (
-            name not in self.models or type(query) is not bool
-            or not isinstance(texts, list) or not 1 <= len(texts) <= 32
+            name not in self.models
+            or type(query) is not bool
+            or not isinstance(texts, list)
+            or not 1 <= len(texts) <= 32
             or any(not isinstance(t, str) for t in texts)
         ):
             raise ValueError("invalid embedding request")
@@ -133,7 +166,10 @@ class LocalEmbeddings:
             inputs = [prefix + t for t in texts]
         with self.lock:
             self._start(name)
-            result = self._http("POST", "/v1/embeddings", json.dumps({"input": inputs}))
+            try:
+                result = self._http("POST", "/v1/embeddings", json.dumps({"input": inputs}))
+            finally:
+                self.last_use = time.monotonic()
         rows = sorted(result["data"], key=lambda row: row["index"])
         if [row["index"] for row in rows] != list(range(len(texts))):
             raise BackendUnavailable("invalid embedding indices")
@@ -141,7 +177,11 @@ class LocalEmbeddings:
         dim = len(vectors[0])
         normal = []
         for vector in vectors:
-            if not dim or len(vector) != dim or any(type(v) not in (int, float) or not math.isfinite(v) for v in vector):
+            if (
+                not dim
+                or len(vector) != dim
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in vector)
+            ):
                 raise BackendUnavailable("invalid embedding vector")
             norm = math.hypot(*vector)
             if not norm or not math.isfinite(norm):

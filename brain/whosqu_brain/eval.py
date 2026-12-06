@@ -1,15 +1,8 @@
 """Score engine retrieval results against generated cases."""
 
 
-def evaluate(
-    cases: list, results: list, min_recall: float = 0.8, min_rejection: float = 1.0
-) -> dict:
-    if (
-        len(cases) != len(results)
-        or not cases
-        or not 0 <= min_recall <= 1
-        or not 0 <= min_rejection <= 1
-    ):
+def evaluate(cases: list, results: list, min_recall: float = 0.8, min_rejection: float = 1.0) -> dict:
+    if len(cases) != len(results) or not cases or not 0 <= min_recall <= 1 or not 0 <= min_rejection <= 1:
         raise ValueError("invalid evaluation")
     # Go encodes a nil hit list as JSON null.
     pairs = [(case, [] if hits is None else hits) for case, hits in zip(cases, results)]

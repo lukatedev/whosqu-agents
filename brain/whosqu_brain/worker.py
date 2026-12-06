@@ -26,7 +26,9 @@ def main():
         result = {"result": value}
     except TooLarge:
         result = {"status": 413, "error": "payload exceeds 10 MiB"}
-    except (ValueError, TypeError, KeyError, OSError, SyntaxError, RecursionError, parsers.zipfile.BadZipFile):
+    except Exception:
+        # Any other failure while parsing hostile bytes (csv.Error, zlib.error, EOFError,
+        # MemoryError under RLIMIT_AS, pypdf errors, ...) is a bad document, not an outage.
         result = {"status": 400, "error": "invalid or unsupported document"}
     json.dump(result, sys.stdout, ensure_ascii=False, allow_nan=False)
 

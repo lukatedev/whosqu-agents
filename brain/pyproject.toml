@@ -2,11 +2,23 @@
 name = "whosqu-brain"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = []
+# pypdf is the only third-party runtime dependency. It is pure Python, pinned to the
+# version of the live engine and loaded only inside the bubblewrap parser sandbox.
+dependencies = ["pypdf==7.2.0"]
 
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "ruff"]
+
+[tool.uv]
+package = false
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "TRY004"]

@@ -47,7 +47,7 @@ def extract(token: str, messages: list, existing: list) -> dict:
     )
     obj = json.loads(result["text"])
     if not isinstance(obj, dict) or not isinstance(obj.get("ops"), list) or not isinstance(obj.get("episode"), str):
-        raise ValueError("invalid extraction")
+        raise TypeError("invalid extraction")
     ops = []
     for op in obj["ops"]:
         if not isinstance(op, dict):
@@ -59,16 +59,25 @@ def extract(token: str, messages: list, existing: list) -> dict:
             or not isinstance(target, str)
             or (target != "" if action == "ADD" else target not in known)
             or not _valid_text(title, 200)
-            or not _valid_text(content, 8000) or not content.strip()
-            or not isinstance(tags, list) or len(tags) > 20
+            or not _valid_text(content, 8000)
+            or not content.strip()
+            or not isinstance(tags, list)
+            or len(tags) > 20
             or any(not _valid_text(tag, 200) for tag in tags)
         ):
             continue
         # Construct the wire fields from validated values and engine provenance.
-        ops.append({
-            "action": action, "target_id": target, "title": title, "content": content,
-            "tags": tags, "scope": "private", "provenance": lowest,
-        })
+        ops.append(
+            {
+                "action": action,
+                "target_id": target,
+                "title": title,
+                "content": content,
+                "tags": tags,
+                "scope": "private",
+                "provenance": lowest,
+            }
+        )
         if len(ops) == 20:
             break
     return {"ops": ops, "episode": obj["episode"][:8000]}

@@ -20,9 +20,7 @@ MEDIA = re.compile(
 MAX_LINE = 2000
 
 
-def parse(
-    data: bytes, filename: str, cursor: dict | None = None, max_lines: int = 300
-) -> dict:
+def parse(data: bytes, filename: str, cursor: dict | None = None, max_lines: int = 300) -> dict:
     if not filename.lower().endswith(".txt") or not 1 <= max_lines <= 3000:
         raise ValueError("invalid import")
     check_size(data)
@@ -44,11 +42,7 @@ def parse(
         if TIMESTAMP.match(line):
             active = None
             match = HEADER.match(line)
-            if (
-                not match
-                or len(line) > MAX_LINE
-                or MEDIA.search(match.group(2).strip())
-            ):
+            if not match or len(line) > MAX_LINE or MEDIA.search(match.group(2).strip()):
                 continue
             active = {"line": i + 1, "sender": match.group(1), "text": match.group(2)}
             if i >= start:

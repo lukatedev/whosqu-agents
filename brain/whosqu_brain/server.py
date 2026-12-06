@@ -11,6 +11,7 @@ import signal
 import socket
 import socketserver
 import stat
+import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import PurePath
@@ -19,10 +20,17 @@ from threading import BoundedSemaphore, Lock
 from . import chunk, embed, eval, extract, ragsetup, sandbox
 from .limits import MAX_BYTES, MAX_WIRE_BYTES, TooLarge, check_size
 
-ROUTES = frozenset({
-    "/v1/parse", "/v1/chunk", "/v1/chat-import", "/v1/embed",
-    "/v1/extract", "/v1/setup", "/v1/eval",
-})
+ROUTES = frozenset(
+    {
+        "/v1/parse",
+        "/v1/chunk",
+        "/v1/chat-import",
+        "/v1/embed",
+        "/v1/extract",
+        "/v1/setup",
+        "/v1/eval",
+    }
+)
 _TOKEN = re.compile(
     r"v1\.([0-9]{1,13})\.([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)"
     r"\.([A-Za-z2-7]{26})\.([0-9a-f]{64})\.([0-9a-f]{64})",
@@ -52,7 +60,7 @@ class Auth:
         prefix = "Bearer "
         if not authorization.startswith(prefix):
             raise Unauthorized()
-        token = authorization[len(prefix):]
+        token = authorization[len(prefix) :]
         match = _TOKEN.fullmatch(token)
         if not match:
             raise Unauthorized()
@@ -80,7 +88,7 @@ class Auth:
             self.seen[tenant, nonce] = expires
         data = json.loads(raw, object_pairs_hook=_unique)
         if not isinstance(data, dict):
-            raise ValueError("expected JSON object")
+            raise TypeError("expected JSON object")
         # The engine's file boundary is byte-only. The authorized root is empty,
         # and any client attempt to supply filesystem authority is rejected.
         if data.get("allowed_root", "") != "" or data.get("tenant", tenant) != tenant:
@@ -103,7 +111,7 @@ def _file(payload):
         raise Forbidden()
     encoded = payload["data"]
     if not isinstance(encoded, str):
-        raise ValueError("invalid file payload")
+        raise TypeError("invalid file payload")
     if len(encoded) > 4 * ((MAX_BYTES + 2) // 3):
         raise TooLarge("file exceeds 10 MiB")
     data = base64.b64decode(encoded, validate=True)
@@ -117,8 +125,7 @@ def dispatch(route, p, embeddings):
         mime = p.get("mime", "")
         if not isinstance(mime, str) or len(mime) > 256:
             raise ValueError("invalid MIME type")
-        if PurePath(filename).suffix.lower() == ".pdf" or mime == "application/pdf":
-            # TODO: enable once a PDF parser dependency is approved.
+        if (PurePath(filename).suffix.lower() == ".pdf" or mime == "application/pdf") and not sandbox.pypdf_directory():
             raise ValueError("parser dependency not installed")
         result = sandbox.run("parse", data, filename, mime=mime)
         check_size(result["markdown"])
@@ -127,8 +134,10 @@ def dispatch(route, p, embeddings):
         data, filename = _file(p)
         cursor, lines = p.get("cursor"), p.get("max_lines", 300)
         if cursor is not None and (
-            not isinstance(cursor, dict) or type(cursor.get("line")) is not int
-            or not isinstance(cursor.get("sha256"), str) or len(cursor["sha256"]) != 64
+            not isinstance(cursor, dict)
+            or type(cursor.get("line")) is not int
+            or not isinstance(cursor.get("sha256"), str)
+            or len(cursor["sha256"]) != 64
         ):
             raise ValueError("invalid cursor")
         if type(lines) is not int:
@@ -151,6 +160,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    body_done = False
+
+    def drain(self):
+        """Discard a bounded part of an unread body so the client sees the reply, not a reset."""
+        try:
+            left = min(int(self.headers.get("Content-Length", "0")), 1 << 20)
+            self.connection.settimeout(1)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except (ValueError, OSError):
+            pass
+        self.body_done = True
+
     def do_POST(self):
         if self.path not in ROUTES:
             self.reply(404, {"error": "unknown brain route"})
@@ -160,12 +185,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise Unauthorized()
             claim = self.server.auth.verify(self.path, self.headers["Authorization"])
             lengths = self.headers.get_all("Content-Length", [])
-            if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0]):
+            if (
+                self.headers.get("Transfer-Encoding")
+                or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+            ):
                 raise ValueError("invalid body length")
             length = int(lengths[0])
             if length > MAX_WIRE_BYTES:
                 raise TooLarge("request exceeds wire limit")
             raw = self.rfile.read(length)
+            self.body_done = True
             if len(raw) != length:
                 raise ValueError("incomplete body")
             payload = self.server.auth.body(claim, raw)
@@ -180,12 +210,18 @@ class Handler(BaseHTTPRequestHandler):
         except (sandbox.Unavailable, embed.BackendUnavailable) as exc:
             self.reply(503, {"error": str(exc)})
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
-            reason = "parser dependency not installed" if str(exc) == "parser dependency not installed" else "invalid brain request or response"
+            reason = (
+                "parser dependency not installed"
+                if str(exc) == "parser dependency not installed"
+                else "invalid brain request or response"
+            )
             self.reply(400, {"error": reason})
         except OSError:
             self.reply(503, {"error": "brain backend unavailable"})
 
     def reply(self, status, value):
+        if not self.body_done:
+            self.drain()
         data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if len(data) > MAX_WIRE_BYTES:
             status, data = 413, b'{"error":"response exceeds wire limit"}'
@@ -199,16 +235,47 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+def _clear_stale_socket(path):
+    """Remove a socket left by a killed brain; refuse a live one or any other file."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("brain socket path is occupied")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(1)
+    try:
+        probe.connect(path)
+    except (ConnectionRefusedError, FileNotFoundError):
+        os.unlink(path)
+    except OSError as exc:
+        raise ValueError("brain socket path is occupied") from exc
+    else:
+        raise ValueError("another brain is serving this socket")
+    finally:
+        probe.close()
+
+
 class BrainServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
     def __init__(self, path, key, embeddings):
         parent = os.lstat(os.path.dirname(path))
-        if not os.path.isabs(path) or not stat.S_ISDIR(parent.st_mode) or stat.S_IMODE(parent.st_mode) != 0o700 or parent.st_uid != os.getuid():
+        if (
+            not os.path.isabs(path)
+            or not stat.S_ISDIR(parent.st_mode)
+            or stat.S_IMODE(parent.st_mode) != 0o700
+            or parent.st_uid != os.getuid()
+        ):
             raise ValueError("brain socket needs an owned 0700 parent directory")
         self.auth = Auth(key)
         self.embeddings = embeddings
         self.slots = BoundedSemaphore(4)
+        self.active = 0
+        self.last_activity = time.monotonic()
+        self.activity = Lock()
+        _clear_stale_socket(path)
         super().__init__(path, Handler, bind_and_activate=False)
         try:
             self.server_bind()
@@ -238,26 +305,64 @@ class BrainServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             raise
 
     def process_request_thread(self, request, address):
+        with self.activity:
+            self.active += 1
         try:
             super().process_request_thread(request, address)
         finally:
+            with self.activity:
+                self.active -= 1
+                self.last_activity = time.monotonic()
             self.slots.release()
+
+    def idle_for(self):
+        """Seconds without a request in flight, or 0 while one is running."""
+        with self.activity:
+            return 0.0 if self.active else time.monotonic() - self.last_activity
 
     def server_close(self):
         super().server_close()
         os.unlink(self.server_address)
 
 
+def _read_key(descriptor):
+    """Read at most 33 bytes, looping over short pipe reads, so a wrong length fails closed."""
+    key = b""
+    while len(key) < 33:
+        part = descriptor.read(33 - len(key))
+        if not part:
+            break
+        key += part
+    return key
+
+
+def _watch_idle(server, embeddings, timeout, stop):
+    """Stop the llama-server child after `timeout` seconds without requests; it restarts on demand."""
+    while not stop.wait(min(1.0, timeout / 2)):
+        if server.idle_for() >= timeout:
+            embeddings.reap_idle(timeout)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket", required=True)
     parser.add_argument("--key-fd", type=int, required=True)
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=300,
+        help="seconds without requests before the llama-server child is stopped; 0 keeps it running",
+    )
     config = parser.parse_args()
+    if config.idle_timeout < 0:
+        parser.error("--idle-timeout must not be negative")
     with os.fdopen(config.key_fd, "rb") as descriptor:
-        key = descriptor.read(33)
+        key = _read_key(descriptor)
     models = {name: (os.environ.get(variable, ""), digest) for name, (variable, digest) in embed.MODELS.items()}
     embeddings = embed.LocalEmbeddings(
-        os.path.dirname(config.socket), os.environ.get("WHOSQU_LLAMA_SERVER", ""), models,
+        os.path.dirname(config.socket),
+        os.environ.get("WHOSQU_LLAMA_SERVER", ""),
+        models,
     )
 
     def stop(*_):
@@ -265,7 +370,15 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     with BrainServer(config.socket, key, embeddings) as server:
-        server.serve_forever()
+        stop = threading.Event()
+        if config.idle_timeout:
+            threading.Thread(
+                target=_watch_idle, args=(server, embeddings, config.idle_timeout, stop), daemon=True
+            ).start()
+        try:
+            server.serve_forever()
+        finally:
+            stop.set()
 
 
 if __name__ == "__main__":
