@@ -1,6 +1,8 @@
 package ledger
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -55,5 +57,76 @@ func TestF094Ledger(t *testing.T) {
 	}
 	if err := Append(home, Entry{}); err == nil {
 		t.Error("an empty entry was accepted")
+	}
+}
+
+func TestLedger_TornFinalLineDoesNotCorruptNextAppend(t *testing.T) {
+	home := config.Home(t.TempDir())
+	ids := []Identity{{"whatsapp", "phone", "573000000001"}}
+	a := New(Erase, "shop", "c1", ids, time.UnixMilli(1000))
+	b := New(OptOut, "shop", "c1", ids, time.UnixMilli(2000))
+	if err := Append(home, a); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(Path(home), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(`{"v":1,"at":5,"kind":"er`) // torn write, no newline
+	f.Close()
+	// Read tolerates the torn final line only.
+	got, err := Read(Path(home))
+	if err != nil || len(got) != 1 {
+		t.Fatalf("read with torn tail: %v %v", got, err)
+	}
+	if err := Append(home, b); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Read(Path(home))
+	if err != nil || len(got) != 2 || got[1].Kind != OptOut {
+		t.Fatalf("append after torn line: %v %v", got, err)
+	}
+	torn, err := os.ReadFile(Path(home) + ".torn")
+	if err != nil || !strings.Contains(string(torn), `"kind":"er`) {
+		t.Fatalf("fragment not quarantined: %q %v", torn, err)
+	}
+}
+
+func TestLedger_CompleteLineMissingNewlineIsKept(t *testing.T) {
+	home := config.Home(t.TempDir())
+	a := New(Erase, "shop", "c1", nil, time.UnixMilli(1000))
+	b := New(OptIn, "shop", "c1", nil, time.UnixMilli(2000))
+	line, _ := json.Marshal(a)
+	if err := os.WriteFile(Path(home), line, 0o600); err != nil { // no trailing newline
+		t.Fatal(err)
+	}
+	if err := Append(home, b); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read(Path(home))
+	if err != nil || len(got) != 2 {
+		t.Fatalf("%v %v", got, err)
+	}
+}
+
+func TestLedger_LongLineAndMidFileDamage(t *testing.T) {
+	home := config.Home(t.TempDir())
+	ids := make([]Identity, 3000) // an entry far above the old 64 KiB scanner limit
+	for i := range ids {
+		ids[i] = Identity{"whatsapp", "phone", fmt.Sprint(5730000000000 + i)}
+	}
+	e := New(Erase, "shop", "c1", ids, time.UnixMilli(1000))
+	if err := Append(home, e); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Read(Path(home)); err != nil || len(got) != 1 || len(got[0].Identities) != 3000 {
+		t.Fatalf("long line: %v", err)
+	}
+	raw, _ := os.ReadFile(Path(home))
+	if err := os.WriteFile(Path(home), append([]byte("{broken\n"), raw...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(Path(home)); err == nil {
+		t.Fatal("damage in the middle accepted")
 	}
 }

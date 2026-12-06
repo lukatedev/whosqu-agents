@@ -8,6 +8,7 @@ package ledger
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -17,7 +18,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -64,16 +67,30 @@ func hash(salt []byte, parts ...string) string {
 }
 
 // New returns the entry of a contact with the given identities.
+//
+// It panics if the system random source fails (an unrecoverable condition: an entry with a
+// predictable salt would be linkable); callers that prefer an error use NewE.
 func New(kind Kind, tenant core.TenantID, p core.PrincipalID, ids []Identity, at time.Time) Entry {
+	e, err := NewE(kind, tenant, p, ids, at)
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
+
+// NewE is New that returns the error of the random source instead of panicking.
+func NewE(kind Kind, tenant core.TenantID, p core.PrincipalID, ids []Identity, at time.Time) (Entry, error) {
 	salt := make([]byte, 16)
-	_, _ = rand.Read(salt)
+	if _, err := rand.Read(salt); err != nil {
+		return Entry{}, fmt.Errorf("ledger: salt: %w", err)
+	}
 	e := Entry{Version: 1, At: at.UnixMilli(), Kind: kind, Tenant: tenant, Salt: hex.EncodeToString(salt),
 		Contact: hash(salt, "contact", string(p))}
 	for _, id := range ids {
 		e.Identities = append(e.Identities, hash(salt, "identity", id.Platform, id.Kind, id.Value))
 	}
 	slices.Sort(e.Identities)
-	return e
+	return e, nil
 }
 
 // Matches reports whether the entry is about the contact p or one of its
@@ -178,8 +195,15 @@ func Append(home config.Home, e Entry) error {
 	defer mu.Unlock()
 	path := Path(home)
 	_, statErr := os.Stat(path)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return fmt.Errorf("ledger: %w", statErr)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
+		return fmt.Errorf("ledger: %w", err)
+	}
+	if err := repairTail(f, path); err != nil {
+		f.Close()
 		return fmt.Errorf("ledger: %w", err)
 	}
 	_, err = f.Write(append(line, '\n'))
@@ -194,6 +218,49 @@ func Append(home config.Home, e Entry) error {
 	return nil
 }
 
+// repairTail makes sure the file ends with a newline before an append. A final line without
+// one is a torn write: if it is a complete valid entry the newline is added; otherwise the
+// fragment is copied to <path>.torn (mode 0600) and cut off, so the next entry never glues
+// onto it and the fragment is not lost silently.
+func repairTail(f *os.File, path string) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	data := make([]byte, size)
+	if _, err := f.ReadAt(data, 0); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	cut := int64(bytes.LastIndexByte(data, '\n') + 1)
+	frag := data[cut:]
+	var e Entry
+	if json.Unmarshal(frag, &e) == nil && e.valid() {
+		_, err := f.Write([]byte{'\n'})
+		return err
+	}
+	q, err := os.OpenFile(path+".torn", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = q.Write(append(append([]byte{}, frag...), '\n'))
+	if err = errors.Join(err, q.Sync(), q.Close()); err != nil {
+		return err
+	}
+	slog.Warn("ledger: torn final line moved aside", "file", path+".torn", "bytes", len(frag))
+	return f.Truncate(cut)
+}
+
 // Read returns the entries of a ledger file, oldest first. A missing file is
 // an empty ledger; a malformed line is an error.
 func Read(path string) ([]Entry, error) {
@@ -206,19 +273,28 @@ func Read(path string) ([]Entry, error) {
 	}
 	defer f.Close()
 	var out []Entry
-	lines := bufio.NewScanner(f)
-	for n := 1; lines.Scan(); n++ {
-		if strings.TrimSpace(lines.Text()) == "" {
-			continue
+	rd := bufio.NewReaderSize(f, 1<<20)
+	for n := 1; ; n++ {
+		line, rerr := rd.ReadBytes('\n')
+		complete := rerr == nil
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return nil, fmt.Errorf("ledger: %w", rerr)
 		}
-		var e Entry
-		if err := json.Unmarshal(lines.Bytes(), &e); err != nil || !e.valid() {
-			return nil, fmt.Errorf("ledger: line %d is not a valid entry", n)
+		if strings.TrimSpace(string(line)) != "" {
+			var e Entry
+			if err := json.Unmarshal(line, &e); err != nil || !e.valid() {
+				if !complete {
+					// A torn final write (no newline). Append moves it aside.
+					slog.Warn("ledger: ignoring torn final line", "file", path, "line", n)
+					break
+				}
+				return nil, fmt.Errorf("ledger: line %d is not a valid entry", n)
+			}
+			out = append(out, e)
 		}
-		out = append(out, e)
-	}
-	if err := lines.Err(); err != nil {
-		return nil, fmt.Errorf("ledger: %w", err)
+		if !complete {
+			break
+		}
 	}
 	slices.SortStableFunc(out, byTime)
 	return out, nil
@@ -249,5 +325,9 @@ func Record(ctx context.Context, home config.Home, db *sql.DB, tenant core.Tenan
 	if err != nil {
 		return err
 	}
-	return Append(home, New(kind, tenant, p, ids, time.Now()))
+	e, err := NewE(kind, tenant, p, ids, time.Now())
+	if err != nil {
+		return err
+	}
+	return Append(home, e)
 }
