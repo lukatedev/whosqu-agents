@@ -29,6 +29,7 @@ Open-source (AGPL-3.0) multi-tenant agent engine: Go core plus a stateless Pytho
 - Tenant isolation: identity always comes from the invocation, never from tool arguments or model output. Paths are confined (no symlinks, no `..`); one tenant never reads another tenant's DB, vault, files, memory or transcripts.
 - Secrets are never logged, echoed, put in errors or prompts. Audit goes through the mandatory redactor.
 - Outbound: files leave only through `internal/outbound` confinement; HTTP fetches and HTTP MCP go through the SSRF guard (`tools/safehttp`, `code.dny.dev/ssrf`); no existence oracles.
+- Operator secrets: set with `whosqu secret set-operator REF` (stdin only). `WHOSQU_ENV_FILE` is an optional 0600, user-owned, non-symlink KEY=VALUE file; only an allowlist (`GEMINI_API_KEY`/`GOOGLE_API_KEY` -> `OPERATOR_GEMINI`) is a read-only fallback for built-in provider calls and is never exported to child environments (`docs/operator-secrets.md`).
 - MCP helpers run in the bwrap sandbox (`internal/mcp/sandbox`); the host environment is not inherited.
 - Ley 1581 (Colombia): subject export, complete erasure and opt-out are honoured and recorded in `internal/ledger`, which survives restoring an older snapshot.
 - Budgets: reserve-then-settle; owner headroom is reserved; quotas cannot be bypassed.

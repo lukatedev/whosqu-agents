@@ -37,6 +37,7 @@ type Builder struct {
 	home                   config.Home
 	masterKeyPath          string
 	secrets                ext.TenantSecretResolver
+	envFile                string
 	extensions             []ext.Extension
 	providers              []ext.ProviderFactory
 	channels               []ext.ChannelFactory
@@ -73,6 +74,10 @@ func New(opts ...Option) *Builder {
 func WithHome(h config.Home) Option                 { return func(b *Builder) { b.home = h } }
 func WithMasterKeyPath(p string) Option             { return func(b *Builder) { b.masterKeyPath = p } }
 func WithSecrets(r ext.TenantSecretResolver) Option { return func(b *Builder) { b.secrets = r } }
+
+// WithEnvFile sets the operator env file (default $WHOSQU_ENV_FILE). Its allowlisted keys are a
+// read-only fallback for operator provider secrets; they are never exported to the environment.
+func WithEnvFile(p string) Option { return func(b *Builder) { b.envFile = p } }
 func WithExtension(e ext.Extension) Option {
 	return func(b *Builder) { b.extensions = append(b.extensions, e) }
 }
@@ -172,6 +177,17 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 			v, err := secrets.New(home, mk)
 			if err != nil {
 				return nil, fmt.Errorf("app: secrets vault: %w", err)
+			}
+			envPath := b.envFile
+			if envPath == "" {
+				envPath = os.Getenv(secrets.EnvFileVar)
+			}
+			if envPath != "" {
+				fb, err := secrets.LoadEnvFile(envPath)
+				if err != nil {
+					return nil, fmt.Errorf("app: %w", err)
+				}
+				v.SetOperatorFallback(fb)
 			}
 			vaults = v
 			secResolver = v

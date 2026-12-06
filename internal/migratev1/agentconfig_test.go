@@ -462,6 +462,32 @@ func TestConvertAgentConfig_ReplaceProvider(t *testing.T) {
 	}
 }
 
+func TestConvertAgentConfig_ReplaceProviderGeminiSetsEmbeddingDim(t *testing.T) {
+	y := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\n    models: [opencode-go/kimi-x]\nproviders:\n  opencode-go: {}\nembeddings: gemini/text-embedding-004\n"
+	res, err := convertAgentConfigOpts("s", []byte(y), nil, convertOptions{ReplaceProviders: map[string]string{"opencode-go": "gemini"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := engine.ParseRuntime(res.runtimeYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := rt.Embeddings; e.Kind != "hosted" || e.Model != "gemini/gemini-embedding-2" || e.Dim != 768 {
+		t.Fatalf("embeddings %+v", e)
+	}
+	if !hasPrefixIn(res.info, "agent.yaml embeddings: gemini/text-embedding-004 replaced by gemini/gemini-embedding-2") {
+		t.Fatalf("not reported: %v", res.info)
+	}
+	// Without the flag the legacy behaviour (model kept, dim skipped) is unchanged.
+	res, err = convertAgentConfig("s", []byte(y), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt, _ := engine.ParseRuntime(res.runtimeYAML); rt.Embeddings.Dim != 0 {
+		t.Fatalf("dim set without the flag: %+v", rt.Embeddings)
+	}
+}
+
 func TestConvertAgentConfig_NoReplaceKeepsProvider(t *testing.T) {
 	y := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\n    models: [opencode-go/kimi-x]\nproviders:\n  opencode-go: {}\n"
 	res, err := convertAgentConfig("s", []byte(y), nil)
