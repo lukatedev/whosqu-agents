@@ -1,0 +1,27 @@
+[Unit]
+Description=whosqu-agents multi-tenant AI agent daemon
+After=network-online.target whosqu-wa-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=whosqu
+Group=whosqu
+UMask=0077
+Environment=GOMEMLIMIT=256MiB
+Environment=WHOSQU_HOME=/var/lib/whosqu-agents
+Environment=WHOSQU_BRAIN_DIR=/opt/whosqu-agents/brain
+Environment=WHOSQU_ADMIN_ADDR=127.0.0.1:7878
+LoadCredential=whosqu-master-key:/etc/whosqu-agents/master.key
+ExecStart=/usr/local/bin/whosqu run --admin ${WHOSQU_ADMIN_ADDR}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/whosqu-agents
+
+[Install]
+WantedBy=multi-user.target

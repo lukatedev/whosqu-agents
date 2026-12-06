@@ -20,6 +20,8 @@ import (
 
 type grant struct {
 	ctx     context.Context
+	gateway ext.Gateway
+	models  []string
 	id      core.Identity
 	purpose string
 	left    int
@@ -30,15 +32,33 @@ type grant struct {
 type Callbacks struct {
 	gateway ext.Gateway
 	models  []string
-	mu      sync.Mutex
-	grants  map[string]grant
+	broker  *CallbackBroker
+}
+
+// CallbackBroker serves grants issued by clients with different tenant gateways.
+type CallbackBroker struct {
+	mu     sync.Mutex
+	grants map[string]grant
+}
+
+func NewCallbackBroker() *CallbackBroker {
+	return &CallbackBroker{grants: make(map[string]grant)}
+}
+
+// Bind grants access to a gateway using the selected models, or the caller's
+// profile defaults when models is empty.
+func (b *CallbackBroker) Bind(gateway ext.Gateway, models []string) *Callbacks {
+	if gateway == nil {
+		return nil
+	}
+	return &Callbacks{gateway: gateway, models: slices.Clone(models), broker: b}
 }
 
 func NewCallbacks(gateway ext.Gateway, models []string) (*Callbacks, error) {
 	if gateway == nil || len(models) == 0 {
 		return nil, errors.New("brain: callback gateway and models required")
 	}
-	return &Callbacks{gateway: gateway, models: slices.Clone(models), grants: make(map[string]grant)}, nil
+	return NewCallbackBroker().Bind(gateway, models), nil
 }
 
 func (c *Callbacks) issue(ctx context.Context, id core.Identity, purpose string, count int) (string, func(), error) {
@@ -49,18 +69,21 @@ func (c *Callbacks) issue(ctx context.Context, id core.Identity, purpose string,
 		return "", nil, core.ErrInvalidIdentity
 	}
 	token := rand.Text()
-	c.mu.Lock()
-	c.grants[token] = grant{ctx, id, purpose, count, time.Now().Add(time.Duration(count) * 2 * time.Minute)}
-	c.mu.Unlock()
+	b := c.broker
+	b.mu.Lock()
+	b.grants[token] = grant{ctx, c.gateway, c.models, id, purpose, count, time.Now().Add(time.Duration(count) * 2 * time.Minute)}
+	b.mu.Unlock()
 	return token, func() {
-		c.mu.Lock()
-		delete(c.grants, token)
-		c.mu.Unlock()
+		b.mu.Lock()
+		delete(b.grants, token)
+		b.mu.Unlock()
 	}, nil
 }
 
 // Listen creates the callback socket in a caller-owned private directory.
-func (c *Callbacks) Listen(path string) (*net.UnixListener, error) {
+func (c *Callbacks) Listen(path string) (*net.UnixListener, error) { return c.broker.Listen(path) }
+
+func (b *CallbackBroker) Listen(path string) (*net.UnixListener, error) {
 	if !filepath.IsAbs(path) {
 		return nil, core.ErrInvalidArgs
 	}
@@ -79,6 +102,10 @@ func (c *Callbacks) Listen(path string) (*net.UnixListener, error) {
 }
 
 func (c *Callbacks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c.broker.ServeHTTP(w, r)
+}
+
+func (b *CallbackBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || r.URL.Path != "/v1/generate" {
 		http.NotFound(w, r)
 		return
@@ -92,23 +119,23 @@ func (c *Callbacks) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid callback", http.StatusBadRequest)
 		return
 	}
-	c.mu.Lock()
-	g, ok := c.grants[req.Token]
+	b.mu.Lock()
+	g, ok := b.grants[req.Token]
 	if ok && g.left > 0 && g.ctx.Err() == nil && time.Now().Before(g.expires) {
 		g.left--
-		c.grants[req.Token] = g
+		b.grants[req.Token] = g
 	} else {
 		ok = false
 	}
-	c.mu.Unlock()
+	b.mu.Unlock()
 	if !ok {
 		http.Error(w, "callback denied", http.StatusUnauthorized)
 		return
 	}
 	ctx, cancel := context.WithDeadline(g.ctx, g.expires)
 	defer cancel()
-	result, err := c.gateway.Generate(ctx, ext.ModelRequest{
-		Identity: g.id, Purpose: g.purpose, Models: slices.Clone(c.models),
+	result, err := g.gateway.Generate(ctx, ext.ModelRequest{
+		Identity: g.id, Purpose: g.purpose, Models: slices.Clone(g.models),
 		SystemStatic: req.System, MaxOutputTokens: 4096,
 		Messages: []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Text: req.Input, Trust: core.TrustUntrusted}}}},
 	})

@@ -49,9 +49,9 @@ type Config struct {
 	// The job runs at min(stored trust, current trust); an error fails the run.
 	// It is only consulted for jobs created by a contact principal.
 	CurrentTrust func(ctx context.Context, profile core.ProfileID, principal core.PrincipalID) (core.Trust, error)
-	// OnExhausted is called (best effort) when a recurring job has failed
-	// maxAttempts consecutive runs, so the operator can be alerted (for example
-	// through an outbox alert). The job stays scheduled.
+	// OnExhausted is called after a terminal failure or each maxAttempts
+	// consecutive recurring failures. Ordinary recurring failures keep the job
+	// scheduled. The caller can alert the operator through a durable outbox.
 	OnExhausted func(ctx context.Context, job Job, attempts int)
 }
 
@@ -588,6 +588,8 @@ func (s *DB) finish(ctx context.Context, j Job, attempts int, runErr error) erro
 		attempts = 0
 	}
 	switch {
+	case errors.Is(runErr, ErrPermanent):
+		state = "dead"
 	case j.Cron != "":
 		sch, err := schedule(j.Cron, j.Timezone)
 		if err != nil {
@@ -621,17 +623,22 @@ func (s *DB) finish(ctx context.Context, j Job, attempts int, runErr error) erro
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if runErr != nil && j.Cron != "" && attempts >= maxAttempts && attempts%maxAttempts == 0 && s.cfg.OnExhausted != nil {
+	if runErr != nil && s.cfg.OnExhausted != nil && (state == "dead" || (j.Cron != "" && attempts >= maxAttempts && attempts%maxAttempts == 0)) {
 		s.cfg.OnExhausted(ctx, j, attempts)
 	}
 	return nil
 }
+
+// ErrPermanent marks a job error that cannot succeed if retried.
+var ErrPermanent = errors.New("scheduler: permanent job failure")
 
 var errJobPanicked = errors.New("job panicked")
 
 // errClass returns a short content-free class for a handler error.
 func errClass(err error) string {
 	switch {
+	case errors.Is(err, ErrPermanent):
+		return "permanent"
 	case errors.Is(err, errJobPanicked):
 		return "panic"
 	case errors.Is(err, context.DeadlineExceeded):

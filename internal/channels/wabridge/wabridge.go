@@ -387,8 +387,14 @@ func (c *Channel) subjectName() string { return "wa-bridge:" + c.account }
 
 // jids derives the WhatsApp addresses of a contact from its identities.
 func jids(ctx context.Context, db *sql.DB, p core.PrincipalID) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT kind, value FROM contact_identities
-		WHERE contact_id = ? AND platform IN ('whatsapp', 'wa-bridge')`, string(p))
+	const query = `SELECT DISTINCT kind, value FROM contact_identities WHERE platform IN ('whatsapp', 'wa-bridge')`
+	var rows *sql.Rows
+	var err error
+	if p == "" {
+		rows, err = db.QueryContext(ctx, query)
+	} else {
+		rows, err = db.QueryContext(ctx, query+" AND contact_id = ?", string(p))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -436,6 +442,12 @@ func (s subject) Merge(context.Context, core.TenantID, *sql.DB, core.PrincipalID
 	return nil
 }
 
+// ForgetTenant removes the tenant's known WhatsApp identities from this
+// account's bridge cache before its local contact database is deleted.
+func (c *Channel) ForgetTenant(ctx context.Context, tenant core.TenantID, db *sql.DB) error {
+	return c.erase(ctx, tenant, db, "")
+}
+
 func (c *Channel) erase(ctx context.Context, tenant core.TenantID, db *sql.DB, p core.PrincipalID) error {
 	if tenant != c.tenant {
 		return errors.Join(channels.ErrPermanent, errors.New("wabridge: erasure for another tenant"))
@@ -452,5 +464,12 @@ func (c *Channel) erase(ctx context.Context, tenant core.TenantID, db *sql.DB, p
 		return err
 	}
 	defer s.close()
-	return s.call(ctx, "forget", map[string]any{"account": c.account, "jids": list}, nil)
+	for len(list) > 0 {
+		n := min(len(list), 200)
+		if err := s.call(ctx, "forget", map[string]any{"account": c.account, "jids": list[:n]}, nil); err != nil {
+			return err
+		}
+		list = list[n:]
+	}
+	return nil
 }

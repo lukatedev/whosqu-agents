@@ -464,8 +464,9 @@ func (s *DB) insert(ctx context.Context, id core.Identity, doc Document, previou
 }
 
 // IngestInbox ingests, with AI assistance, every file under
-// inbox/kb/<collection>/. A failed file does not stop the others.
-func (s *DB) IngestInbox(ctx context.Context, id core.Identity) ([]Document, error) {
+// inbox/kb/<collection>/. When collections are given, only those are scanned.
+// A failed file does not stop the others.
+func (s *DB) IngestInbox(ctx context.Context, id core.Identity, collections ...string) ([]Document, error) {
 	if err := s.operator(id); err != nil {
 		return nil, err
 	}
@@ -481,7 +482,7 @@ func (s *DB) IngestInbox(ctx context.Context, id core.Identity) ([]Document, err
 		}
 		rel, _ := filepath.Rel(root, path) // path is under root
 		parts := strings.Split(rel, string(filepath.Separator))
-		if len(parts) != 2 {
+		if len(parts) != 2 || (len(collections) > 0 && !slices.Contains(collections, parts[0])) {
 			return nil
 		}
 		doc, err := s.Ingest(ctx, id, IngestRequest{Collection: parts[0], Path: path, AIAssisted: true})

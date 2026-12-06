@@ -38,12 +38,12 @@ type IngestRequest struct {
 
 // Document is an ingested file.
 type Document struct {
-	ID         string
-	Collection string
-	Title      string
-	SHA256     string
-	Status     Status
-	Report     string // JSON evaluation report
+	ID         string `json:"id"`
+	Collection string `json:"collection"`
+	Title      string `json:"title"`
+	SHA256     string `json:"sha256"`
+	Status     Status `json:"status"`
+	Report     string `json:"report,omitempty"` // JSON evaluation report
 }
 
 // Hit is a retrieved chunk. Its text is injected as [DOC] or, when untrusted, as

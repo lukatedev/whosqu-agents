@@ -1,0 +1,379 @@
+package engine
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"slices"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/lukatedev/whosqu-agents/internal/agentjob"
+	"github.com/lukatedev/whosqu-agents/internal/budget"
+	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/gateway"
+	"github.com/lukatedev/whosqu-agents/internal/limits"
+	"github.com/lukatedev/whosqu-agents/internal/mcp"
+	"github.com/lukatedev/whosqu-agents/internal/router"
+	"github.com/lukatedev/whosqu-agents/internal/subagent"
+	"github.com/lukatedev/whosqu-agents/pkg/core"
+)
+
+// ChannelSpec declares one channel instance in runtime.yaml.
+type ChannelSpec struct {
+	Type     string         `yaml:"type" json:"type"`
+	Account  string         `yaml:"account" json:"account"`
+	Disabled bool           `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	Options  map[string]any `yaml:"options,omitempty" json:"options,omitempty"`
+}
+
+// RouteSpec declares one routing rule in runtime.yaml.
+type RouteSpec struct {
+	Match   string         `yaml:"match" json:"match"` // chat, group, sender, channel, default
+	Channel string         `yaml:"channel,omitempty" json:"channel,omitempty"`
+	Account string         `yaml:"account,omitempty" json:"account,omitempty"`
+	Value   string         `yaml:"value,omitempty" json:"value,omitempty"`
+	Profile core.ProfileID `yaml:"profile" json:"profile"`
+}
+
+// ContactSpec declares a configured owner, staff, customer, or approver identity.
+type ContactSpec struct {
+	Platform string `yaml:"platform" json:"platform"`
+	ID       string `yaml:"id" json:"id"`
+}
+
+// BudgetSpec configures per-tenant monetary and token ceilings.
+type BudgetSpec struct {
+	DailyUSD            float64 `yaml:"daily_usd,omitempty" json:"daily_usd,omitempty"`
+	MonthlyUSD          float64 `yaml:"monthly_usd,omitempty" json:"monthly_usd,omitempty"`
+	DailyTokens         int64   `yaml:"daily_tokens,omitempty" json:"daily_tokens,omitempty"`
+	MonthlyTokens       int64   `yaml:"monthly_tokens,omitempty" json:"monthly_tokens,omitempty"`
+	OwnerReservePercent int     `yaml:"owner_reserve_percent,omitempty" json:"owner_reserve_percent,omitempty"`
+	WarnPercent         int     `yaml:"warn_percent,omitempty" json:"warn_percent,omitempty"`
+}
+
+// RateSpec configures per-tenant admission rate limits.
+type RateSpec struct {
+	PerMinute int `yaml:"per_minute,omitempty" json:"per_minute,omitempty"`
+	Burst     int `yaml:"burst,omitempty" json:"burst,omitempty"`
+	BucketCap int `yaml:"bucket_cap,omitempty" json:"bucket_cap,omitempty"`
+}
+
+// AlertDestination is a direct chat that receives operator alerts and owner asks.
+type AlertDestination struct {
+	Channel string `yaml:"channel" json:"channel"`
+	Account string `yaml:"account" json:"account"`
+	Chat    string `yaml:"chat" json:"chat"`
+}
+
+// AlertsSpec configures operator alerts for a tenant.
+type AlertsSpec struct {
+	Destinations []AlertDestination `yaml:"destinations,omitempty" json:"destinations,omitempty"`
+	QuietStart   string             `yaml:"quiet_start,omitempty" json:"quiet_start,omitempty"`
+	QuietEnd     string             `yaml:"quiet_end,omitempty" json:"quiet_end,omitempty"`
+}
+
+// OutboundFilesSpec configures tenant-confined directories for send_file.
+type OutboundFilesSpec struct {
+	Dirs  []string `yaml:"dirs,omitempty" json:"dirs,omitempty"`
+	MaxMB int      `yaml:"max_mb,omitempty" json:"max_mb,omitempty"`
+}
+
+// OutboundSpec configures send_message and send_file limits.
+type OutboundSpec struct {
+	Files   OutboundFilesSpec `yaml:"files,omitempty" json:"files,omitempty"`
+	PerHour int               `yaml:"per_hour,omitempty" json:"per_hour,omitempty"`
+}
+
+// ConsentSpec configures public-profile privacy consent prompts (Ley 1581).
+type ConsentSpec struct {
+	Enabled    bool     `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Version    string   `yaml:"version,omitempty" json:"version,omitempty"`
+	NoticeFile string   `yaml:"notice_file,omitempty" json:"notice_file,omitempty"`
+	Accept     []string `yaml:"accept,omitempty" json:"accept,omitempty"`
+}
+
+// PriceGuardSpec configures catalog files parsed by priceguard.
+type PriceGuardSpec struct {
+	Sources []string `yaml:"sources,omitempty" json:"sources,omitempty"`
+}
+
+// EmbeddingsSpec configures local or hosted embeddings for memory and RAG.
+type EmbeddingsSpec struct {
+	Kind  string `yaml:"kind,omitempty" json:"kind,omitempty"` // local | hosted
+	Model string `yaml:"model,omitempty" json:"model,omitempty"`
+	Dim   int    `yaml:"dim,omitempty" json:"dim,omitempty"`
+}
+
+// DebounceSpec configures inbound message coalescing.
+type DebounceSpec struct {
+	Delay   time.Duration `yaml:"delay,omitempty" json:"delay,omitempty"`
+	MaxHold time.Duration `yaml:"max_hold,omitempty" json:"max_hold,omitempty"`
+}
+
+// MemorySpec configures context, compaction, retention, and backfill settings.
+type MemorySpec struct {
+	AuditDays        int           `yaml:"audit_days,omitempty" json:"audit_days,omitempty"`
+	IdleReset        time.Duration `yaml:"idle_reset,omitempty" json:"idle_reset,omitempty"`
+	DailyReset       bool          `yaml:"daily_reset,omitempty" json:"daily_reset,omitempty"`
+	ResetHour        int           `yaml:"reset_hour,omitempty" json:"reset_hour,omitempty"`
+	KeepTurns        int           `yaml:"keep_turns,omitempty" json:"keep_turns,omitempty"`
+	MaxContextTokens int           `yaml:"max_context_tokens,omitempty" json:"max_context_tokens,omitempty"`
+	MaxOutputTokens  int           `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	MaxModelCalls    int           `yaml:"max_model_calls,omitempty" json:"max_model_calls,omitempty"`
+	BackfillInterval time.Duration `yaml:"backfill_interval,omitempty" json:"backfill_interval,omitempty"`
+}
+
+// RuntimeConfig holds the optional operational configuration of one tenant
+// stored in agents/<tenant>/runtime.yaml and strictly decoded through the
+// tenant's os.Root.
+type RuntimeConfig struct {
+	Paused         bool                            `yaml:"paused,omitempty" json:"paused,omitempty"`
+	Development    bool                            `yaml:"development,omitempty" json:"development,omitempty"`
+	Channels       []ChannelSpec                   `yaml:"channels,omitempty" json:"channels,omitempty"`
+	Routes         []RouteSpec                     `yaml:"routes,omitempty" json:"routes,omitempty"`
+	Owners         []ContactSpec                   `yaml:"owners,omitempty" json:"owners,omitempty"`
+	Staff          []ContactSpec                   `yaml:"staff,omitempty" json:"staff,omitempty"`
+	Customers      []ContactSpec                   `yaml:"customers,omitempty" json:"customers,omitempty"`
+	Approvers      []ContactSpec                   `yaml:"approvers,omitempty" json:"approvers,omitempty"`
+	Providers      map[string]gateway.ProviderSpec `yaml:"providers,omitempty" json:"providers,omitempty"`
+	Budget         BudgetSpec                      `yaml:"budget,omitempty" json:"budget,omitempty"`
+	Rates          RateSpec                        `yaml:"rates,omitempty" json:"rates,omitempty"`
+	Alerts         *AlertsSpec                     `yaml:"alerts,omitempty" json:"alerts,omitempty"`
+	MCP            map[string]mcp.Server           `yaml:"mcp,omitempty" json:"mcp,omitempty"`
+	Outbound       OutboundSpec                    `yaml:"outbound,omitempty" json:"outbound,omitempty"`
+	Jobs           []agentjob.Job                  `yaml:"jobs,omitempty" json:"jobs,omitempty"`
+	Consent        ConsentSpec                     `yaml:"consent,omitempty" json:"consent,omitempty"`
+	PriceGuard     PriceGuardSpec                  `yaml:"price_guard,omitempty" json:"price_guard,omitempty"`
+	Embeddings     EmbeddingsSpec                  `yaml:"embeddings,omitempty" json:"embeddings,omitempty"`
+	Debounce       DebounceSpec                    `yaml:"debounce,omitempty" json:"debounce,omitempty"`
+	Memory         MemorySpec                      `yaml:"memory,omitempty" json:"memory,omitempty"`
+	Subagent       subagent.Limits                 `yaml:"subagent,omitempty" json:"subagent,omitempty"`
+	SearXNGURL     string                          `yaml:"searxng_url,omitempty" json:"searxng_url,omitempty"`
+	SearchFallback *bool                           `yaml:"search_fallback,omitempty" json:"search_fallback,omitempty"`
+}
+
+// LoadRuntime reads and strictly validates agents/<id>/runtime.yaml through the
+// tenant root. A missing file returns safe defaults.
+func LoadRuntime(home config.Home, id core.TenantID) (RuntimeConfig, error) {
+	b, err := home.ReadTenantFile(id, "runtime.yaml")
+	if errors.Is(err, fs.ErrNotExist) {
+		return DefaultRuntimeConfig(), nil
+	}
+	if err != nil {
+		return RuntimeConfig{}, err
+	}
+	return ParseRuntime(b)
+}
+
+// DefaultRuntimeConfig returns safe default operational settings.
+func DefaultRuntimeConfig() RuntimeConfig {
+	return RuntimeConfig{
+		Rates: RateSpec{PerMinute: 30, Burst: 10, BucketCap: 4096},
+		Budget: BudgetSpec{
+			OwnerReservePercent: budget.DefaultOwnerReservePercent,
+			WarnPercent:         80,
+		},
+		Memory: MemorySpec{
+			AuditDays:        90,
+			MaxContextTokens: 32_000,
+			MaxOutputTokens:  1024,
+			MaxModelCalls:    8,
+		},
+		Outbound: OutboundSpec{
+			Files:   OutboundFilesSpec{MaxMB: 15},
+			PerHour: 10,
+		},
+	}
+}
+
+// ParseRuntime strictly decodes and validates runtime.yaml bytes.
+func ParseRuntime(data []byte) (RuntimeConfig, error) {
+	if err := config.CheckText(string(data)); err != nil {
+		return RuntimeConfig{}, fmt.Errorf("runtime.yaml: %w", err)
+	}
+	cfg := DefaultRuntimeConfig()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return RuntimeConfig{}, fmt.Errorf("runtime.yaml: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return RuntimeConfig{}, errors.New("runtime.yaml: must contain exactly one document")
+	}
+	if err := cfg.Validate(); err != nil {
+		return RuntimeConfig{}, err
+	}
+	return cfg, nil
+}
+
+// Validate checks invariants on RuntimeConfig.
+func (c *RuntimeConfig) Validate() error {
+	if c.Budget.DailyUSD < 0 || c.Budget.MonthlyUSD < 0 || c.Budget.DailyTokens < 0 || c.Budget.MonthlyTokens < 0 {
+		return errors.New("runtime.yaml: budget ceilings cannot be negative")
+	}
+	if c.Budget.OwnerReservePercent < 0 || c.Budget.OwnerReservePercent > 90 {
+		return errors.New("runtime.yaml: owner_reserve_percent must be 0..90")
+	}
+	if c.Budget.OwnerReservePercent == 0 {
+		c.Budget.OwnerReservePercent = budget.DefaultOwnerReservePercent
+	}
+	if c.Budget.WarnPercent <= 0 {
+		c.Budget.WarnPercent = 80
+	}
+	if c.Memory.AuditDays <= 0 {
+		c.Memory.AuditDays = 90
+	}
+	if c.Memory.MaxContextTokens <= 0 {
+		c.Memory.MaxContextTokens = 32_000
+	}
+	if c.Memory.MaxModelCalls <= 0 {
+		c.Memory.MaxModelCalls = 8
+	}
+	for _, dir := range c.Outbound.Files.Dirs {
+		if _, err := config.CleanRel(dir); err != nil {
+			return fmt.Errorf("runtime.yaml: outbound.files.dirs %q: %w", dir, err)
+		}
+	}
+	for _, src := range c.PriceGuard.Sources {
+		if _, err := config.CleanRel(src); err != nil {
+			return fmt.Errorf("runtime.yaml: price_guard.sources %q: %w", src, err)
+		}
+	}
+	for name, srv := range c.MCP {
+		if err := srv.Validate(name); err != nil {
+			return fmt.Errorf("runtime.yaml: %w", err)
+		}
+	}
+	for _, r := range c.Routes {
+		switch router.MatchKind(r.Match) {
+		case router.MatchChat, router.MatchGroup, router.MatchSender, router.MatchChannel, router.MatchDefault:
+		default:
+			return fmt.Errorf("runtime.yaml: invalid route match %q", r.Match)
+		}
+	}
+	if c.Alerts != nil && len(c.Alerts.Destinations) == 0 {
+		c.Alerts = nil
+	}
+	return nil
+}
+
+// RouterConfig builds a router.Config from the tenant config and RuntimeConfig.
+func (c RuntimeConfig) RouterConfig(tenant core.TenantID, profiles map[core.ProfileID]core.Profile) *router.Config {
+	toRefs := func(in []ContactSpec) []router.ContactRef {
+		out := make([]router.ContactRef, len(in))
+		for i, x := range in {
+			out[i] = router.ContactRef{Platform: x.Platform, ID: x.ID}
+		}
+		return out
+	}
+	routes := make([]router.Route, len(c.Routes))
+	for i, r := range c.Routes {
+		routes[i] = router.Route{
+			Kind:    router.MatchKind(r.Match),
+			Channel: r.Channel,
+			Account: r.Account,
+			Value:   r.Value,
+			Profile: r.Profile,
+		}
+	}
+	return &router.Config{
+		Tenant:    tenant,
+		Profiles:  profiles,
+		Routes:    routes,
+		Owners:    toRefs(c.Owners),
+		Staff:     toRefs(c.Staff),
+		Customers: toRefs(c.Customers),
+		Approvers: toRefs(c.Approvers),
+	}
+}
+
+// RateConfig builds a limits.RateConfig from RateSpec.
+func (c RuntimeConfig) RateConfig() limits.RateConfig {
+	pm := c.Rates.PerMinute
+	if pm <= 0 {
+		pm = 30
+	}
+	burst := c.Rates.Burst
+	if burst <= 0 {
+		burst = 10
+	}
+	ps := float64(pm) / 60.0
+	return limits.RateConfig{
+		Principal: limits.Rate{PerSecond: ps, Burst: burst},
+		Chat:      limits.Rate{PerSecond: ps * 2, Burst: burst * 2},
+		Profile:   limits.Rate{PerSecond: ps * 4, Burst: burst * 4},
+		Tenant:    limits.Rate{PerSecond: ps * 8, Burst: burst * 8},
+		BucketCap: c.Rates.BucketCap,
+	}
+}
+
+// BudgetConfig builds a budget.Config from BudgetSpec and host daily cap.
+func (c RuntimeConfig) BudgetConfig(hostDailyMicroUSD int64) budget.Config {
+	return budget.Config{
+		Daily: budget.Amount{
+			Tokens:   c.Budget.DailyTokens,
+			MicroUSD: int64(c.Budget.DailyUSD * 1_000_000),
+		},
+		Monthly: budget.Amount{
+			Tokens:   c.Budget.MonthlyTokens,
+			MicroUSD: int64(c.Budget.MonthlyUSD * 1_000_000),
+		},
+		HostDailyMicroUSD:   hostDailyMicroUSD,
+		OwnerReservePercent: c.Budget.OwnerReservePercent,
+	}
+}
+
+// OutboundChats returns the operator-allowlisted chats for a channel (e.g.
+// alert destinations and owner refs) for reply-only channel exceptions.
+func (c RuntimeConfig) OutboundChats(ch ChannelSpec) []string {
+	var out []string
+	if c.Alerts != nil {
+		for _, d := range c.Alerts.Destinations {
+			if d.Channel == ch.Type && (d.Account == "" || d.Account == ch.Account) && d.Chat != "" {
+				if !slices.Contains(out, d.Chat) {
+					out = append(out, d.Chat)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// DisableSearchFallback reports whether SearchFallback was explicitly set to false.
+func (c RuntimeConfig) DisableSearchFallback() bool {
+	return c.SearchFallback != nil && !*c.SearchFallback
+}
+
+// channelSpecEqual reports whether two channel specs have identical connection
+// settings so reload can preserve a live wa-bridge channel without dropping it.
+func channelSpecEqual(a, b ChannelSpec) bool {
+	if a.Type != b.Type || a.Account != b.Account || a.Disabled != b.Disabled || len(a.Options) != len(b.Options) {
+		return false
+	}
+	for k, va := range a.Options {
+		vb, ok := b.Options[k]
+		if !ok || fmt.Sprint(va) != fmt.Sprint(vb) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsOwnerChannelAllowed checks whether a channel/account is listed on any alert destination.
+func (c RuntimeConfig) IsAlertDestination(channel, account, chat string) bool {
+	if c.Alerts == nil {
+		return false
+	}
+	for _, d := range c.Alerts.Destinations {
+		if d.Channel == channel && d.Account == account && strings.EqualFold(d.Chat, chat) {
+			return true
+		}
+	}
+	return false
+}
