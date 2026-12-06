@@ -257,10 +257,16 @@ type converted struct {
 	skipped, info []string
 }
 
+// providerDefaultModels is the model a replaced provider uses for chat: the one the legacy
+// engine ran for that provider (it is in gateway.DefaultPrices, so the price gate passes).
+var providerDefaultModels = map[string]string{"gemini": "gemini-3.5-flash-lite"}
+
 type convertOptions struct {
-	Plan          string
-	DropProfiles  []string
-	EnableConsent bool
+	// ReplaceProviders maps an old provider name to its replacement (--replace-provider old=new).
+	ReplaceProviders map[string]string
+	Plan             string
+	DropProfiles     []string
+	EnableConsent    bool
 }
 
 // keyRef returns the vault reference under which the legacy customer key of a provider is
@@ -294,7 +300,7 @@ func convertAgentConfigOpts(id core.TenantID, data []byte, customerKeys []string
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return out, errors.New("agent.yaml: only one YAML document is allowed")
 	}
-	c := &conv{id: id, f: &f, opts: opts, out: &out, dropSet: map[string]bool{}}
+	c := &conv{id: id, f: &f, opts: opts, out: &out, dropSet: map[string]bool{}, replaced: map[string]bool{}}
 	for _, p := range opts.DropProfiles {
 		c.dropSet[p] = true
 	}
@@ -321,13 +327,14 @@ func convertAgentConfigOpts(id core.TenantID, data []byte, customerKeys []string
 }
 
 type conv struct {
-	id      core.TenantID
-	f       *legacyAgent
-	opts    convertOptions
-	dropSet map[string]bool
-	out     *converted
-	agent   v1Agent
-	rt      engine.RuntimeConfig
+	id       core.TenantID
+	f        *legacyAgent
+	opts     convertOptions
+	dropSet  map[string]bool
+	replaced map[string]bool
+	out      *converted
+	agent    v1Agent
+	rt       engine.RuntimeConfig
 }
 
 func (c *conv) skip(field, why string) {
@@ -418,7 +425,7 @@ func (c *conv) profiles() error {
 			}
 			normalizedTools = append(normalizedTools, tool)
 		}
-		out := v1Profile{Kind: kind, Tools: normalizedTools, Collections: p.Collections, Models: p.Models,
+		out := v1Profile{Kind: kind, Tools: normalizedTools, Collections: p.Collections, Models: c.replaceModels(n, p.Models),
 			Grounding: p.Grounding, Thinking: p.Thinking, UnattendedSearch: p.SearchWithoutApproval}
 		if out.Thinking == "" {
 			out.Thinking = legacyThinking
@@ -826,10 +833,41 @@ func (c *conv) dropped() error {
 	return nil
 }
 
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // operatorKeyRef is the operator-vault reference for a built-in provider, for example
 // OPERATOR_OPENCODE_GO for opencode-go.
 func operatorKeyRef(provider string) string {
 	return "OPERATOR_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(provider))
+}
+
+// replaceModels rewrites every "<old>/<model>" reference to "<new>/<default model>" for the
+// --replace-provider mappings, dropping the duplicates the rewrite creates.
+func (c *conv) replaceModels(profile string, models []string) []string {
+	if len(c.opts.ReplaceProviders) == 0 {
+		return models
+	}
+	out := make([]string, 0, len(models))
+	for _, m := range models {
+		prov, _, ok := strings.Cut(m, "/")
+		if nw, hit := c.opts.ReplaceProviders[prov]; ok && hit {
+			r := nw + "/" + providerDefaultModels[nw]
+			c.replaced[prov] = true
+			c.out.info = append(c.out.info, fmt.Sprintf("profile %s model %s: replaced by %s (--replace-provider %s=%s)", profile, m, r, prov, nw))
+			m = r
+		}
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // providers maps the model providers and the customer-key vault entries.
@@ -851,6 +889,13 @@ func (c *conv) providers(customerKeys []string) error {
 	}
 	sort.Strings(names)
 	for _, n := range names {
+		if nw, ok := c.opts.ReplaceProviders[n]; ok {
+			// The old block (its endpoint and key) does not apply to the replacement: the new
+			// provider uses its built-in operator key.
+			c.replaced[n] = true
+			c.out.info = append(c.out.info, fmt.Sprintf("providers.%s: replaced by built-in %s block (--replace-provider %s=%s)", n, nw, n, nw))
+			continue
+		}
 		p := c.f.Providers[n]
 		kind := p.Format
 		if kind == "" {
@@ -878,6 +923,16 @@ func (c *conv) providers(customerKeys []string) error {
 			c.rt.Providers = map[string]gateway.ProviderSpec{}
 		}
 		c.rt.Providers[n] = spec
+	}
+	for _, old := range sortedKeys(c.replaced) {
+		nw := c.opts.ReplaceProviders[old]
+		if _, has := c.rt.Providers[nw]; has {
+			continue
+		}
+		if c.rt.Providers == nil {
+			c.rt.Providers = map[string]gateway.ProviderSpec{}
+		}
+		c.rt.Providers[nw] = gateway.ProviderSpec{Kind: nw, SecretRef: operatorKeyRef(nw)}
 	}
 	return nil
 }

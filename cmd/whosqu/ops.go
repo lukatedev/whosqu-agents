@@ -726,6 +726,8 @@ func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
 	fs.Var(&planFlags, "plan", "")
 	fs.Var(&dropFlags, "drop-profile", "")
 	fs.Var(&consentFlags, "enable-consent", "")
+	var replaceFlags stringSliceFlag
+	fs.Var(&replaceFlags, "replace-provider", "")
 	if err := fs.Parse(args[1:]); err != nil || *src == "" || fs.NArg() != 0 {
 		return errUsage
 	}
@@ -756,16 +758,28 @@ func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
 		}
 		enableConsent[tid] = true
 	}
+	replace := map[string]string{}
+	for _, raw := range replaceFlags {
+		oldP, newP, err := migratev1.ParseReplaceProviderFlag(raw)
+		if err != nil {
+			return err
+		}
+		if prev, dup := replace[oldP]; dup && prev != newP {
+			return fmt.Errorf("migrate v1: conflicting --replace-provider values for %s (%q vs %q)", oldP, prev, newP)
+		}
+		replace[oldP] = newP
+	}
 	absSrc, err := filepath.Abs(*src)
 	if err != nil {
 		return err
 	}
 	opts := migratev1.HomeOptions{
-		DryRun:         *dryRun,
-		LegacyIdentity: os.Getenv("WHOSQU_AGE_IDENTITY"),
-		Plans:          plans,
-		DropProfiles:   drops,
-		EnableConsent:  enableConsent,
+		ReplaceProviders: replace,
+		DryRun:           *dryRun,
+		LegacyIdentity:   os.Getenv("WHOSQU_AGE_IDENTITY"),
+		Plans:            plans,
+		DropProfiles:     drops,
+		EnableConsent:    enableConsent,
 	}
 	if mkPath := secrets.MasterKeyPath(); mkPath != "" {
 		if opts.MasterKey, err = secrets.LoadMasterKey(mkPath, c.home); err != nil {

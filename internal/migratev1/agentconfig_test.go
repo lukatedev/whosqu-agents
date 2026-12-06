@@ -426,3 +426,60 @@ func TestUpgradeHome_DryRunConvertsConfigWithoutTouchingDestination(t *testing.T
 		t.Fatal("dry run touched the destination")
 	}
 }
+
+func TestConvertAgentConfig_ReplaceProvider(t *testing.T) {
+	y := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\n    models: [opencode-go/kimi-x, opencode-go/glm-y, other/m]\nproviders:\n  opencode-go:\n    secret: SOME_REF\n"
+	res, err := convertAgentConfigOpts("s", []byte(y), nil, convertOptions{ReplaceProviders: map[string]string{"opencode-go": "gemini"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ag struct {
+		Profiles map[string]struct {
+			Models []string `yaml:"models"`
+		} `yaml:"profiles"`
+	}
+	if err := yaml.Unmarshal(res.agentYAML, &ag); err != nil {
+		t.Fatal(err)
+	}
+	if got := ag.Profiles["p"].Models; !reflect.DeepEqual(got, []string{"gemini/gemini-3.5-flash-lite", "other/m"}) {
+		t.Fatalf("models %v", got)
+	}
+	rt, err := engine.ParseRuntime(res.runtimeYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, old := rt.Providers["opencode-go"]; old {
+		t.Fatalf("old provider kept: %+v", rt.Providers)
+	}
+	if g := rt.Providers["gemini"]; g.Kind != "gemini" || g.SecretRef != "OPERATOR_GEMINI" {
+		t.Fatalf("%+v", g)
+	}
+	if _, ok := rt.MergedPrices()["gemini/gemini-3.5-flash-lite"]; !ok {
+		t.Fatal("replacement model has no price")
+	}
+	if !hasPrefixIn(res.info, "--replace-provider opencode-go=gemini") {
+		t.Fatalf("not reported: %v", res.info)
+	}
+}
+
+func TestConvertAgentConfig_NoReplaceKeepsProvider(t *testing.T) {
+	y := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\n    models: [opencode-go/kimi-x]\nproviders:\n  opencode-go: {}\n"
+	res, err := convertAgentConfig("s", []byte(y), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(res.agentYAML), "opencode-go/kimi-x") || !strings.Contains(string(res.runtimeYAML), "opencode-go") {
+		t.Fatalf("%s\n%s", res.agentYAML, res.runtimeYAML)
+	}
+}
+
+func TestParseReplaceProviderFlag(t *testing.T) {
+	if o, n, err := ParseReplaceProviderFlag("opencode-go=gemini"); err != nil || o != "opencode-go" || n != "gemini" {
+		t.Fatal(o, n, err)
+	}
+	for _, bad := range []string{"", "a", "a=", "=b", "gemini=gemini", "opencode-go=unknownprov", "Bad Name=gemini"} {
+		if _, _, err := ParseReplaceProviderFlag(bad); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+}
