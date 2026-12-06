@@ -1,0 +1,21 @@
+[Unit]
+Description=whosqu-agents stateless on-demand Python brain
+Requires=whosqu-brain.socket
+
+[Service]
+Type=simple
+User=whosqu
+Group=whosqu
+UMask=0077
+WorkingDirectory=/opt/whosqu-agents/brain
+ExecStart=/opt/whosqu-agents/brain/.venv/bin/python -m whosqu_brain --socket /var/lib/whosqu-agents/run/brain.sock
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/whosqu-agents/run
+
+[Install]
+WantedBy=multi-user.target

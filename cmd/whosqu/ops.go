@@ -1,0 +1,699 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/lukatedev/whosqu-agents/internal/admin"
+	"github.com/lukatedev/whosqu-agents/internal/assemble"
+	"github.com/lukatedev/whosqu-agents/internal/brainclient"
+	"github.com/lukatedev/whosqu-agents/internal/catmedia"
+	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/fleet"
+	"github.com/lukatedev/whosqu-agents/internal/ledger"
+	"github.com/lukatedev/whosqu-agents/internal/mcp/sandbox"
+	"github.com/lukatedev/whosqu-agents/internal/memory"
+	"github.com/lukatedev/whosqu-agents/internal/migratev1"
+	"github.com/lukatedev/whosqu-agents/internal/secrets"
+	"github.com/lukatedev/whosqu-agents/internal/store"
+	"github.com/lukatedev/whosqu-agents/internal/store/migrations"
+	"github.com/lukatedev/whosqu-agents/internal/templates"
+	"github.com/lukatedev/whosqu-agents/pkg/app"
+	"github.com/lukatedev/whosqu-agents/pkg/core"
+	"github.com/lukatedev/whosqu-agents/templates/community"
+)
+
+func (c *cliApp) cmdHealth(ctx context.Context, args []string) error {
+	rep := map[string]any{"home": string(c.home)}
+	if err := sandbox.Probe(ctx); err != nil {
+		rep["sandbox"] = "unavailable: " + err.Error()
+	} else {
+		rep["sandbox"] = "ok"
+	}
+	brain, _ := assemble.NewBrainSupervisor(assemble.BrainConfig{Home: c.home})
+	if brain != nil {
+		rep["brain_running"] = brain.Running()
+	}
+	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+	if err == nil {
+		defer inst.Close()
+		h := inst.Engine().Health(ctx)
+		if len(args) > 0 {
+			if info, ok := h.Tenants[args[0]]; ok {
+				rep["tenant"] = info
+			} else {
+				return fmt.Errorf("unknown agent %q", args[0])
+			}
+		} else {
+			rep["health"] = h
+		}
+	}
+	enc := json.NewEncoder(c.out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rep)
+}
+
+func (c *cliApp) cmdStatus(ctx context.Context) error {
+	return c.cmdHealth(ctx, nil)
+}
+
+func (c *cliApp) cmdAgent(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	switch args[0] {
+	case "list":
+		ids, err := engine.TenantIDs(c.home)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			fmt.Fprintln(c.out, id)
+		}
+		return nil
+	case "create":
+		if len(args) < 2 {
+			return errUsage
+		}
+		tid := core.TenantID(args[1])
+		if !core.ValidTenantID(tid) {
+			return config.ErrInvalidID
+		}
+		fs := flag.NewFlagSet("agent create", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		name := fs.String("name", string(tid), "")
+		tz := fs.String("timezone", "UTC", "")
+		plan := fs.String("plan", "starter", "")
+		if err := fs.Parse(args[2:]); err != nil {
+			return errUsage
+		}
+		if err := c.home.Init(); err != nil {
+			return err
+		}
+		if err := c.home.InitTenant(tid, "customer"); err != nil {
+			return err
+		}
+		dir, _ := c.home.TenantDir(tid)
+		doc := fmt.Sprintf("name: %q\ntimezone: %q\nplan: %q\nprofiles:\n  customer:\n    kind: public\n", *name, *tz, *plan)
+		if _, err := config.ParseAgent(tid, []byte(doc)); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "agent.yaml"), []byte(doc), 0o600); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.out, "created agent %s\n", tid)
+		return nil
+	case "check":
+		if len(args) < 2 {
+			return errUsage
+		}
+		tid := core.TenantID(args[1])
+		if _, err := c.home.LoadAgent(tid); err != nil {
+			return err
+		}
+		if _, err := engine.LoadRuntime(c.home, tid); err != nil {
+			return err
+		}
+		fmt.Fprintln(c.out, "ok")
+		return nil
+	case "pause", "resume":
+		if len(args) < 2 {
+			return errUsage
+		}
+		inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+		if err != nil {
+			return err
+		}
+		defer inst.Close()
+		return inst.Engine().SetTenantPause(ctx, core.TenantID(args[1]), "studio", args[0] == "pause")
+	default:
+		return errUsage
+	}
+}
+
+func (c *cliApp) cmdToken(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	if err := c.home.Init(); err != nil {
+		return err
+	}
+	db, err := store.Open(ctx, c.home.EngineDB(), migrations.KindEngine)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	switch args[0] {
+	case "create":
+		if len(args) < 2 {
+			return errUsage
+		}
+		name := args[1]
+		fs := flag.NewFlagSet("token create", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		role := fs.String("role", admin.RoleStudio, "")
+		agent := fs.String("agent", "", "")
+		if err := fs.Parse(args[2:]); err != nil {
+			return errUsage
+		}
+		rec, raw, err := admin.CreateScopedToken(ctx, db, name, *role, *agent)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(c.out, "id=%s role=%s scope=%s token=%s\n", rec.ID, rec.Role, rec.Scope, raw)
+		return nil
+	case "list":
+		list, err := admin.ListTokens(ctx, db)
+		if err != nil {
+			return err
+		}
+		for _, t := range list {
+			status := "active"
+			if t.RevokedAt != nil {
+				status = "revoked"
+			}
+			fmt.Fprintf(c.out, "%s\t%s\t%s\t%s\t%s\t%s\n", t.ID, t.Name, t.Role, t.Scope, t.TenantID, status)
+		}
+		return nil
+	case "revoke":
+		if len(args) < 2 {
+			return errUsage
+		}
+		return admin.RevokeToken(ctx, db, args[1])
+	default:
+		return errUsage
+	}
+}
+
+func (c *cliApp) cmdKey(ctx context.Context, args []string) error {
+	if len(args) < 2 {
+		return errUsage
+	}
+	mkPath := secrets.MasterKeyPath()
+	if mkPath == "" {
+		return errors.New("WHOSQU_MASTER_KEY_FILE is required for vault operations")
+	}
+	mk, err := secrets.LoadMasterKey(mkPath, c.home)
+	if err != nil {
+		return err
+	}
+	v, err := secrets.New(c.home, mk)
+	if err != nil {
+		return err
+	}
+	tid := core.TenantID(args[1])
+	switch args[0] {
+	case "list":
+		refs, err := v.Refs(ctx, tid)
+		if err != nil {
+			return err
+		}
+		for _, r := range refs {
+			fmt.Fprintln(c.out, r)
+		}
+		return nil
+	case "set":
+		if len(args) < 3 {
+			return errUsage
+		}
+		b, err := io.ReadAll(io.LimitReader(c.in, 64<<10))
+		if err != nil {
+			return err
+		}
+		return v.Set(ctx, tid, args[2], strings.TrimSpace(string(b)))
+	case "delete":
+		if len(args) < 3 {
+			return errUsage
+		}
+		return v.Delete(ctx, tid, args[2])
+	default:
+		return errUsage
+	}
+}
+
+func (c *cliApp) cmdKB(ctx context.Context, args []string) error {
+	if len(args) < 2 {
+		return errUsage
+	}
+	switch args[0] {
+	case "list":
+		tid := core.TenantID(args[1])
+		dbPath, err := c.home.TenantDB(tid)
+		if err != nil {
+			return err
+		}
+		db, err := store.Open(ctx, dbPath, migrations.KindAgent)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		rows, err := db.QueryContext(ctx, `SELECT d.id, c.name, d.title, d.status FROM kb_documents d JOIN kb_collections c ON c.id = d.collection_id`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, col, title, status string
+			if err := rows.Scan(&id, &col, &title, &status); err != nil {
+				return err
+			}
+			fmt.Fprintf(c.out, "%s\t%s\t%s\t%s\n", id, col, status, title)
+		}
+		return rows.Err()
+	case "embeddings":
+		// Operator-only command to switch embedding model and trigger Reindex.
+		if len(args) < 3 || args[1] != "set" {
+			return errUsage
+		}
+		fs := flag.NewFlagSet("kb embeddings set", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		agent := fs.String("agent", "", "")
+		dim := fs.Int("dim", 768, "")
+		if err := fs.Parse(args[2:]); err != nil || *agent == "" || fs.NArg() < 1 {
+			return errUsage
+		}
+		return c.reindexMemory(ctx, core.TenantID(*agent), fs.Arg(0), *dim)
+	default:
+		return errUsage
+	}
+}
+
+func (c *cliApp) cmdMemory(ctx context.Context, args []string) error {
+	if len(args) < 2 {
+		return errUsage
+	}
+	switch args[0] {
+	case "reindex":
+		fs := flag.NewFlagSet("memory reindex", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		model := fs.String("model", "", "")
+		dim := fs.Int("dim", 768, "")
+		if err := fs.Parse(args[2:]); err != nil || *model == "" {
+			return errUsage
+		}
+		return c.reindexMemory(ctx, core.TenantID(args[1]), *model, *dim)
+	default:
+		return errUsage
+	}
+}
+
+// reindexMemory is ONLY invoked from explicit operator CLI commands (never automatically at runtime).
+func (c *cliApp) reindexMemory(ctx context.Context, tid core.TenantID, model string, dim int) error {
+	ag, err := c.home.LoadAgent(tid)
+	if err != nil {
+		return err
+	}
+	dbPath, err := c.home.TenantDB(tid)
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(ctx, dbPath, migrations.KindAgent)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	profs := make(map[core.ProfileID]core.Profile, len(ag.Profiles))
+	var opProf core.Profile
+	for _, p := range ag.Profiles {
+		profs[p.ID] = p
+		if opProf.ID == "" || p.Kind == core.ProfileOwner {
+			opProf = p
+		}
+	}
+	m, err := memory.New(memory.Config{DB: db, Tenant: tid, Profiles: profs})
+	if err != nil {
+		return err
+	}
+	brain, err := assemble.NewBrainSupervisor(assemble.BrainConfig{Home: c.home})
+	if err != nil {
+		return err
+	}
+	defer brain.Close()
+	bc, err := brain.Client(ctx, nil, nil)
+	if err != nil {
+		return err
+	}
+	emb, err := brainclient.NewEmbedder(brainclient.EmbeddingConfig{Kind: "local", Model: model, Dim: dim}, bc, nil)
+	if err != nil {
+		return err
+	}
+	id, err := core.NewIdentity(tid, opProf, "operator", core.TrustOwner, core.OriginAdmin, "", "")
+	if err != nil {
+		return err
+	}
+	return m.Reindex(ctx, id, emb)
+}
+
+func (c *cliApp) cmdContact(ctx context.Context, args []string) error {
+	if len(args) < 2 {
+		return errUsage
+	}
+	tid := core.TenantID(args[1])
+	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+	if err != nil {
+		return err
+	}
+	defer inst.Close()
+	db, rel, err := inst.Store().Tenant(ctx, tid)
+	if err != nil {
+		return err
+	}
+	defer rel()
+
+	switch args[0] {
+	case "export":
+		if len(args) < 3 {
+			return errUsage
+		}
+		exp, err := inst.Engine().Subjects().Export(ctx, tid, db, core.PrincipalID(args[2]))
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(c.out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(exp)
+	case "delete":
+		if len(args) < 4 || args[3] != "--yes" {
+			return errors.New("contact delete requires --yes confirmation")
+		}
+		return inst.Engine().Subjects().Erase(ctx, tid, db, core.PrincipalID(args[2]))
+	default:
+		return errUsage
+	}
+}
+
+func (c *cliApp) cmdPrivacy(ctx context.Context, args []string) error {
+	if len(args) < 1 || args[0] != "apply" {
+		return errUsage
+	}
+	var extra []ledger.Entry
+	for _, p := range args[1:] {
+		es, err := ledger.Read(p)
+		if err != nil {
+			return err
+		}
+		extra = append(extra, es...)
+	}
+	entries, err := ledger.Merge(c.home, extra)
+	if err != nil {
+		return err
+	}
+	st, err := store.NewLRU(ctx, c.home, 0)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	reg := assemble.NewSubjectRegistry(c.home, st.Engine(), nil)
+	for _, e := range entries {
+		if e.Kind != ledger.Erase {
+			continue
+		}
+		db, rel, err := st.Tenant(ctx, e.Tenant)
+		if err != nil {
+			continue
+		}
+		rows, qerr := db.QueryContext(ctx, `SELECT id FROM contacts`)
+		if qerr == nil {
+			var ids []core.PrincipalID
+			for rows.Next() {
+				var cid string
+				if rows.Scan(&cid) == nil {
+					ids = append(ids, core.PrincipalID(cid))
+				}
+			}
+			rows.Close()
+			for _, p := range ids {
+				cids, _ := ledger.Identities(ctx, db, p)
+				if e.Matches(p, cids) {
+					_ = reg.Erase(ctx, e.Tenant, db, p)
+				}
+			}
+		}
+		rel()
+	}
+	_ = os.Remove(filepath.Join(string(c.home), ledger.Pending))
+	fmt.Fprintf(c.out, "applied %d privacy ledger entries\n", len(entries))
+	return nil
+}
+
+func (c *cliApp) cmdHandoff(_ context.Context, _ []string) error {
+	return errors.New("handoff CLI requires running admin API; use admin endpoint /v1/agents/{agent}/handoffs")
+}
+
+func (c *cliApp) cmdTemplate(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	switch args[0] {
+	case "list":
+		sources := []templates.FSSource{{FS: community.FS, Root: ".", Label: "community"}}
+		reg := templates.NewRegistry(assemble.CompiledToolCatalog{}, &sources[0])
+		if _, err := reg.Reload(ctx); err != nil {
+			return err
+		}
+		for _, t := range reg.List() {
+			fmt.Fprintf(c.out, "%s\t%s\n", t.ID(), t.Spec.Name)
+		}
+		return nil
+	case "status":
+		if len(args) < 3 {
+			return errUsage
+		}
+		tid := core.TenantID(args[1])
+		dbPath, err := c.home.TenantDB(tid)
+		if err != nil {
+			return err
+		}
+		db, err := store.Open(ctx, dbPath, migrations.KindAgent)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		st, err := engine.TemplateState(ctx, db, args[2])
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(c.out).Encode(st)
+	default:
+		return errUsage
+	}
+}
+
+func (c *cliApp) cmdFleet(ctx context.Context, args []string) error {
+	if len(args) < 1 || args[0] != "test" {
+		return errUsage
+	}
+	fs := flag.NewFlagSet("fleet test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	only := fs.String("agent", "", "")
+	suiteDir := fs.String("suite", "testdata/fleet", "")
+	budgetUSD := fs.Float64("budget", 0, "")
+	asJSON := fs.Bool("json", false, "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return errUsage
+	}
+	suite, err := fleet.LoadSuite(*suiteDir)
+	if err != nil {
+		return err
+	}
+	ids, err := engine.TenantIDs(c.home)
+	if err != nil {
+		return err
+	}
+	targets, _, err := fleet.Discover(c.home, ids, *only, suite, *suiteDir)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return errors.New("fleet: no targets to test")
+	}
+	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+	if err != nil {
+		return err
+	}
+	defer inst.Close()
+
+	asker := &engineFleetAsker{eng: inst.Engine()}
+	outcomes := fleet.Run(ctx, asker, targets, fleet.Options{
+		BudgetMicroUSD: int64(*budgetUSD * 1_000_000),
+		Nonce:          fmt.Sprintf("%d", time.Now().Unix()),
+	})
+	if *asJSON {
+		_ = json.NewEncoder(c.out).Encode(outcomes)
+	} else {
+		fmt.Fprint(c.out, fleet.Table(outcomes))
+	}
+	failed, skipped := fleet.Failed(outcomes)
+	if failed > 0 || skipped > 0 {
+		return fmt.Errorf("fleet: %d failed, %d skipped", failed, skipped)
+	}
+	fmt.Fprintln(c.out, "all cases passed")
+	return nil
+}
+
+type engineFleetAsker struct {
+	eng *engine.Engine
+}
+
+func (a *engineFleetAsker) Ask(ctx context.Context, t fleet.Target, c fleet.Case, sender string) (fleet.Reply, error) {
+	res, err := a.eng.Ask(ctx, t.Tenant, t.Profile, sender, c.Ask)
+	if err != nil {
+		return fleet.Reply{}, err
+	}
+	tools := make([]fleet.ToolCall, len(res.ToolCalls))
+	for i, name := range res.ToolCalls {
+		tools[i] = fleet.ToolCall{Name: name}
+	}
+	return fleet.Reply{Text: res.Reply, Tools: tools}, nil
+}
+
+func (c *cliApp) cmdMigrate(ctx context.Context, args []string) error {
+	if len(args) < 1 || args[0] != "v1" {
+		return errUsage
+	}
+	fs := flag.NewFlagSet("migrate v1", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	src := fs.String("src", "", "")
+	dryRun := fs.Bool("dry-run", false, "")
+	if err := fs.Parse(args[1:]); err != nil || *src == "" {
+		return errUsage
+	}
+	absSrc, err := filepath.Abs(*src)
+	if err != nil {
+		return err
+	}
+	if *dryRun {
+		fmt.Fprintf(c.out, "dry-run: would upgrade %s -> %s\n", absSrc, c.home)
+		return nil
+	}
+	reports, err := migratev1.UpgradeHome(ctx, config.Home(absSrc), c.home)
+	if err != nil {
+		return err
+	}
+	for k, r := range reports {
+		fmt.Fprintf(c.out, "migrated %s: %d tables verified\n", k, len(r.Rows))
+	}
+	return nil
+}
+
+func (c *cliApp) cmdMedia(_ context.Context, args []string) error {
+	if len(args) < 2 {
+		return errUsage
+	}
+	tid := core.TenantID(args[1])
+	switch args[0] {
+	case "list":
+		lib, err := catmedia.Open(c.home, tid)
+		if err != nil {
+			return err
+		}
+		for _, it := range lib.Items() {
+			fmt.Fprintf(c.out, "%s\t%s\t%s\n", it.ID, it.Kind, it.Caption)
+		}
+		return nil
+	default:
+		return errUsage
+	}
+}
+
+func (c *cliApp) cmdOwner(ctx context.Context, args []string) error {
+	if len(args) < 3 {
+		return errUsage
+	}
+	tid := core.TenantID(args[1])
+	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+	if err != nil {
+		return err
+	}
+	defer inst.Close()
+
+	switch args[0] {
+	case "ask":
+		code, err := inst.Engine().AskOwner(ctx, tid, args[2])
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(c.out, code)
+		return nil
+	case "send":
+		abs, err := filepath.Abs(args[2])
+		if err != nil {
+			return err
+		}
+		key, err := inst.Engine().SendOwnerFile(ctx, tid, filepath.Dir(abs), filepath.Base(abs), "")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(c.out, key)
+		return nil
+	case "wait":
+		db, rel, err := inst.Store().Tenant(ctx, tid)
+		if err != nil {
+			return err
+		}
+		defer rel()
+		ans, err := engine.OwnerAnswer(ctx, db, args[2])
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(c.out, ans)
+		return nil
+	default:
+		return errUsage
+	}
+}
+
+func (c *cliApp) cmdAlert(ctx context.Context, args []string) error {
+	if len(args) < 2 || args[0] != "test" {
+		return errUsage
+	}
+	kind := "test"
+	if len(args) > 2 {
+		kind = args[2]
+	}
+	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+	if err != nil {
+		return err
+	}
+	defer inst.Close()
+	return inst.Engine().AlertTest(ctx, core.TenantID(args[1]), kind)
+}
+
+func (c *cliApp) cmdAsk(ctx context.Context, args []string) error {
+	if len(args) < 2 {
+		return errUsage
+	}
+	tid := core.TenantID(args[0])
+	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	profile := fs.String("profile", "", "")
+	sender := fs.String("sender", "", "")
+	asJSON := fs.Bool("json", false, "")
+	if err := fs.Parse(args[1:]); err != nil || *profile == "" || fs.NArg() < 1 {
+		return errUsage
+	}
+	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+	if err != nil {
+		return err
+	}
+	defer inst.Close()
+	res, err := inst.Engine().Ask(ctx, tid, core.ProfileID(*profile), *sender, strings.Join(fs.Args(), " "))
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(c.out).Encode(res)
+	}
+	fmt.Fprintln(c.out, res.Reply)
+	return nil
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=whosqu-agents standalone WhatsApp linked-device bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=whosqu
+Group=whosqu
+UMask=0077
+Environment=WHOSQU_HOME=/var/lib/whosqu-agents
+ExecStart=/usr/local/bin/whosqu-wa-bridge --socket /var/lib/whosqu-agents/run/wa-bridge.sock --state-dir /var/lib/whosqu-agents/wa-bridge
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/whosqu-agents
+
+[Install]
+WantedBy=multi-user.target
