@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -249,5 +250,204 @@ func TestUpgradeHome_ConvertsEngineAndTenantsAndSkipsSymlinks(t *testing.T) {
 	}
 	if _, err := UpgradeHome(ctx, srcHome, dstHome); err == nil {
 		t.Fatal("non-empty destination accepted")
+	}
+}
+
+func execOn(t *testing.T, path, q string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(q); err != nil {
+		t.Fatal(q, err)
+	}
+}
+
+func TestMigrateV1_LegacyTableWithoutDestinationFailsAndLeavesNothing(t *testing.T) {
+	src := buildLegacy(t, "agent", 10, agentSeed)
+	execOn(t, src, "CREATE TABLE customer_notes (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO customer_notes (note) VALUES ('x');")
+	dst := filepath.Join(t.TempDir(), "agent.db")
+	_, err := UpgradeAgentDB(context.Background(), src, dst)
+	if err == nil || !strings.Contains(err.Error(), "customer_notes") {
+		t.Fatalf("silent drop of a legacy table: %v", err)
+	}
+	if _, statErr := os.Lstat(dst); statErr == nil {
+		t.Fatal("destination left behind")
+	}
+}
+
+func TestMigrateV1_MissingLegacyTableIsAnErrorUnlessNewInV1(t *testing.T) {
+	src := buildLegacy(t, "agent", 10, agentSeed)
+	execOn(t, src, "DROP TABLE agent_state")
+	if _, err := UpgradeAgentDB(context.Background(), src, filepath.Join(t.TempDir(), "agent.db")); err == nil {
+		t.Fatal("missing legacy table accepted")
+	}
+	// outbox_progress is new in v1: its absence in the legacy database is expected.
+	ok := buildLegacy(t, "agent", 10, agentSeed)
+	rep, err := UpgradeAgentDB(context.Background(), ok, filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := rep.Rows["outbox_progress"]; has {
+		t.Fatal("new table reported as copied")
+	}
+}
+
+func TestMigrateV1_LegacyAuditTextIsSanitized(t *testing.T) {
+	src := buildLegacy(t, "agent", 10, agentSeed)
+	execOn(t, src, "UPDATE audit_log SET reason = 'denied token=abcdefghijklmnop1234567890', error = 'call +573001112233 failed' WHERE at = 1")
+	dst := filepath.Join(t.TempDir(), "agent.db")
+	if _, err := UpgradeAgentDB(context.Background(), src, dst); err != nil {
+		t.Fatal(err)
+	}
+	db := openNew(t, dst)
+	var reason, errText string
+	if err := db.QueryRow("SELECT reason, error FROM audit_log WHERE at = 1").Scan(&reason, &errText); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(reason, "abcdefghijklmnop1234567890") || strings.Contains(errText, "3001112233") {
+		t.Fatalf("legacy audit text not redacted: %q %q", reason, errText)
+	}
+	l, err := audit.New(db, "shop", func(s string) string { return s })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := l.Verify(context.Background()); err != nil || n != 2 {
+		t.Fatalf("chain after sanitize: %d %v", n, err)
+	}
+}
+
+func TestMigrateV1_CorruptSourceIsRejected(t *testing.T) {
+	src := buildLegacy(t, "agent", 10, agentSeed)
+	db, _ := sql.Open("sqlite", "file:"+src)
+	db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+	db.Close()
+	b, err := os.ReadFile(src)
+	if err != nil || len(b) < 4*4096 {
+		t.Skip("source too small to corrupt")
+	}
+	for i := 3 * 4096; i < 4*4096; i++ {
+		b[i] = 0xAB
+	}
+	if err := os.WriteFile(src, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "agent.db")
+	if _, err := UpgradeAgentDB(context.Background(), src, dst); err == nil {
+		t.Fatal("corrupt source accepted")
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		t.Fatal("destination left behind")
+	}
+}
+
+func legacyHome(t *testing.T) config.Home {
+	t.Helper()
+	home := config.Home(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(string(home), "agents", "shop", "files"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for from, to := range map[string]string{
+		buildLegacy(t, "agent", 10, agentSeed):  filepath.Join(string(home), "agents", "shop", "agent.db"),
+		buildLegacy(t, "engine", 4, engineSeed): home.EngineDB(),
+	} {
+		b, err := os.ReadFile(from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(to, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return home
+}
+
+func TestUpgradeHome_SkipRulesOnlyAtTenantTopLevelAndAreReported(t *testing.T) {
+	src := legacyHome(t)
+	shop := filepath.Join(string(src), "agents", "shop")
+	files := map[string]string{
+		"files/report.bak.pdf": "customer pdf",
+		"files/agent.db":       "customer file named agent.db",
+		"files/sub/export.tmp": "customer tmp",
+		"agent.db.v10.1.bak":   "old backup",
+		"scratch.tmp":          "temp",
+	}
+	for rel, body := range files {
+		p := filepath.Join(shop, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/etc/hostname", filepath.Join(shop, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	dst := config.Home(filepath.Join(t.TempDir(), "new"))
+	reps, err := UpgradeHome(context.Background(), src, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"files/report.bak.pdf", "files/agent.db", "files/sub/export.tmp"} {
+		if b, err := os.ReadFile(filepath.Join(string(dst), "agents", "shop", rel)); err != nil || string(b) != files[rel] {
+			t.Errorf("customer file %s not copied: %v", rel, err)
+		}
+	}
+	for _, rel := range []string{"agent.db.v10.1.bak", "scratch.tmp", "link.txt"} {
+		if _, err := os.Lstat(filepath.Join(string(dst), "agents", "shop", rel)); err == nil {
+			t.Errorf("%s should have been skipped", rel)
+		}
+	}
+	got := strings.Join(reps["shop"].Skipped, "\n")
+	for _, want := range []string{"agent.db.v10.1.bak", "scratch.tmp", "link.txt"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("skip of %s not reported: %q", want, got)
+		}
+	}
+}
+
+func TestUpgradeHome_UnexpectedFileTypeFails(t *testing.T) {
+	src := legacyHome(t)
+	if err := syscall.Mkfifo(filepath.Join(string(src), "agents", "shop", "files", "pipe"), 0o600); err != nil {
+		t.Skip("mkfifo:", err)
+	}
+	_, err := UpgradeHome(context.Background(), src, config.Home(filepath.Join(t.TempDir(), "new")))
+	if err == nil || !strings.Contains(err.Error(), "unexpected file type") {
+		t.Fatalf("fifo accepted: %v", err)
+	}
+}
+
+func TestUpgradeHome_MissingEngineOrAgentsNeedsOptIn(t *testing.T) {
+	src := legacyHome(t)
+	if err := os.Remove(src.EngineDB()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpgradeHome(context.Background(), src, config.Home(filepath.Join(t.TempDir(), "n1"))); err == nil {
+		t.Fatal("missing engine.db accepted silently")
+	}
+	reps, err := UpgradeHomeOpts(context.Background(), src, config.Home(filepath.Join(t.TempDir(), "n2")), HomeOptions{AllowMissing: true})
+	if err != nil || reps["shop"].Rows["contacts"] != 3 {
+		t.Fatalf("opt-in upgrade: %v %v", reps, err)
+	}
+	empty := config.Home(t.TempDir())
+	if _, err := UpgradeHome(context.Background(), empty, config.Home(filepath.Join(t.TempDir(), "n3"))); err == nil {
+		t.Fatal("empty source home accepted silently")
+	}
+}
+
+func TestUpgradeHome_InvalidTenantEntriesAreReported(t *testing.T) {
+	src := legacyHome(t)
+	if err := os.WriteFile(filepath.Join(string(src), "agents", "stray.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reps, err := UpgradeHome(context.Background(), src, config.Home(filepath.Join(t.TempDir(), "new")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(reps[HomeSkipKey].Skipped, ";"); !strings.Contains(got, "stray.txt") {
+		t.Fatalf("stray entry not reported: %q", got)
 	}
 }

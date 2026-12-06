@@ -195,5 +195,8 @@ func RechainAgentLog(ctx context.Context, db *sql.DB) error { return agentTable.
 // copy and re-link atomically.
 func RechainAgentLogTx(ctx context.Context, tx *sql.Tx) error { return agentTable.rechainTx(ctx, tx) }
 
+// RechainAdminLogTx is RechainAdminLog inside a caller-owned transaction.
+func RechainAdminLogTx(ctx context.Context, tx *sql.Tx) error { return adminTable.rechainTx(ctx, tx) }
+
 // RechainAdminLog re-links every admin_audit row of an engine database.
 func RechainAdminLog(ctx context.Context, db *sql.DB) error { return adminTable.rechain(ctx, db) }

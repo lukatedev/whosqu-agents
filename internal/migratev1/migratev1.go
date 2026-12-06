@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/config"
@@ -34,10 +35,25 @@ const (
 // ErrUnsupported means the source database is not at the expected legacy version.
 var ErrUnsupported = errors.New("migratev1: unsupported source database version")
 
-// Report lists the number of rows copied per destination table.
+// Report describes what one upgrade did.
 type Report struct {
+	// Rows is the number of rows copied per destination table.
 	Rows map[string]int64
+	// Skipped lists legacy data that was deliberately not carried over (files, symlinks,
+	// allowlisted legacy tables). Nothing is skipped silently.
+	Skipped []string
+	// Defaulted lists "table.column" pairs that are NOT NULL in the new schema, have no
+	// source column and received a fabricated default (0 or the empty string).
+	Defaulted []string
 }
+
+// newInV1 lists destination tables that did not exist in the legacy schemas, so a missing
+// source table is expected for them. Any other missing source table is an error.
+var newInV1 = map[string]bool{"outbox_progress": true, "host_budget_day": true}
+
+// legacyDropped lists legacy tables that are deliberately not carried over. A legacy table
+// that is neither mapped nor listed here fails the upgrade instead of being dropped silently.
+var legacyDropped = map[string]bool{}
 
 // UpgradeAgentDB converts a legacy agent.db at src into a new v1 database at dst. dst must
 // not exist.
@@ -53,6 +69,8 @@ func UpgradeEngineDB(ctx context.Context, src, dst string) (Report, error) {
 func upgrade(ctx context.Context, src, dst string, kind migrations.Kind, legacyVersion int) (rep Report, err error) {
 	if _, statErr := os.Lstat(dst); statErr == nil {
 		return rep, fmt.Errorf("migratev1: destination %s already exists", dst)
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return rep, fmt.Errorf("migratev1: stat destination: %w", statErr)
 	}
 	tmp, err := os.MkdirTemp("", "whosqu-migratev1-*")
 	if err != nil {
@@ -66,22 +84,31 @@ func upgrade(ctx context.Context, src, dst string, kind migrations.Kind, legacyV
 	if err := checkVersion(ctx, snap, legacyVersion); err != nil {
 		return rep, err
 	}
-	out, err := store.Open(ctx, dst, kind)
+	// Create the destination exclusively, so a file or symlink that appears after the check
+	// above is never adopted; store.Open then treats the empty file as a new database.
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return rep, err
+		return rep, fmt.Errorf("migratev1: create destination: %w", err)
 	}
+	if err := f.Close(); err != nil {
+		os.Remove(dst)
+		return rep, fmt.Errorf("migratev1: create destination: %w", err)
+	}
+	var out *sql.DB
 	defer func() {
-		out.Close()
+		if out != nil {
+			out.Close()
+		}
 		if err != nil { // never leave a half-converted database behind
 			for _, s := range []string{"", "-wal", "-shm"} {
 				os.Remove(dst + s)
 			}
 		}
 	}()
-	if rep, err = convert(ctx, out, snap, kind); err != nil {
+	if out, err = store.Open(ctx, dst, kind); err != nil {
 		return rep, err
 	}
-	return rep, nil
+	return convert(ctx, out, snap, kind)
 }
 
 // snapshot copies a database and its WAL (if any) into a private location.
@@ -132,6 +159,13 @@ func checkVersion(ctx context.Context, path string, want int) error {
 	return nil
 }
 
+// dbx is what the copy helpers need; both *sql.Conn and *sql.Tx satisfy it.
+type dbx interface {
+	ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row
+}
+
 func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind) (Report, error) {
 	rep := Report{Rows: map[string]int64{}}
 	conn, err := out.Conn(ctx)
@@ -146,23 +180,29 @@ func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind
 	if _, err := conn.ExecContext(ctx, "ATTACH DATABASE ? AS old", snap); err != nil {
 		return rep, fmt.Errorf("migratev1: attach: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := checkSourceIntegrity(ctx, conn); err != nil {
 		return rep, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-		}
-	}()
+	// The pool's DSN uses _txlock=immediate, so this is BEGIN IMMEDIATE. The copy, the audit
+	// rechain and every check below run in this one transaction: it commits as a whole or not at all.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return rep, err
+	}
+	defer tx.Rollback()
 	var plans []plan
 	if kind == migrations.KindEngine {
 		plans = enginePlans()
 	}
-	tables, err := newTables(ctx, conn)
+	tables, err := tablesIn(ctx, tx, "main")
 	if err != nil {
 		return rep, err
 	}
+	legacy, err := tablesIn(ctx, tx, "old")
+	if err != nil {
+		return rep, err
+	}
+	mapped := map[string]bool{}
 	for _, name := range tables {
 		p := plan{dst: name, src: name}
 		for _, o := range plans {
@@ -170,7 +210,8 @@ func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind
 				p = o
 			}
 		}
-		n, err := copyTable(ctx, conn, p)
+		mapped[p.src] = true
+		n, err := copyTable(ctx, tx, p, &rep)
 		if err != nil {
 			return rep, fmt.Errorf("migratev1: table %s: %w", name, err)
 		}
@@ -178,16 +219,43 @@ func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind
 			rep.Rows[name] = n
 		}
 	}
+	var unmapped []string
+	for _, name := range legacy {
+		if mapped[name] {
+			continue
+		}
+		if legacyDropped[name] {
+			rep.Skipped = append(rep.Skipped, "table:"+name)
+			continue
+		}
+		unmapped = append(unmapped, name)
+	}
+	if len(unmapped) > 0 {
+		return rep, fmt.Errorf("migratev1: legacy tables with no destination (would be dropped): %s", strings.Join(unmapped, ", "))
+	}
 	if kind == migrations.KindAgent {
 		// Contacts get a per-contact salt so audit rows can be pseudonymized and later unlinked.
-		if err := fillSalts(ctx, conn); err != nil {
+		if err := fillSalts(ctx, tx); err != nil {
+			return rep, err
+		}
+		// Legacy audit text was not passed through the redactor.
+		if err := sanitizeAgentAudit(ctx, tx); err != nil {
 			return rep, err
 		}
 	}
-	if err := redactAdminTargets(ctx, conn, kind); err != nil {
+	if err := redactAdminTargets(ctx, tx, kind); err != nil {
 		return rep, err
 	}
-	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check")
+	switch kind {
+	case migrations.KindAgent:
+		err = audit.RechainAgentLogTx(ctx, tx)
+	case migrations.KindEngine:
+		err = audit.RechainAdminLogTx(ctx, tx)
+	}
+	if err != nil {
+		return rep, fmt.Errorf("migratev1: rechain audit: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
 		return rep, err
 	}
@@ -196,23 +264,42 @@ func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind
 	if violation {
 		return rep, errors.New("migratev1: converted database has foreign key violations")
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := tx.Commit(); err != nil {
 		return rep, err
 	}
-	committed = true
 	_, _ = conn.ExecContext(ctx, "DETACH DATABASE old")
 	_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
-	_ = conn.Close()
-	switch kind {
-	case migrations.KindAgent:
-		err = audit.RechainAgentLog(ctx, out)
-	case migrations.KindEngine:
-		err = audit.RechainAdminLog(ctx, out)
-	}
-	if err != nil {
-		return rep, fmt.Errorf("migratev1: rechain audit: %w", err)
-	}
 	return rep, nil
+}
+
+// checkSourceIntegrity runs integrity_check on the attached legacy snapshot and reports
+// every problem row.
+func checkSourceIntegrity(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, "PRAGMA old.integrity_check")
+	if err != nil {
+		return fmt.Errorf("migratev1: source integrity_check: %w", err)
+	}
+	defer rows.Close()
+	var problems []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return err
+		}
+		if s != "ok" {
+			problems = append(problems, s)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(problems) > 0 {
+		if len(problems) > 5 {
+			problems = problems[:5]
+		}
+		return fmt.Errorf("migratev1: source database failed integrity_check: %s", strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // plan maps one destination table to a source table with column expressions.
@@ -243,8 +330,10 @@ type column struct {
 	typ     string
 }
 
-func newTables(ctx context.Context, conn *sql.Conn) ([]string, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT name, sql FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+// tablesIn lists the ordinary tables of a schema ("main" or "old"), without virtual (FTS)
+// tables and their shadow tables.
+func tablesIn(ctx context.Context, conn dbx, schema string) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, "SELECT name, sql FROM "+schema+".sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +372,7 @@ outer:
 	return names, nil
 }
 
-func columns(ctx context.Context, conn *sql.Conn, schema, table string) ([]column, error) {
+func columns(ctx context.Context, conn dbx, schema, table string) ([]column, error) {
 	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA %s.table_info(%s)", schema, quoteIdent(table)))
 	if err != nil {
 		return nil, err
@@ -307,14 +396,18 @@ func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`)
 var trustColumns = map[string]bool{"trust": true, "provenance": true}
 
 // copyTable copies rows of p.src (database "old") into p.dst (database "main") and verifies
-// that every source row arrived. It returns -1 when the source has no such table.
-func copyTable(ctx context.Context, conn *sql.Conn, p plan) (int64, error) {
+// that every source row arrived. It returns -1 when the source has no such table and the
+// destination table is new in v1; any other missing source table is an error.
+func copyTable(ctx context.Context, conn dbx, p plan, rep *Report) (int64, error) {
 	srcCols, err := columns(ctx, conn, "old", p.src)
 	if err != nil {
 		return 0, err
 	}
 	if len(srcCols) == 0 {
-		return -1, nil
+		if newInV1[p.dst] {
+			return -1, nil
+		}
+		return 0, fmt.Errorf("legacy table %q is missing", p.src)
 	}
 	dstCols, err := columns(ctx, conn, "main", p.dst)
 	if err != nil {
@@ -336,6 +429,7 @@ func copyTable(ctx context.Context, conn *sql.Conn, p plan) (int64, error) {
 		case have[c.name]:
 			e = quoteIdent(c.name)
 		case c.notNull && !c.hasDef:
+			rep.Defaulted = append(rep.Defaulted, p.dst+"."+c.name)
 			if strings.Contains(c.typ, "INT") {
 				e = "0"
 			} else {
@@ -367,7 +461,7 @@ func copyTable(ctx context.Context, conn *sql.Conn, p plan) (int64, error) {
 	return got, nil
 }
 
-func fillSalts(ctx context.Context, conn *sql.Conn) error {
+func fillSalts(ctx context.Context, conn dbx) error {
 	rows, err := conn.QueryContext(ctx, "SELECT id FROM contacts WHERE audit_hmac_salt IS NULL")
 	if err != nil {
 		return err
@@ -396,13 +490,43 @@ func fillSalts(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+// HomeOptions tunes UpgradeHome.
+type HomeOptions struct {
+	// AllowMissing lets a legacy home without engine.db or without an agents directory be
+	// upgraded. Without it, either one missing is an error, so a wrong source path cannot
+	// produce an empty "successful" upgrade.
+	AllowMissing bool
+}
+
+// HomeSkipKey is the key under which UpgradeHome reports entries of the legacy home that
+// were not carried over. It is not a valid tenant id.
+const HomeSkipKey = "(home)"
+
 // UpgradeHome converts a whole legacy home into a new, empty home: engine.db, every
-// agents/<id>/agent.db, and the remaining regular files of each agent directory (symlinks
-// and sqlite sidecar or backup files are skipped).
+// agents/<id>/agent.db, and the remaining regular files of each agent directory. Symlinks and
+// the sqlite sidecar, backup and temp files of the tenant directory itself are skipped and
+// listed in the per-tenant Report.Skipped; any other non-regular file is an error. The legacy
+// home must have engine.db and an agents directory (see UpgradeHomeOpts).
 func UpgradeHome(ctx context.Context, srcHome, dstHome config.Home) (map[string]Report, error) {
+	return UpgradeHomeOpts(ctx, srcHome, dstHome, HomeOptions{})
+}
+
+// UpgradeHomeOpts is UpgradeHome with options.
+func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts HomeOptions) (map[string]Report, error) {
 	reports := map[string]Report{}
 	if entries, err := os.ReadDir(string(dstHome)); err == nil && len(entries) > 0 {
 		return reports, fmt.Errorf("migratev1: destination home %s is not empty", dstHome)
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return reports, fmt.Errorf("migratev1: read destination home: %w", err)
+	}
+	// Check the source before anything is created.
+	_, engineErr := os.Stat(srcHome.EngineDB())
+	if engineErr != nil && !(opts.AllowMissing && errors.Is(engineErr, fs.ErrNotExist)) {
+		return reports, fmt.Errorf("migratev1: legacy engine.db: %w", engineErr)
+	}
+	entries, err := os.ReadDir(string(srcHome) + "/agents")
+	if err != nil && !(opts.AllowMissing && errors.Is(err, fs.ErrNotExist)) {
+		return reports, fmt.Errorf("migratev1: legacy agents directory: %w", err)
 	}
 	if err := os.MkdirAll(string(dstHome), 0o700); err != nil {
 		return reports, err
@@ -411,20 +535,18 @@ func UpgradeHome(ctx context.Context, srcHome, dstHome config.Home) (map[string]
 		return reports, err
 	}
 	var errs []error
-	if _, err := os.Stat(string(srcHome) + "/engine.db"); err == nil {
+	if engineErr == nil {
 		rep, err := UpgradeEngineDB(ctx, srcHome.EngineDB(), dstHome.EngineDB())
 		reports["engine"] = rep
 		if err != nil {
 			errs = append(errs, fmt.Errorf("engine.db: %w", err))
 		}
 	}
-	entries, err := os.ReadDir(string(srcHome) + "/agents")
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return reports, err
-	}
+	var homeSkipped []string
 	for _, e := range entries {
 		id := core.TenantID(e.Name())
 		if !e.IsDir() || !core.ValidTenantID(id) {
+			homeSkipped = append(homeSkipped, "agents/"+e.Name()+": not a valid tenant directory")
 			continue
 		}
 		srcDir, _ := srcHome.TenantDir(id)
@@ -433,21 +555,33 @@ func UpgradeHome(ctx context.Context, srcHome, dstHome config.Home) (map[string]
 			errs = append(errs, err)
 			continue
 		}
-		if err := copyTree(srcDir, dstDir); err != nil {
+		skipped, err := copyTree(srcDir, dstDir)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s files: %w", id, err))
+			reports[string(id)] = Report{Skipped: skipped}
 			continue
 		}
 		rep, err := UpgradeAgentDB(ctx, filepath.Join(srcDir, "agent.db"), filepath.Join(dstDir, "agent.db"))
+		rep.Skipped = append(skipped, rep.Skipped...)
 		reports[string(id)] = rep
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s: %w", id, err))
 		}
 	}
+	if len(homeSkipped) > 0 {
+		reports[HomeSkipKey] = Report{Skipped: homeSkipped}
+	}
 	return reports, errors.Join(errs...)
 }
 
-func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+// copyTree copies the files of a tenant directory. The skip rules for the database, its
+// sidecars, backups and temp files apply to direct children of the tenant directory only, so
+// customer files such as files/report.bak.pdf or files/agent.db are copied. Symlinks are
+// never followed or recreated; they and every skipped file are returned. A file that is
+// neither regular, a directory nor a symlink (socket, device, fifo) is an error.
+func copyTree(src, dst string) ([]string, error) {
+	var skipped []string
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -456,23 +590,72 @@ func copyTree(src, dst string) error {
 			return err
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
+			skipped = append(skipped, rel+": symlink")
 			return nil // never follow or recreate symlinks
 		}
 		target := filepath.Join(dst, rel)
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o700)
 		}
-		name := d.Name()
-		if !d.Type().IsRegular() || name == "agent.db" || strings.HasPrefix(name, "agent.db-") || strings.Contains(name, ".bak") || strings.HasSuffix(name, ".tmp") {
-			return nil
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%s: unexpected file type %s", rel, d.Type())
+		}
+		if filepath.Dir(rel) == "." {
+			name := d.Name()
+			if name == "agent.db" || strings.HasPrefix(name, "agent.db-") || strings.Contains(name, ".bak") || strings.HasSuffix(name, ".tmp") {
+				skipped = append(skipped, rel+": database file, sidecar, backup or temp file")
+				return nil
+			}
 		}
 		return copyFile(path, target)
 	})
+	return skipped, err
+}
+
+// sanitizeAgentAudit runs the audit redactor over the free-text columns of migrated audit_log
+// rows: the legacy rows were written before the mandatory redactor existed.
+func sanitizeAgentAudit(ctx context.Context, conn dbx) error {
+	rows, err := conn.QueryContext(ctx, "SELECT id, model, tool, reason, error FROM audit_log")
+	if err != nil {
+		return err
+	}
+	type row struct {
+		id                       int64
+		model, tool, reason, err sql.NullString
+	}
+	var all []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.model, &r.tool, &r.reason, &r.err); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, r)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	clean := func(s sql.NullString) sql.NullString {
+		if !s.Valid {
+			return s
+		}
+		return sql.NullString{String: audit.Sanitize(s.String), Valid: true}
+	}
+	for _, r := range all {
+		m, tl, re, er := clean(r.model), clean(r.tool), clean(r.reason), clean(r.err)
+		if m == r.model && tl == r.tool && re == r.reason && er == r.err {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, "UPDATE audit_log SET model = ?, tool = ?, reason = ?, error = ? WHERE id = ?", m, tl, re, er, r.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // redactAdminTargets runs the audit redactor over migrated admin_audit targets: the legacy
 // column was not redacted.
-func redactAdminTargets(ctx context.Context, conn *sql.Conn, kind migrations.Kind) error {
+func redactAdminTargets(ctx context.Context, conn dbx, kind migrations.Kind) error {
 	if kind != migrations.KindEngine {
 		return nil
 	}
