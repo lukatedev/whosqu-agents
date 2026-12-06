@@ -43,7 +43,14 @@ func readRegular(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() || info.Size() > maxLegacyFile {
 		return nil, fmt.Errorf("%s: not a regular file of at most %d bytes", filepath.Base(path), maxLegacyFile)
 	}
-	return io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxLegacyFile+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxLegacyFile {
+		return nil, fmt.Errorf("%s: exceeds %d bytes", filepath.Base(path), maxLegacyFile)
+	}
+	return data, nil
 }
 
 // readLegacyKeys decrypts a tenant's legacy customer-keys.age with the legacy X25519
@@ -99,31 +106,34 @@ func writeNew(path string, data []byte) error {
 // convertTenantFiles converts one tenant's agent.yaml (into agent.yaml, runtime.yaml and the
 // agent.v0.yaml.bak copy) and its legacy customer key vault (into secrets.age). srcDir is the
 // legacy tenant directory, dstHome the new home whose tenant directory already exists.
-func convertTenantFiles(ctx context.Context, srcDir string, dstHome config.Home, id core.TenantID, opts HomeOptions, rep *Report) error {
+func convertTenantFiles(ctx context.Context, srcDir string, dstHome config.Home, id core.TenantID, opts HomeOptions, rep *Report) (core.Tenant, error) {
 	dstDir, err := dstHome.TenantDir(id)
 	if err != nil {
-		return err
+		return core.Tenant{}, err
 	}
 	legacy, err := readRegular(filepath.Join(srcDir, legacyYAMLFile))
 	if err != nil {
-		return fmt.Errorf("legacy agent.yaml: %w", err)
+		return core.Tenant{}, fmt.Errorf("legacy agent.yaml: %w", err)
 	}
 	keys, err := readKeysFor(srcDir, opts)
 	if err != nil {
-		return err
+		return core.Tenant{}, err
 	}
 	providers := make([]string, 0, len(keys))
 	for p := range keys {
 		providers = append(providers, p)
 	}
 	sort.Strings(providers)
-	res, err := convertAgentConfig(id, legacy, providers)
+	res, err := convertAgentConfigOpts(id, legacy, providers, convertOptions{
+		Plan:         opts.Plans[id],
+		DropProfiles: opts.DropProfiles[id],
+	})
 	if err != nil {
-		return err
+		return core.Tenant{}, err
 	}
 	if len(keys) > 0 {
 		if opts.MasterKey == nil {
-			return errors.New("legacy customer keys need the master key (set WHOSQU_MASTER_KEY_FILE) to be re-encrypted")
+			return core.Tenant{}, errors.New("legacy customer keys need the master key (set WHOSQU_MASTER_KEY_FILE) to be re-encrypted")
 		}
 	}
 	files := []struct {
@@ -140,27 +150,27 @@ func convertTenantFiles(ctx context.Context, srcDir string, dstHome config.Home,
 	}
 	for _, f := range files {
 		if err := writeNew(filepath.Join(dstDir, f.name), f.data); err != nil {
-			return fmt.Errorf("write %s: %w", f.name, err)
+			return core.Tenant{}, fmt.Errorf("write %s: %w", f.name, err)
 		}
 	}
 	rep.Skipped = append(rep.Skipped, res.skipped...)
 	rep.Converted = append(rep.Converted, "agent.yaml -> v1 agent.yaml + runtime.yaml (legacy kept as agent.v0.yaml.bak)")
 	rep.Converted = append(rep.Converted, res.info...)
 	if len(keys) == 0 {
-		return nil
+		return res.tenant, nil
 	}
 	vaults, err := secrets.New(dstHome, opts.MasterKey)
 	if err != nil {
-		return err
+		return core.Tenant{}, err
 	}
 	for _, p := range providers {
 		if err := vaults.Set(ctx, id, keyRef(p), keys[p]); err != nil {
-			return fmt.Errorf("customer key %q: cannot store in the v1 vault: %w", p, err)
+			return core.Tenant{}, fmt.Errorf("customer key %q: cannot store in the v1 vault: %w", p, err)
 		}
 	}
 	refs, err := vaults.Refs(ctx, id)
 	if err != nil {
-		return fmt.Errorf("verify v1 vault: %w", err)
+		return core.Tenant{}, fmt.Errorf("verify v1 vault: %w", err)
 	}
 	have := map[string]bool{}
 	for _, r := range refs {
@@ -168,11 +178,11 @@ func convertTenantFiles(ctx context.Context, srcDir string, dstHome config.Home,
 	}
 	for _, p := range providers {
 		if !have[keyRef(p)] {
-			return fmt.Errorf("verify v1 vault: reference for provider %q is missing", p)
+			return core.Tenant{}, fmt.Errorf("verify v1 vault: reference for provider %q is missing", p)
 		}
 	}
 	rep.Converted = append(rep.Converted, fmt.Sprintf("%s -> secrets.age: %d customer keys re-encrypted (values not shown; set_at/verified metadata not carried)", legacyKeysFile, len(keys)))
-	return nil
+	return res.tenant, nil
 }
 
 func readKeysFor(srcDir string, opts HomeOptions) (map[string]string, error) {

@@ -224,6 +224,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 			Secrets:                e.opts.Secrets,
 			Factories:              e.opts.ProviderFactories,
 			Hooks:                  hookList,
+			Prices:                 rtCfg.MergedPrices(),
 			Fair:                   e.fair,
 			Logger:                 e.opts.Log.With("tenant", string(tid)),
 			AllowLoopbackEndpoints: e.opts.AllowLoopbackProviders,
@@ -509,9 +510,19 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	// Register scheduler handlers: reminder, retention, backfill, agent_prompt.
 	sched.Register(scheduler.KindReminder, rt.runReminderJob)
 	sched.Register(scheduler.KindRetention, func(ctx context.Context, _ core.Identity, _ scheduler.Job) error {
-		_, err := memDB.PurgeTrash(ctx)
-		return err
+		if _, err := memDB.PurgeTrash(ctx); err != nil {
+			return err
+		}
+		if rtCfg.RetentionDays > 0 {
+			return Retain(ctx, db, dir, rt.now().AddDate(0, 0, -rtCfg.RetentionDays))
+		}
+		return nil
 	})
+	// Keep KindRetention scheduled regardless of RetentionDays so memory trash is
+	// still purged daily; Retain itself runs only when RetentionDays > 0.
+	if err := sched.Ensure(ctx, rt.systemIdentity(), scheduler.KindRetention, "30 3 * * *"); err != nil {
+		rt.log.Warn("retention job schedule failed", "error", e.redact(err))
+	}
 	if len(rtCfg.Jobs) > 0 {
 		ajCfg := agentjob.Config{
 			Tenant:           tid,
@@ -537,7 +548,9 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 				return rt.SendAlert(ctx, "job:"+key, text)
 			},
 		}
-		if h, err := agentjob.Handler(ajCfg); err == nil {
+		if h, err := agentjob.Handler(ajCfg); err != nil {
+			rt.log.Warn("agent job handler unavailable", "error", e.redact(err))
+		} else {
 			sched.Register(scheduler.KindAgentPrompt, h)
 			if err := agentjob.Sync(ctx, sched, ajCfg); err != nil {
 				rt.log.Warn("agent job sync failed", "error", e.redact(err))
@@ -715,6 +728,17 @@ func (rt *runtime) resolveCurrentTrust(ctx context.Context, profile core.Profile
 }
 
 func (rt *runtime) runReminderJob(ctx context.Context, id core.Identity, job scheduler.Job) error {
+	// Ley 1581 (F-089): a contact who opted out receives no reminders.
+	if id.Principal != "" {
+		state, err := rt.router.Consent(ctx, id.Principal)
+		if err != nil && !errors.Is(err, router.ErrUnknownContact) {
+			return err
+		}
+		if err == nil && !state.OptOutAt.IsZero() {
+			rt.recordAudit(ctx, id, "opt_out", core.Deny, "reminder not sent")
+			return nil
+		}
+	}
 	var p struct {
 		Message string `json:"message"`
 	}
@@ -941,8 +965,11 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 		return err
 	}
 	if started {
-		if err := e.rt.SendAlert(ctx, fmt.Sprintf("handoff:%s", id.Conversation),
-			fmt.Sprintf("Escalamiento en %s (%s): %s — %s", e.rt.tenant, id.Profile, reason, summary)); err != nil {
+		alertText := fmt.Sprintf("Escalamiento en %s (%s): %s — %s", e.rt.tenant, id.Profile, reason, summary)
+		if e.rt.rtCfg.Handoff.Enabled {
+			alertText += "\n" + HandoffHelp(e.rt.tenant, id.Conversation)
+		}
+		if err := e.rt.SendAlert(ctx, fmt.Sprintf("handoff:%s", id.Conversation), alertText); err != nil {
 			e.rt.log.Warn("handoff alert incomplete", "conversation", id.Conversation)
 		}
 	}

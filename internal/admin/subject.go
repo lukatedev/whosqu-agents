@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
+	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/internal/router"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
@@ -120,6 +121,15 @@ func (s *Server) handlePatchContact(r *http.Request) (any, error) {
 		}
 	}
 	if body.OptOut != nil {
+		if s.opts.Home != "" {
+			kind := ledger.OptIn
+			if *body.OptOut {
+				kind = ledger.OptOut
+			}
+			if err := ledger.Record(r.Context(), s.opts.Home, db, tid, principal, kind); err != nil {
+				return nil, err
+			}
+		}
 		if err := rt.SetOptOut(r.Context(), principal, *body.OptOut); err != nil {
 			return nil, err
 		}

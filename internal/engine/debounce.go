@@ -20,6 +20,9 @@ func chatKey(m core.InboundMessage) string {
 
 // planUnits groups consecutive mergeable text messages from the same chat and
 // sender when debounce is configured, holding until delay or maxHold elapses.
+// A non-mergeable item (media, poll vote, owner answer, approval command,
+// consent/opt-out/opt-in/handoff keyword) is never delayed and flushes any open
+// run before it in the same chat so message order is preserved.
 func planUnits(items []bus.Item, mergeable func(bus.Item) bool, delay, maxHold time.Duration) []dispatchUnit {
 	if delay <= 0 {
 		out := make([]dispatchUnit, len(items))
@@ -32,31 +35,40 @@ func planUnits(items []bus.Item, mergeable func(bus.Item) bool, delay, maxHold t
 		maxHold = delay * 3
 	}
 	var out []dispatchUnit
+	open := map[string]int{} // chat -> index of its open mergeable run
 	for _, it := range items {
+		chat := chatKey(it.Message)
 		canMerge := mergeable != nil && mergeable(it)
-		if canMerge && len(out) > 0 {
-			prev := &out[len(out)-1]
-			last := prev.items[len(prev.items)-1]
-			if mergeable(last) &&
-				chatKey(last.Message) == chatKey(it.Message) &&
-				last.Message.SenderID == it.Message.SenderID &&
-				len(prev.items) < 8 {
-				prev.items = append(prev.items, it)
-				firstAt := prev.items[0].ReceivedAt
-				cand := it.ReceivedAt.Add(delay)
-				capAt := firstAt.Add(maxHold)
-				if cand.After(capAt) {
-					cand = capAt
-				}
-				prev.readyAt = cand
-				continue
+		i, growing := open[chat]
+		if growing {
+			last := out[i].items[len(out[i].items)-1]
+			switch {
+			case !canMerge:
+				// Flush the preceding run immediately so the non-mergeable item is not held behind it.
+				out[i].readyAt = time.Time{}
+				delete(open, chat)
+				growing = false
+			case last.Message.SenderID != it.Message.SenderID || last.Message.GroupID != it.Message.GroupID || len(out[i].items) >= 8:
+				delete(open, chat)
+				growing = false
 			}
 		}
-		u := dispatchUnit{items: []bus.Item{it}}
-		if canMerge {
-			u.readyAt = it.ReceivedAt.Add(delay)
+		switch {
+		case !canMerge:
+			out = append(out, dispatchUnit{items: []bus.Item{it}})
+		case growing:
+			out[i].items = append(out[i].items, it)
+			firstAt := out[i].items[0].ReceivedAt
+			cand := it.ReceivedAt.Add(delay)
+			capAt := firstAt.Add(maxHold)
+			if cand.After(capAt) {
+				cand = capAt
+			}
+			out[i].readyAt = cand
+		default:
+			open[chat] = len(out)
+			out = append(out, dispatchUnit{items: []bus.Item{it}, readyAt: it.ReceivedAt.Add(delay)})
 		}
-		out = append(out, u)
 	}
 	return out
 }

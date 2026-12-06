@@ -6,9 +6,11 @@
 package migratev1
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,9 +20,11 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/internal/store"
 	"github.com/lukatedev/whosqu-agents/internal/store/migrations"
@@ -62,15 +66,15 @@ var legacyDropped = map[string]bool{}
 // UpgradeAgentDB converts a legacy agent.db at src into a new v1 database at dst. dst must
 // not exist.
 func UpgradeAgentDB(ctx context.Context, src, dst string) (Report, error) {
-	return upgrade(ctx, src, dst, migrations.KindAgent, LegacyAgentVersion)
+	return upgrade(ctx, src, dst, migrations.KindAgent, LegacyAgentVersion, "")
 }
 
 // UpgradeEngineDB converts a legacy engine.db at src into a new v1 database at dst.
 func UpgradeEngineDB(ctx context.Context, src, dst string) (Report, error) {
-	return upgrade(ctx, src, dst, migrations.KindEngine, LegacyEngineVersion)
+	return upgrade(ctx, src, dst, migrations.KindEngine, LegacyEngineVersion, "")
 }
 
-func upgrade(ctx context.Context, src, dst string, kind migrations.Kind, legacyVersion int) (rep Report, err error) {
+func upgrade(ctx context.Context, src, dst string, kind migrations.Kind, legacyVersion int, tenant core.TenantID) (rep Report, err error) {
 	if _, statErr := os.Lstat(dst); statErr == nil {
 		return rep, fmt.Errorf("migratev1: destination %s already exists", dst)
 	} else if !errors.Is(statErr, fs.ErrNotExist) {
@@ -112,7 +116,7 @@ func upgrade(ctx context.Context, src, dst string, kind migrations.Kind, legacyV
 	if out, err = store.Open(ctx, dst, kind); err != nil {
 		return rep, err
 	}
-	return convert(ctx, out, snap, kind)
+	return convert(ctx, out, snap, kind, tenant)
 }
 
 // snapshot copies a database and its WAL (if any) into a private location.
@@ -134,12 +138,19 @@ func snapshot(src, dst string) error {
 }
 
 func copyFile(src, dst string) error {
-	in, err := os.Open(src)
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s: not a regular file", src)
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
@@ -170,7 +181,7 @@ type dbx interface {
 	QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row
 }
 
-func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind) (Report, error) {
+func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind, tenant core.TenantID) (Report, error) {
 	rep := Report{Rows: map[string]int64{}}
 	conn, err := out.Conn(ctx)
 	if err != nil {
@@ -238,6 +249,15 @@ func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind
 		return rep, fmt.Errorf("migratev1: legacy tables with no destination (would be dropped): %s", strings.Join(unmapped, ", "))
 	}
 	if kind == migrations.KindAgent {
+		// Rewrite legacy whatsmeow channel names and backfill missing outbox TenantID
+		// inside non-terminal queue payloads.
+		if err := rewriteQueuePayloads(ctx, tx, tenant); err != nil {
+			return rep, err
+		}
+		// Backfill conversations.principal_id for migrated direct chats.
+		if err := backfillConversationPrincipals(ctx, tx); err != nil {
+			return rep, err
+		}
 		// Contacts get a per-contact salt so audit rows can be pseudonymized and later unlinked.
 		if err := fillSalts(ctx, tx); err != nil {
 			return rep, err
@@ -312,18 +332,21 @@ type plan struct {
 	// expr maps a destination column to a SQL expression over the source table; columns
 	// not listed are copied from the same-named source column when it exists.
 	expr map[string]string
+	// uses lists source columns consumed by expr so copyTable can verify no legacy
+	// source column is silently dropped.
+	uses []string
 }
 
 func enginePlans() []plan {
 	return []plan{
 		{dst: "tenants", src: "agents", expr: map[string]string{"plan": "''", "timezone": "'UTC'", "lead": "0"}},
-		{dst: "usage_rollup", src: "usage_rollup", expr: map[string]string{"tenant_id": "agent_id"}},
-		{dst: "support_requests", src: "support_requests", expr: map[string]string{"tenant_id": "agent_id"}},
+		{dst: "usage_rollup", src: "usage_rollup", expr: map[string]string{"tenant_id": "agent_id"}, uses: []string{"agent_id"}},
+		{dst: "support_requests", src: "support_requests", expr: map[string]string{"tenant_id": "agent_id"}, uses: []string{"agent_id"}},
 		{dst: "admin_tokens", src: "admin_tokens", expr: map[string]string{
 			"tenant_id": "agent_id",
 			"scope":     "CASE WHEN agent_id IS NULL THEN 'unscoped' ELSE 'tenant' END",
-		}},
-		{dst: "admin_audit", src: "admin_audit", expr: map[string]string{"target_redacted": "target"}},
+		}, uses: []string{"agent_id"}},
+		{dst: "admin_audit", src: "admin_audit", expr: map[string]string{"target_redacted": "target"}, uses: []string{"target"}},
 	}
 }
 
@@ -399,12 +422,14 @@ func columns(ctx context.Context, conn dbx, schema, table string) ([]column, err
 func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
 // legacyValues maps legacy enum values to their v1 equivalents, per column name (PLAN.md 6.2/6.3):
-// the 4-tier trust model had 'guest' (now 'customer') and tool_calls.effect had a single
-// 'write' (now 'write_sensitive', the conservative choice).
+// the 4-tier trust model had 'guest' (now 'customer'), tool_calls.effect had a single
+// 'write' (now 'write_sensitive', the conservative choice), and legacy whatsmeow channels
+// map to wa-bridge.
 var legacyValues = map[string]map[string]string{
 	"trust":      {"guest": "customer"},
 	"provenance": {"guest": "customer"},
 	"effect":     {"write": "write_sensitive"},
+	"channel":    {"whatsmeow": "wa-bridge"},
 }
 
 // mapExpr builds a CASE expression applying the legacy value mapping of a column.
@@ -447,6 +472,10 @@ func copyTable(ctx context.Context, conn dbx, p plan, rep *Report) (int64, error
 		have[c.name] = true
 		srcType[c.name] = c.typ
 	}
+	consumed := map[string]bool{}
+	for _, u := range p.uses {
+		consumed[u] = true
+	}
 	ordered := false
 	var names, exprs []string
 	for _, c := range dstCols {
@@ -454,16 +483,22 @@ func copyTable(ctx context.Context, conn dbx, p plan, rep *Report) (int64, error
 		switch {
 		case p.expr[c.name] != "":
 			e = p.expr[c.name]
+			if have[c.name] {
+				consumed[c.name] = true
+			}
 		case have[c.name] && c.pk && c.typ == "INTEGER" && !strings.Contains(srcType[c.name], "INT"):
 			// The legacy key was text (e.g. outbox.id); an INTEGER PRIMARY KEY cannot hold it.
 			// Rows get fresh autoincrement ids in legacy rowid order, and nothing references them.
 			rep.Skipped = append(rep.Skipped, fmt.Sprintf("column:%s.%s: legacy %s ids replaced by new integer ids", p.dst, c.name, srcType[c.name]))
+			consumed[c.name] = true
 			ordered = true
 			continue
 		case have[c.name] && legacyValues[c.name] != nil:
 			e = mapExpr(c.name, legacyValues[c.name])
+			consumed[c.name] = true
 		case have[c.name]:
 			e = quoteIdent(c.name)
+			consumed[c.name] = true
 		case c.notNull && !c.hasDef:
 			rep.Defaulted = append(rep.Defaulted, p.dst+"."+c.name)
 			if strings.Contains(c.typ, "INT") {
@@ -476,6 +511,16 @@ func copyTable(ctx context.Context, conn dbx, p plan, rep *Report) (int64, error
 		}
 		names = append(names, quoteIdent(c.name))
 		exprs = append(exprs, e)
+	}
+	var unmappedCols []string
+	for _, sc := range srcCols {
+		if !consumed[sc.name] {
+			unmappedCols = append(unmappedCols, sc.name)
+		}
+	}
+	if len(unmappedCols) > 0 {
+		sort.Strings(unmappedCols)
+		return 0, fmt.Errorf("legacy columns with no destination (would be dropped): %s", strings.Join(unmappedCols, ", "))
 	}
 	q := fmt.Sprintf("INSERT INTO main.%s (%s) SELECT %s FROM old.%s", quoteIdent(p.dst), strings.Join(names, ", "), strings.Join(exprs, ", "), quoteIdent(p.src))
 	if ordered {
@@ -545,6 +590,66 @@ type HomeOptions struct {
 	// LegacyIdentity is the legacy age identity file that decrypts customer-keys.age; it
 	// defaults to <legacy home>/customer-keys.identity.
 	LegacyIdentity string
+	// Plans overrides the v1 plan name for specific tenants (--plan <tenant>=<plan>).
+	// Any migrated tenant with neither a --plan override nor a legacy plan defaults to "development".
+	Plans map[core.TenantID]string
+	// DropProfiles removes the named profiles (and routes/jobs targeting them) from the
+	// converted config of each tenant while keeping all database rows intact (--drop-profile <tenant>/<profile>).
+	DropProfiles map[core.TenantID][]string
+}
+
+// ParsePlanFlag parses a --plan "<tenant>=<plan>" flag value.
+func ParsePlanFlag(spec string) (core.TenantID, string, error) {
+	tenant, plan, ok := strings.Cut(spec, "=")
+	if !ok || tenant == "" || plan == "" {
+		return "", "", fmt.Errorf("migratev1: --plan %q must have format <tenant>=<plan>", spec)
+	}
+	tid := core.TenantID(tenant)
+	if !core.ValidTenantID(tid) {
+		return "", "", fmt.Errorf("migratev1: --plan %q: invalid tenant id %q", spec, tenant)
+	}
+	if !config.ValidID(plan) {
+		return "", "", fmt.Errorf("migratev1: --plan %q: invalid plan name %q", spec, plan)
+	}
+	return tid, plan, nil
+}
+
+// ParseDropProfileFlag parses a --drop-profile "<tenant>/<profile>" flag value.
+func ParseDropProfileFlag(spec string) (core.TenantID, string, error) {
+	tenant, profile, ok := strings.Cut(spec, "/")
+	if !ok || tenant == "" || profile == "" || strings.Contains(profile, "/") {
+		return "", "", fmt.Errorf("migratev1: --drop-profile %q must have format <tenant>/<profile>", spec)
+	}
+	tid := core.TenantID(tenant)
+	if !core.ValidTenantID(tid) {
+		return "", "", fmt.Errorf("migratev1: --drop-profile %q: invalid tenant id %q", spec, tenant)
+	}
+	if !config.ValidID(profile) {
+		return "", "", fmt.Errorf("migratev1: --drop-profile %q: invalid profile id %q", spec, profile)
+	}
+	return tid, profile, nil
+}
+
+func validateHomeOptions(opts HomeOptions) error {
+	for tid, plan := range opts.Plans {
+		if !core.ValidTenantID(tid) {
+			return fmt.Errorf("migratev1: invalid tenant id %q in Plans", tid)
+		}
+		if !config.ValidID(plan) {
+			return fmt.Errorf("migratev1: invalid plan name %q for tenant %s", plan, tid)
+		}
+	}
+	for tid, profs := range opts.DropProfiles {
+		if !core.ValidTenantID(tid) {
+			return fmt.Errorf("migratev1: invalid tenant id %q in DropProfiles", tid)
+		}
+		for _, p := range profs {
+			if !config.ValidID(p) {
+				return fmt.Errorf("migratev1: invalid profile id %q for tenant %s", p, tid)
+			}
+		}
+	}
+	return nil
 }
 
 // HomeSkipKey is the key under which UpgradeHome reports entries of the legacy home that
@@ -563,90 +668,429 @@ func UpgradeHome(ctx context.Context, srcHome, dstHome config.Home) (map[string]
 // UpgradeHomeOpts is UpgradeHome with options.
 func UpgradeHomeOpts(ctx context.Context, srcHome, dstHome config.Home, opts HomeOptions) (map[string]Report, error) {
 	reports := map[string]Report{}
+	if err := validateHomeOptions(opts); err != nil {
+		return reports, err
+	}
 	if opts.LegacyIdentity == "" {
 		opts.LegacyIdentity = filepath.Join(string(srcHome), "customer-keys.identity")
 	}
-	if opts.DryRun {
-		tmp, err := os.MkdirTemp("", "whosqu-migratev1-dry-*")
-		if err != nil {
-			return reports, err
+	var dstAbs string
+	if !opts.DryRun {
+		if strings.TrimSpace(string(dstHome)) == "" {
+			return reports, errors.New("migratev1: destination home is required")
 		}
-		defer os.RemoveAll(tmp)
-		dstHome = config.Home(filepath.Join(tmp, "home"))
-	} else if entries, err := os.ReadDir(string(dstHome)); err == nil && len(entries) > 0 {
-		return reports, fmt.Errorf("migratev1: destination home %s is not empty", dstHome)
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return reports, fmt.Errorf("migratev1: read destination home: %w", err)
+		var err error
+		dstAbs, err = filepath.Abs(string(dstHome))
+		if err != nil {
+			return reports, fmt.Errorf("migratev1: resolve destination home: %w", err)
+		}
+		if strings.TrimSpace(string(srcHome)) != "" {
+			srcAbs, err := filepath.Abs(string(srcHome))
+			if err != nil {
+				return reports, fmt.Errorf("migratev1: resolve source home: %w", err)
+			}
+			if pathEqualOrUnder(srcAbs, dstAbs) || pathEqualOrUnder(resolveExistingPrefix(srcAbs), resolveExistingPrefix(dstAbs)) {
+				return reports, fmt.Errorf("migratev1: destination home %s must not be equal to or inside source home %s", dstHome, srcHome)
+			}
+		}
+		if info, err := os.Lstat(dstAbs); err == nil {
+			if !info.IsDir() {
+				return reports, fmt.Errorf("migratev1: destination home %s is not a directory", dstHome)
+			}
+			if existing, rerr := os.ReadDir(dstAbs); rerr != nil {
+				return reports, fmt.Errorf("migratev1: read destination home: %w", rerr)
+			} else if len(existing) > 0 {
+				return reports, fmt.Errorf("migratev1: destination home %s is not empty", dstHome)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return reports, fmt.Errorf("migratev1: stat destination home: %w", err)
+		}
 	}
 	// Check the source before anything is created.
 	_, engineErr := os.Stat(srcHome.EngineDB())
 	if engineErr != nil && !(opts.AllowMissing && errors.Is(engineErr, fs.ErrNotExist)) {
 		return reports, fmt.Errorf("migratev1: legacy engine.db: %w", engineErr)
 	}
-	entries, err := os.ReadDir(string(srcHome) + "/agents")
+	entries, err := os.ReadDir(filepath.Join(string(srcHome), "agents"))
 	if err != nil && !(opts.AllowMissing && errors.Is(err, fs.ErrNotExist)) {
 		return reports, fmt.Errorf("migratev1: legacy agents directory: %w", err)
 	}
-	if err := os.MkdirAll(string(dstHome), 0o700); err != nil {
+	// Validate --plan and --drop-profile tenant IDs against agents/ before creating any output.
+	knownTenants := map[core.TenantID]bool{}
+	for _, e := range entries {
+		id := core.TenantID(e.Name())
+		if e.IsDir() && core.ValidTenantID(id) {
+			knownTenants[id] = true
+		}
+	}
+	var optErrs []error
+	for _, tid := range sortedTenantKeys(opts.Plans) {
+		if !knownTenants[tid] {
+			optErrs = append(optErrs, fmt.Errorf("migratev1: --plan references unknown tenant %q", tid))
+		}
+	}
+	for _, tid := range sortedTenantKeys(opts.DropProfiles) {
+		if !knownTenants[tid] {
+			optErrs = append(optErrs, fmt.Errorf("migratev1: --drop-profile references unknown tenant %q", tid))
+		}
+	}
+	if len(optErrs) > 0 {
+		return reports, errors.Join(optErrs...)
+	}
+
+	// Stage into a private sibling directory (or throwaway temp dir on DryRun) and
+	// atomically rename into dstAbs only after every step succeeds.
+	var workHome config.Home
+	if opts.DryRun {
+		tmp, err := os.MkdirTemp("", "whosqu-migratev1-dry-*")
+		if err != nil {
+			return reports, err
+		}
+		defer os.RemoveAll(tmp)
+		workHome = config.Home(filepath.Join(tmp, "home"))
+		if err := os.MkdirAll(string(workHome), 0o700); err != nil {
+			return reports, err
+		}
+	} else {
+		parent := filepath.Dir(dstAbs)
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return reports, err
+		}
+		stageDir, err := os.MkdirTemp(parent, ".whosqu-migratev1-stage-*")
+		if err != nil {
+			return reports, err
+		}
+		defer os.RemoveAll(stageDir)
+		workHome = config.Home(stageDir)
+	}
+	if err := workHome.Init(); err != nil {
 		return reports, err
 	}
-	if err := dstHome.Init(); err != nil {
-		return reports, err
-	}
+
 	var errs []error
+	engineOK := false
 	if engineErr == nil {
-		rep, err := UpgradeEngineDB(ctx, srcHome.EngineDB(), dstHome.EngineDB())
+		rep, err := UpgradeEngineDB(ctx, srcHome.EngineDB(), workHome.EngineDB())
 		reports["engine"] = rep
 		if err != nil {
 			errs = append(errs, fmt.Errorf("engine.db: %w", err))
+		} else {
+			engineOK = true
 		}
 	}
-	var homeSkipped []string
+
+	var homeRep Report
+	if herr := migrateHomeFiles(srcHome, workHome, &homeRep); herr != nil {
+		errs = append(errs, herr)
+	}
+
+	var syncedTenants []core.Tenant
 	for _, e := range entries {
 		id := core.TenantID(e.Name())
 		if !e.IsDir() || !core.ValidTenantID(id) {
-			homeSkipped = append(homeSkipped, "agents/"+e.Name()+": not a valid tenant directory")
+			homeRep.Skipped = append(homeRep.Skipped, "agents/"+e.Name()+": not a valid tenant directory")
 			continue
 		}
 		srcDir, _ := srcHome.TenantDir(id)
-		dstDir, _ := dstHome.TenantDir(id)
+		dstDir, _ := workHome.TenantDir(id)
 		if err := os.MkdirAll(dstDir, 0o700); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		var skipped []string
-		var err error
-		if !opts.DryRun {
-			skipped, err = copyTree(srcDir, dstDir)
-		}
-		// Converted files are written whether or not this is a dry run, so a dry run fails
-		// exactly where a real run would.
+		skipped, err := copyTree(srcDir, dstDir, opts.DryRun)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s files: %w", id, err))
 			reports[string(id)] = Report{Skipped: skipped}
 			continue
 		}
-		rep, err := UpgradeAgentDB(ctx, filepath.Join(srcDir, "agent.db"), filepath.Join(dstDir, "agent.db"))
+		rep, err := upgrade(ctx, filepath.Join(srcDir, "agent.db"), filepath.Join(dstDir, "agent.db"), migrations.KindAgent, LegacyAgentVersion, id)
 		rep.Skipped = append(skipped, rep.Skipped...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s: %w", id, err))
-		} else if cerr := convertTenantFiles(ctx, srcDir, dstHome, id, opts, &rep); cerr != nil {
+		} else if tenant, cerr := convertTenantFiles(ctx, srcDir, workHome, id, opts, &rep); cerr != nil {
 			errs = append(errs, fmt.Errorf("tenant %s config: %w", id, cerr))
+		} else {
+			syncedTenants = append(syncedTenants, tenant)
 		}
 		reports[string(id)] = rep
 	}
-	if len(homeSkipped) > 0 {
-		reports[HomeSkipKey] = Report{Skipped: homeSkipped}
+	if engineOK && len(errs) == 0 && len(syncedTenants) > 0 {
+		if serr := syncEngineTenants(ctx, workHome.EngineDB(), syncedTenants); serr != nil {
+			errs = append(errs, fmt.Errorf("engine.db tenant sync: %w", serr))
+		} else {
+			for _, t := range syncedTenants {
+				r := reports[string(t.ID)]
+				r.Converted = append(r.Converted, fmt.Sprintf("engine.db tenants row synced (plan=%s, timezone=%s)", t.Plan, t.Timezone))
+				reports[string(t.ID)] = r
+			}
+		}
 	}
-	return reports, errors.Join(errs...)
+	if len(homeRep.Skipped) > 0 || len(homeRep.Converted) > 0 {
+		reports[HomeSkipKey] = homeRep
+	}
+	if len(errs) > 0 {
+		return reports, errors.Join(errs...)
+	}
+	if !opts.DryRun {
+		if err := os.Rename(string(workHome), dstAbs); err != nil {
+			return reports, fmt.Errorf("migratev1: publish destination home: %w", err)
+		}
+	}
+	return reports, nil
 }
 
-// copyTree copies the files of a tenant directory. The skip rules for the database, its
-// sidecars, backups and temp files apply to direct children of the tenant directory only, so
-// customer files such as files/report.bak.pdf or files/agent.db are copied. Symlinks are
-// never followed or recreated; they and every skipped file are returned. A file that is
-// neither regular, a directory nor a symlink (socket, device, fifo) is an error.
-func copyTree(src, dst string) ([]string, error) {
+func pathEqualOrUnder(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func resolveExistingPrefix(abs string) string {
+	cur := abs
+	var tail []string
+	for {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, real)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func sortedTenantKeys[V any](m map[core.TenantID]V) []core.TenantID {
+	keys := make([]core.TenantID, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	return keys
+}
+
+// migrateHomeFiles carries over home-level files (privacy-ledger.jsonl remapped from
+// "agent" to "tenant", global/rules.md, plans.yaml, and .restore-pending) and reports
+// any other top-level entries in homeRep.Skipped so nothing in a real home is silently dropped.
+func migrateHomeFiles(srcHome, dstHome config.Home, homeRep *Report) error {
+	entries, err := os.ReadDir(string(srcHome))
+	if err != nil {
+		return fmt.Errorf("migratev1: read source home: %w", err)
+	}
+	var errs []error
+	for _, e := range entries {
+		name := e.Name()
+		srcPath := filepath.Join(string(srcHome), name)
+		switch name {
+		case "engine.db", "agents":
+			continue
+		case "engine.db-wal", "engine.db-shm", "engine.db-journal":
+			homeRep.Skipped = append(homeRep.Skipped, name+": engine.db sidecar file")
+		case ledger.Name:
+			if e.Type()&fs.ModeSymlink != 0 {
+				errs = append(errs, fmt.Errorf("%s: symlink is not allowed", name))
+				continue
+			}
+			n, lerr := migratePrivacyLedger(srcPath, dstHome)
+			if lerr != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", name, lerr))
+				continue
+			}
+			homeRep.Converted = append(homeRep.Converted, fmt.Sprintf("%s: migrated %d entries (agent -> tenant)", name, n))
+		case "plans.yaml":
+			if e.Type()&fs.ModeSymlink != 0 {
+				homeRep.Skipped = append(homeRep.Skipped, name+": symlink")
+				continue
+			}
+			if !e.Type().IsRegular() {
+				errs = append(errs, fmt.Errorf("%s: unexpected file type %s", name, e.Type()))
+				continue
+			}
+			if cerr := copyFile(srcPath, dstHome.PlansFile()); cerr != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", name, cerr))
+				continue
+			}
+			homeRep.Converted = append(homeRep.Converted, "plans.yaml: copied")
+		case ledger.Pending:
+			if e.Type()&fs.ModeSymlink != 0 {
+				errs = append(errs, fmt.Errorf("%s: symlink is not allowed", name))
+				continue
+			}
+			if !e.Type().IsRegular() {
+				errs = append(errs, fmt.Errorf("%s: unexpected file type %s", name, e.Type()))
+				continue
+			}
+			if cerr := copyFile(srcPath, filepath.Join(string(dstHome), ledger.Pending)); cerr != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", name, cerr))
+				continue
+			}
+			homeRep.Converted = append(homeRep.Converted, ledger.Pending+": copied (run 'whosqu privacy apply' before serving)")
+		case "global":
+			if e.Type()&fs.ModeSymlink != 0 {
+				homeRep.Skipped = append(homeRep.Skipped, "global: symlink")
+				continue
+			}
+			if !e.IsDir() {
+				homeRep.Skipped = append(homeRep.Skipped, "global: not a directory")
+				continue
+			}
+			gEntries, gerr := os.ReadDir(srcPath)
+			if gerr != nil {
+				errs = append(errs, fmt.Errorf("global: %w", gerr))
+				continue
+			}
+			for _, ge := range gEntries {
+				gName := ge.Name()
+				if gName == "rules.md" {
+					if ge.Type()&fs.ModeSymlink != 0 {
+						homeRep.Skipped = append(homeRep.Skipped, "global/rules.md: symlink")
+						continue
+					}
+					if !ge.Type().IsRegular() {
+						errs = append(errs, fmt.Errorf("global/rules.md: unexpected file type %s", ge.Type()))
+						continue
+					}
+					if cerr := copyFile(filepath.Join(srcPath, gName), filepath.Join(string(dstHome), "global", "rules.md")); cerr != nil {
+						errs = append(errs, fmt.Errorf("global/rules.md: %w", cerr))
+						continue
+					}
+					homeRep.Converted = append(homeRep.Converted, "global/rules.md: copied")
+				} else {
+					homeRep.Skipped = append(homeRep.Skipped, "global/"+gName+": not carried over")
+				}
+			}
+		case "vault.age":
+			homeRep.Skipped = append(homeRep.Skipped, "vault.age: legacy operator vault not migrated (re-create operator-secrets.age with whosqu secret set)")
+		case "customer-keys.identity":
+			homeRep.Skipped = append(homeRep.Skipped, "customer-keys.identity: legacy decryption identity not copied to v1 home")
+		case "run":
+			homeRep.Skipped = append(homeRep.Skipped, "run: runtime directory not carried over")
+		default:
+			homeRep.Skipped = append(homeRep.Skipped, name+": not carried over")
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// migratePrivacyLedger converts a legacy privacy-ledger.jsonl (field "agent") into the v1
+// format (field "tenant"), merges it into dstHome with mode 0600, and verifies it via ledger.Read.
+func migratePrivacyLedger(srcPath string, dstHome config.Home) (int, error) {
+	f, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, errors.New("not a regular file")
+	}
+	type legacyLedgerEntry struct {
+		Version    int           `json:"v"`
+		At         int64         `json:"at"`
+		Kind       ledger.Kind   `json:"kind"`
+		Agent      core.TenantID `json:"agent"`
+		Tenant     core.TenantID `json:"tenant"`
+		Salt       string        `json:"salt"`
+		Contact    string        `json:"contact"`
+		Identities []string      `json:"identities,omitempty"`
+	}
+	var entries []ledger.Entry
+	rd := bufio.NewReaderSize(f, 1<<20)
+	for lineNo := 1; ; lineNo++ {
+		line, rerr := rd.ReadBytes('\n')
+		complete := rerr == nil
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return 0, rerr
+		}
+		if strings.TrimSpace(string(line)) != "" {
+			var raw legacyLedgerEntry
+			if err := json.Unmarshal(line, &raw); err != nil {
+				return 0, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			tid := raw.Tenant
+			if tid == "" {
+				tid = raw.Agent
+			}
+			entries = append(entries, ledger.Entry{
+				Version:    raw.Version,
+				At:         raw.At,
+				Kind:       raw.Kind,
+				Tenant:     tid,
+				Salt:       raw.Salt,
+				Contact:    raw.Contact,
+				Identities: raw.Identities,
+			})
+		}
+		if !complete {
+			break
+		}
+	}
+	if len(entries) == 0 {
+		return 0, nil
+	}
+	merged, err := ledger.Merge(dstHome, entries)
+	if err != nil {
+		return 0, err
+	}
+	verified, err := ledger.Read(ledger.Path(dstHome))
+	if err != nil {
+		return 0, fmt.Errorf("verify migrated ledger: %w", err)
+	}
+	if len(verified) != len(merged) {
+		return 0, fmt.Errorf("verify migrated ledger: read %d entries, want %d", len(verified), len(merged))
+	}
+	return len(verified), nil
+}
+
+func syncEngineTenants(ctx context.Context, engineDBPath string, tenants []core.Tenant) error {
+	db, err := store.Open(ctx, engineDBPath, migrations.KindEngine)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	for _, t := range tenants {
+		tz := t.Timezone
+		if tz == "" {
+			tz = "UTC"
+		}
+		lead := 0
+		if t.Lead {
+			lead = 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tenants (id, name, paused, plan, timezone, lead, created_at)
+			VALUES (?, ?, 0, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET plan = excluded.plan, timezone = excluded.timezone, lead = excluded.lead`,
+			string(t.ID), t.Name, t.Plan, tz, lead, now); err != nil {
+			return fmt.Errorf("tenant %s: %w", t.ID, err)
+		}
+	}
+	return tx.Commit()
+}
+
+// copyTree copies (or, when dryRun is true, validates without copying bytes) the files of a
+// tenant directory. The skip rules for the database, its sidecars, backups and temp files
+// apply to direct children of the tenant directory only, so customer files such as
+// files/report.bak.pdf or files/agent.db are copied. Symlinks are never followed or
+// recreated; they and every skipped file are returned. A file that is neither regular, a
+// directory nor a symlink (socket, device, fifo) is an error.
+func copyTree(src, dst string, dryRun bool) ([]string, error) {
 	var skipped []string
 	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -662,6 +1106,9 @@ func copyTree(src, dst string) ([]string, error) {
 		}
 		target := filepath.Join(dst, rel)
 		if d.IsDir() {
+			if dryRun {
+				return nil
+			}
 			return os.MkdirAll(target, 0o700)
 		}
 		if !d.Type().IsRegular() {
@@ -677,9 +1124,219 @@ func copyTree(src, dst string) ([]string, error) {
 				return nil
 			}
 		}
+		if dryRun {
+			f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			if err != nil {
+				return err
+			}
+			info, serr := f.Stat()
+			cerr := f.Close()
+			if serr != nil {
+				return serr
+			}
+			if cerr != nil {
+				return cerr
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%s: not a regular file", rel)
+			}
+			return nil
+		}
 		return copyFile(path, target)
 	})
 	return skipped, err
+}
+
+// rewriteQueuePayloads rewrites legacy "whatsmeow" channel references inside
+// non-terminal inbox and outbox payload_json blobs so pending sends deliver on wa-bridge,
+// and backfills missing TenantID on non-terminal outbox payloads so outbox.Claim does not
+// dead-letter in-flight legacy rows.
+func rewriteQueuePayloads(ctx context.Context, conn dbx, tenant core.TenantID) error {
+	for _, tbl := range []string{"inbox", "outbox"} {
+		rows, err := conn.QueryContext(ctx, fmt.Sprintf("SELECT id, payload_json FROM %s WHERE state IN ('pending', 'claimed')", tbl))
+		if err != nil {
+			return fmt.Errorf("migratev1: %s payload scan: %w", tbl, err)
+		}
+		type item struct {
+			id      any
+			payload string
+		}
+		var pending []item
+		for rows.Next() {
+			var it item
+			if err := rows.Scan(&it.id, &it.payload); err != nil {
+				rows.Close()
+				return fmt.Errorf("migratev1: %s payload scan: %w", tbl, err)
+			}
+			pending = append(pending, it)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return fmt.Errorf("migratev1: %s payload scan: %w", tbl, err)
+		}
+		for _, it := range pending {
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(it.payload), &doc); err != nil || doc == nil {
+				continue
+			}
+			changed := false
+			for _, key := range []string{"Channel", "channel"} {
+				if v, ok := doc[key].(string); ok && v == "whatsmeow" {
+					doc[key] = "wa-bridge"
+					changed = true
+				}
+			}
+			if tbl == "outbox" && tenant != "" && setMissingTenantID(doc, tenant) {
+				changed = true
+			}
+			if !changed {
+				continue
+			}
+			updated, err := json.Marshal(doc)
+			if err != nil {
+				return fmt.Errorf("migratev1: %s payload encode: %w", tbl, err)
+			}
+			if _, err := conn.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET payload_json = ? WHERE id = ?", tbl), string(updated), it.id); err != nil {
+				return fmt.Errorf("migratev1: %s payload update: %w", tbl, err)
+			}
+		}
+	}
+	return nil
+}
+
+func setMissingTenantID(doc map[string]any, tenant core.TenantID) bool {
+	hasTenant := false
+	for k, v := range doc {
+		if !strings.EqualFold(k, "TenantID") {
+			continue
+		}
+		if v == nil {
+			delete(doc, k)
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			delete(doc, k)
+			continue
+		}
+		hasTenant = true
+	}
+	if hasTenant {
+		return false
+	}
+	doc["TenantID"] = string(tenant)
+	return true
+}
+
+// backfillConversationPrincipals populates conversations.principal_id (new in v1) for
+// migrated direct chats using messages.contact_id first and contact_identities as fallback.
+func backfillConversationPrincipals(ctx context.Context, conn dbx) error {
+	rows, err := conn.QueryContext(ctx, "SELECT id, channel, chat_id FROM conversations WHERE group_id = '' AND principal_id = ''")
+	if err != nil {
+		return fmt.Errorf("migratev1: conversations scan: %w", err)
+	}
+	type convRow struct {
+		id, channel, chatID string
+	}
+	var convs []convRow
+	for rows.Next() {
+		var c convRow
+		if err := rows.Scan(&c.id, &c.channel, &c.chatID); err != nil {
+			rows.Close()
+			return fmt.Errorf("migratev1: conversations scan: %w", err)
+		}
+		convs = append(convs, c)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return fmt.Errorf("migratev1: conversations scan: %w", err)
+	}
+	for _, c := range convs {
+		var principal string
+		err := conn.QueryRowContext(ctx, `SELECT contact_id FROM messages
+			WHERE conversation_id = ? AND role = 'user' AND contact_id IS NOT NULL AND contact_id != ''
+			ORDER BY seq DESC LIMIT 1`, c.id).Scan(&principal)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("migratev1: backfill principal from messages: %w", err)
+		}
+		if principal == "" {
+			principal, err = lookupPrincipalByChatID(ctx, conn, c.channel, c.chatID)
+			if err != nil {
+				return fmt.Errorf("migratev1: backfill principal from identities: %w", err)
+			}
+		}
+		if principal != "" {
+			if _, err := conn.ExecContext(ctx, "UPDATE conversations SET principal_id = ? WHERE id = ?", principal, c.id); err != nil {
+				return fmt.Errorf("migratev1: update conversation principal: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func lookupPrincipalByChatID(ctx context.Context, conn dbx, channel, chatID string) (string, error) {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return "", nil
+	}
+	platform := channel
+	switch channel {
+	case "wa-bridge", "whatsmeow", "whatsapp", "cloudapi":
+		platform = "whatsapp"
+	}
+	candidates := []string{chatID}
+	if platform == "whatsapp" {
+		user, server, ok := strings.Cut(chatID, "@")
+		if ok {
+			user, _, _ = strings.Cut(user, ":")
+			server = strings.ToLower(server)
+			if server == "c.us" {
+				server = "s.whatsapp.net"
+			}
+			stripped := user + "@" + server
+			if stripped != chatID {
+				candidates = append(candidates, stripped)
+			}
+			if server == "s.whatsapp.net" && user != "" {
+				candidates = append(candidates, user)
+			}
+		} else {
+			digits := strings.Map(func(r rune) rune {
+				if r >= '0' && r <= '9' {
+					return r
+				}
+				return -1
+			}, chatID)
+			if digits != "" && digits != chatID {
+				candidates = append(candidates, digits)
+			}
+		}
+	}
+	placeholders := make([]string, len(candidates))
+	args := make([]any, 0, 1+len(candidates))
+	args = append(args, platform)
+	for i, v := range candidates {
+		placeholders[i] = "?"
+		args = append(args, v)
+	}
+	q := "SELECT DISTINCT contact_id FROM contact_identities WHERE platform = ? AND value IN (" + strings.Join(placeholders, ",") + ")"
+	rows, err := conn.QueryContext(ctx, q, args...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var matched []string
+	for rows.Next() {
+		var cid string
+		if err := rows.Scan(&cid); err != nil {
+			return "", err
+		}
+		matched = append(matched, cid)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(matched) == 1 {
+		return matched[0], nil
+	}
+	return "", nil
 }
 
 // sanitizeAgentAudit runs the audit redactor over the free-text columns of migrated audit_log

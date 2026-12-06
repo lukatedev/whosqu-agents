@@ -33,6 +33,7 @@ var ErrLifecycleBusy = errors.New("engine: lifecycle operation in progress")
 type liveChannel struct {
 	spec           ChannelSpec
 	outboundChats  []string
+	consentEnabled bool
 	consentVersion string
 	ch             ext.Channel
 	cancel         context.CancelFunc
@@ -71,7 +72,7 @@ func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtC
 		chats := rtCfg.OutboundChats(spec)
 		slices.Sort(chats)
 		if prev, ok := preserve[key]; ok && spec.Type == wabridge.Kind && channelSpecEqual(prev.spec, spec) &&
-			prev.consentVersion == rtCfg.Consent.Version && slices.Equal(prev.outboundChats, chats) {
+			prev.consentEnabled == rtCfg.Consent.Enabled && prev.consentVersion == rtCfg.Consent.Version && slices.Equal(prev.outboundChats, chats) {
 			built[key] = prev
 			continue
 		}
@@ -86,7 +87,11 @@ func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtC
 			chats,
 			e.opts.Log.With("tenant", string(tid), "channel", spec.Type),
 		)
-		optIn := assemble.ConsentOptIn{Tenant: tid, Version: rtCfg.Consent.Version}
+		optInVersion := ""
+		if rtCfg.Consent.Enabled {
+			optInVersion = rtCfg.Consent.Version
+		}
+		optIn := assemble.ConsentOptIn{Tenant: tid, Version: optInVersion}
 		factories := e.channelFactories(deps, optIn)
 		fac := factories[spec.Type]
 		var ch ext.Channel
@@ -106,7 +111,7 @@ func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtC
 			e.opts.Log.Error("channel unavailable", "tenant", string(tid), "channel", spec.Type, "error", failed[key])
 			continue
 		}
-		built[key] = &liveChannel{spec: spec, ch: ch, outboundChats: chats, consentVersion: rtCfg.Consent.Version}
+		built[key] = &liveChannel{spec: spec, ch: ch, outboundChats: chats, consentEnabled: rtCfg.Consent.Enabled, consentVersion: rtCfg.Consent.Version}
 	}
 	return built, failed, nil
 }

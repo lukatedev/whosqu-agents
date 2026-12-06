@@ -292,6 +292,21 @@ func RunDoctor(ctx context.Context, home config.Home, security bool) DoctorRepor
 					rep.add("fail", "mcp", "tenant %s stdio mcp %s requires bubblewrap sandbox (unavailable)", tid, mName)
 				}
 			}
+			mergedPrices := rtCfg.MergedPrices()
+			for _, p := range ag.Profiles {
+				for _, model := range p.Models {
+					if strings.HasPrefix(model, "fake/") {
+						continue
+					}
+					if _, ok := mergedPrices[model]; !ok {
+						lvl := "warn"
+						if security {
+							lvl = "fail"
+						}
+						rep.add(lvl, "prices", "tenant %s profile %s model %q has no price in default catalog or runtime.yaml prices", tid, p.ID, model)
+					}
+				}
+			}
 		}
 
 		// Verify agent.db integrity and audit_log hash chain if DB exists.

@@ -33,6 +33,17 @@ type plansFile struct {
 // DefaultPlans returns neutral generic plan tiers with bounded defaults.
 func DefaultPlans() map[string]ext.PlanSpec {
 	return map[string]ext.PlanSpec{
+		"development": {
+			Name:                "development",
+			DailyAIRequests:     500,
+			DailyToolCalls:      1000,
+			DailyCostMicroUSD:   5_000_000, // $5/day
+			GuestSharePercent:   25,
+			OwnerReservePercent: 25,
+			DBMaxMB:             128,
+			MediaMaxMB:          256,
+			MaxProfiles:         8,
+		},
 		"starter": {
 			Name:                "starter",
 			DailyAIRequests:     200,
