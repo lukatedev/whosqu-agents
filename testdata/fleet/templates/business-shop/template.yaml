@@ -1,0 +1,31 @@
+schema_version: 1
+id: business-shop
+name: Tienda con catalogo
+description: "Starter shop agent (catalog, orders and handoff to a person). The example catalog must be replaced."
+version: 1.0.0
+kind: commercial
+language: es-CO
+timezone: America/Bogota
+paused: true
+required_facts: [owner_contact]
+facts:
+  owner_contact: "Who receives orders and handoffs, for example a WhatsApp number. Without one, escalations fail."
+tools: [kb_search, kb_read, escalate_human, find_media, send_media]
+profiles:
+  customer:
+    public: true
+    persona: profiles/customer/persona.md
+    rules: profiles/customer/rules.md
+    tools: [kb_search, kb_read, escalate_human, find_media, send_media]
+    collections: [tienda]
+knowledge:
+  - knowledge/catalogo.md
+  - knowledge/preguntas-frecuentes.md
+price_guard_sources: [knowledge/catalogo.md]
+handoff: true
+limits: {daily_usd: 1, monthly_usd: 20, per_minute: 6, burst: 4, max_model_calls: 6, max_output_tokens: 700, idle_reset: 24h}
+consent:
+  enabled: true
+  version: draft-1
+  notice: consent.md
+  accept: [acepto]

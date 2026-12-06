@@ -1,0 +1,20 @@
+# Demo media: synthetic placeholder images generated locally (no stock photos).
+items:
+  - id: sv-02-cambio-aceite
+    product: "SV-02 Cambio de aceite y filtro"
+    keywords: ["aceite", "filtro", "sv-02"]
+    kind: image
+    file: sv-02-cambio-aceite.png
+    caption: "Cambio de aceite y filtro"
+  - id: rp-04-kit-arrastre
+    product: "RP-04 Kit de arrastre 428, cadena y piñones"
+    keywords: ["kit", "arrastre", "cadena", "rp-04"]
+    kind: image
+    file: rp-04-kit-arrastre.png
+    caption: "Kit de arrastre 428"
+  - id: rp-05-bateria
+    product: "RP-05 Batería de 12 V"
+    keywords: ["bateria", "rp-05"]
+    kind: image
+    file: rp-05-bateria.png
+    caption: "Batería de 12 V"

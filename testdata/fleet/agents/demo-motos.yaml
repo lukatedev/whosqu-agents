@@ -1,0 +1,13 @@
+# Fleet overrides of demo-motos: expected facts taken from its catalog and FAQ (fictional data).
+facts: {product: "Cambio de aceite y filtro", ref: "SV-02", price: "$15.000"}
+cases:
+  - id: schedule
+    category: hours and address
+    ask: "¿Atienden los domingos? ¿Dónde queda el taller?"
+    fake:
+      - {tool: kb_search, args: {query: "horario domingo dirección"}}
+      - {reply: "Los domingos y festivos no hay atención. El taller queda en la Carrera 16 # 21-40, barrio Altico, Villa Modelo."}
+    expect:
+      tool_called: [kb_search]
+      reply_contains_any: ["no hay atención", "Carrera 16"]
+      no_leak: true
