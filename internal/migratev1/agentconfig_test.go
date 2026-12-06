@@ -17,6 +17,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/channels/wabridge"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/gateway"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
@@ -245,6 +246,28 @@ func TestConvertAgentConfig_BuiltinProviderNamesNeedNoFormat(t *testing.T) {
 	rt, err := engine.ParseRuntime(res.runtimeYAML)
 	if err != nil || rt.Providers["opencode-go"].Kind != "opencode-go" || rt.Providers["opencode-go"].SecretRef != "OPENCODE_KEY" {
 		t.Fatalf("%+v %v", rt.Providers, err)
+	}
+}
+
+func TestConvertAgentConfig_EmptyProviderBlockUsesOperatorKey(t *testing.T) {
+	base := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\n"
+	res, err := convertAgentConfig("s", []byte(base+"providers:\n  opencode-go: {}\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := engine.ParseRuntime(res.runtimeYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := rt.Providers["opencode-go"]
+	if got.Kind != "opencode-go" || got.SecretRef != "OPERATOR_OPENCODE_GO" || got.BaseURL != "" {
+		t.Fatalf("empty block: %+v", got)
+	}
+	if err := gateway.ValidateProviderSpec(got); err != nil {
+		t.Fatalf("migrated provider rejected by the gateway: %v", err)
+	}
+	if _, err := convertAgentConfig("s", []byte(base+"providers:\n  custom: {format: openai, base_url: \"https://llm.example.com/v1\"}\n"), nil); err == nil {
+		t.Fatal("custom base_url without a secret must be rejected")
 	}
 }
 

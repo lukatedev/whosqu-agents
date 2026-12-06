@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -92,4 +93,20 @@ func splitModel(ref string) (provider, model string, ok bool) {
 
 func validProviderSpec(spec ProviderSpec) bool {
 	return spec.Kind != "" && spec.SecretRef != "" && (spec.BaseURL == "" || httpx.ValidateBaseURL(spec.BaseURL) == nil)
+}
+
+// ValidateProviderSpec reports why the gateway would reject spec as invalid provider
+// configuration, or nil when it accepts it.
+func ValidateProviderSpec(spec ProviderSpec) error {
+	switch {
+	case spec.Kind == "":
+		return errors.New("kind is empty")
+	case spec.SecretRef == "":
+		return errors.New("secret reference is empty")
+	case spec.BaseURL != "":
+		if err := httpx.ValidateBaseURL(spec.BaseURL); err != nil {
+			return fmt.Errorf("base_url: %w", err)
+		}
+	}
+	return nil
 }

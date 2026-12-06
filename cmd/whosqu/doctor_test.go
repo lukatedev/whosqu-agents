@@ -82,6 +82,40 @@ profiles:
 		}
 	})
 
+	t.Run("unknown plan fails", func(t *testing.T) {
+		home := setupHardenedHome(t, strings.Replace(safeYAML, "plan: starter", "plan: no-such-plan", 1))
+		rep := RunDoctor(t.Context(), home, true)
+		if !rep.HasFailures() {
+			t.Fatal("expected doctor --security to fail on an unknown plan")
+		}
+	})
+
+	t.Run("invalid provider config fails", func(t *testing.T) {
+		for name, rt := range map[string]string{
+			"empty secret ref": "providers:\n  opencode-go: {kind: opencode-go, secretref: \"\"}\n",
+			"empty kind":       "providers:\n  x: {kind: \"\", secretref: OPERATOR_X}\n",
+		} {
+			home := setupHardenedHome(t, safeYAML)
+			dir, _ := home.TenantDir("shop")
+			if err := os.WriteFile(filepath.Join(dir, "runtime.yaml"), []byte(rt), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rep := RunDoctor(t.Context(), home, true)
+			if !rep.HasFailures() {
+				t.Errorf("%s: expected doctor --security to fail on invalid provider config", name)
+			}
+		}
+		home := setupHardenedHome(t, safeYAML)
+		dir, _ := home.TenantDir("shop")
+		ok := "providers:\n  opencode-go: {kind: opencode-go, secretref: OPERATOR_OPENCODE_GO}\n"
+		if err := os.WriteFile(filepath.Join(dir, "runtime.yaml"), []byte(ok), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if rep := RunDoctor(t.Context(), home, true); rep.HasFailures() {
+			t.Fatalf("valid built-in provider rejected: %+v", rep.Findings)
+		}
+	})
+
 	t.Run("loose permissions fail", func(t *testing.T) {
 		home := setupHardenedHome(t, safeYAML)
 		dbPath, _ := home.TenantDB("shop")
