@@ -1,0 +1,123 @@
+name: Synthetic Shop
+timezone: America/Bogota
+plan: starter
+lead: true
+paused: true
+profiles:
+  customer:
+    public: true
+    tools: [lookup_product]
+    collections: [catalog]
+    channels: [whatsmeow, telegram]
+    models: [gemini/gemini-2.5-flash]
+    grounding: true
+  owner:
+    public: false
+    tools: [memory_search]
+    mcp_servers: [docs]
+    collections: [catalog]
+    channels: [whatsmeow]
+    models: [gemini/gemini-2.5-flash]
+    thinking: high
+    search_without_approval: true
+routes:
+  - {match: default, profile: customer}
+  - {channel: whatsmeow, account: main, match: sender, value: "573000000000", profile: owner}
+  - {channel: telegram, match: channel, profile: customer}
+embeddings: gemini/text-embedding-004
+memory_judge: gemini/gemini-2.5-flash
+owners:
+  - {platform: whatsapp, id: "573000000000", chat: "573000000000@s.whatsapp.net"}
+approvers:
+  - {platform: whatsapp, id: "573000000001"}
+  - {platform: telegram, id: "5"}
+channels:
+  - type: whatsmeow
+    account: main
+    options: {label: synthetic}
+  - type: telegram
+    account: bot
+alerts:
+  destinations:
+    - {channel: whatsmeow, account: main, chat: "573000000000"}
+  channel_grace: 3m
+  queue_age: 10m
+  cooldown: 2h
+  backup_max_age: 48h
+budget:
+  daily_tokens: 500000
+  monthly_tokens: -1
+  daily_usd: 2.5
+  monthly_usd: 30
+  warn_percent: 70
+rate_limits:
+  user: {per_minute: 12, burst: 6}
+  chat: {per_minute: 20, burst: 10}
+  agent: {per_minute: 60, burst: 30}
+audit_retention_days: 30
+providers:
+  gemini: {customer_key: true}
+  custom: {format: openai, base_url: "https://llm.example.com/v1", secret: CUSTOM_API_KEY}
+loop:
+  max_model_calls: 5
+  tool_timeout: 20s
+  turn_timeout: 2m
+  max_context_tokens: 16000
+  max_output_tokens: 800
+session:
+  idle_reset: 30m
+  daily_reset_hour: 4
+consent:
+  version: v2
+  notice: Synthetic notice text
+  accept: [acepto]
+  enabled: true
+  opt_out: [stop]
+  opt_in: [alta]
+handoff:
+  enabled: true
+  keywords: [asesor]
+price_guard:
+  sources: [knowledge/catalog.md]
+demo:
+  escalate_to: {platform: whatsapp, id: "573000000009"}
+consolidation:
+  mode: "off"
+mcp:
+  docs:
+    command: /usr/bin/true
+    sha256: 0000000000000000000000000000000000000000000000000000000000000000
+    write_tools: [save_doc]
+delegate:
+  max_model_calls: 3
+  max_tokens: 1000
+  max_usd: 0.5
+  timeout: 1m
+prices:
+  gemini/gemini-2.5-flash: {input: 1, cached: 0.1, output: 2}
+retention_days: 365
+outbound:
+  allow:
+    - {channel: whatsmeow, account: main, chat: "573000000000"}
+  allow_owners: true
+  send_per_hour: 5
+  files:
+    dirs: [outbox]
+    max_mb: 10
+jobs:
+  - name: daily
+    kind: agent_prompt
+    cron: "0 8 * * *"
+    profile: owner
+    prompt: Summarize the day
+    deliver_to:
+      - {channel: whatsmeow, account: main, chat: "573000000000"}
+    catchup_minutes: 15
+guest_share_percent: 30
+debounce: 2s
+debounce_max_hold: 8s
+execution:
+  profile: owner
+  targets:
+    local: {}
+  project_roots: ["~/Projects/*"]
