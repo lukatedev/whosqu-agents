@@ -54,6 +54,17 @@ The package map and the contract-freeze rules are in [`CLAUDE.md`](CLAUDE.md).
 - Optional, for the knowledge-base brain: [uv](https://docs.astral.sh/uv/) and a `llama-server` build with the embedding models (see [`docs/dependencies.md`](docs/dependencies.md)).
 - A model provider key (for example Gemini).
 
+## Releases & Installation
+
+> [!WARNING]
+> **Do not compile from `main` for regular use.** All active work happens directly on `main`, so `main` always contains unfinished or experimental changes that may break.
+>
+> **Use [GitHub Releases](https://github.com/lukatedev/whosqu-agents/releases)** for approved builds marked safe for use:
+> - **Precompiled packages** (recommended): ready-to-install packages for **Arch Linux** (`.pkg.tar.zst`), **Debian / Ubuntu** (`.deb`), and **Fedora / RHEL** (`.rpm`), plus `SHA256SUMS.txt`.
+> - **Compile from source**: if you want to build from source, download the **`whosqu-agents-<version>-src.tar.gz`** attached to the release instead of cloning `main`.
+>
+> We do not use separate pre-releases; each GitHub Release is an approved milestone as we iterate toward a stable `1.0.0`. See [`docs/releases.md`](docs/releases.md) for install commands and checksum verification.
+
 ## Setup
 
 Build:

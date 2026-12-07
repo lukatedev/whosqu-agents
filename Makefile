@@ -4,7 +4,7 @@ GOCACHE     ?= /tmp/whosqu-go-cache
 export GOCACHE
 PKGS        ?= ./...
 
-.PHONY: build release test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval bench-capacity
+.PHONY: build release packages test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval bench-capacity
 
 # Dev build: native architecture, fixed GOCACHE, no -trimpath for fast incremental relinks.
 build:
@@ -16,6 +16,19 @@ release:
 	@mkdir -p dist/amd64 dist/arm64
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o dist/amd64/ ./cmd/...
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o dist/arm64/ ./cmd/...
+
+# Approved release packages (.pkg.tar.zst, .deb, .rpm), source tarball, and SHA256SUMS.txt.
+VERSION ?= 0.0.1
+NFPM    ?= github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
+packages:
+	@mkdir -p dist/amd64 dist/packages
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o dist/amd64/whosqu ./cmd/whosqu
+	cd cmd/whosqu-wa-bridge && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o ../../dist/amd64/whosqu-wa-bridge .
+	ARCH=amd64 VERSION=$(VERSION) $(GO) run $(NFPM) package -f packaging/nfpm.yaml -p archlinux -t dist/packages/
+	ARCH=amd64 VERSION=$(VERSION) $(GO) run $(NFPM) package -f packaging/nfpm.yaml -p deb -t dist/packages/
+	ARCH=amd64 VERSION=$(VERSION) $(GO) run $(NFPM) package -f packaging/nfpm.yaml -p rpm -t dist/packages/
+	git archive --format=tar.gz --prefix=whosqu-agents-$(VERSION)/ -o dist/packages/whosqu-agents-$(VERSION)-src.tar.gz HEAD
+	cd dist/packages && sha256sum *.pkg.tar.zst *.deb *.rpm whosqu-agents-$(VERSION)-src.tar.gz > SHA256SUMS.txt
 
 test:
 	CGO_ENABLED=0 $(GO) test -p 4 $(PKGS)

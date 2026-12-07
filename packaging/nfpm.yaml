@@ -1,0 +1,33 @@
+name: whosqu-agents
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: net
+priority: optional
+maintainer: "Whosqu Contributors <noreply@whosqu.com>"
+description: |
+  Self-hosted, multi-tenant AI agent engine for customer chat.
+  Includes the whosqu daemon/CLI and the isolated whosqu-wa-bridge process.
+homepage: "https://github.com/lukatedev/whosqu-agents"
+license: "AGPL-3.0-only"
+
+recommends:
+  - bubblewrap
+
+contents:
+  - src: ./dist/${ARCH}/whosqu
+    dst: /usr/bin/whosqu
+    file_info:
+      mode: 0755
+  - src: ./dist/${ARCH}/whosqu-wa-bridge
+    dst: /usr/bin/whosqu-wa-bridge
+    file_info:
+      mode: 0755
+  - src: ./README.md
+    dst: /usr/share/doc/whosqu-agents/README.md
+    file_info:
+      mode: 0644
+  - src: ./LICENSE
+    dst: /usr/share/licenses/whosqu-agents/LICENSE
+    file_info:
+      mode: 0644
