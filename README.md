@@ -1,14 +1,31 @@
-<p align="center">
+<div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-    <img alt="whosqu agents" src="docs/assets/logo.svg" width="420">
+    <source
+      media="(prefers-color-scheme: dark)"
+      srcset="docs/assets/logo-dark.svg"
+    >
+    <img
+      src="docs/assets/logo.svg"
+      alt="whosqu agents"
+      width="320"
+    >
   </picture>
-</p>
 
-<p align="center"><strong>A self-hosted, multi-tenant AI agent engine for customer chat: one small Go daemon, many isolated agents, deny-by-default tools.</strong></p>
+  <p>
+    <strong>
+      A self-hosted, multi-tenant AI agent engine for customer chat:
+      <br>
+      one small Go daemon, many isolated agents, deny-by-default tools.
+    </strong>
+  </p>
 
-whosqu agents runs many business agents (one per tenant) on a single cheap server. Each agent answers customers on a chat channel in their language, uses only the tools its profile allows, keeps its own encrypted data, and hands the conversation to a person when it should.
-
+  <p>
+    whosqu agents runs many business agents (one per tenant) on a single cheap server.
+    Each agent answers customers on a chat channel in their language, uses only
+    the tools its profile allows, keeps its own encrypted data, and hands
+    the conversation to a person when it should.
+  </p>
+</div>
 ## Features
 
 - **Multi-tenant by construction.** One SQLite database, one age-encrypted secret vault and one confined file tree per agent. Identity always comes from the invocation, never from model output.
