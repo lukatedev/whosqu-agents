@@ -190,6 +190,30 @@ func retryAfter(h http.Header) time.Duration {
 	return d
 }
 
+// retryAfterOf prefers the Retry-After header and falls back to the
+// google.rpc.RetryInfo retryDelay ("34s") that Gemini puts in the error body.
+func retryAfterOf(h http.Header, body []byte) time.Duration {
+	if d := retryAfter(h); d > 0 {
+		return d
+	}
+	var env struct {
+		Error struct {
+			Details []struct {
+				RetryDelay string `json:"retryDelay"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &env) != nil {
+		return 0
+	}
+	for _, d := range env.Error.Details {
+		if v, err := time.ParseDuration(d.RetryDelay); err == nil && v > 0 {
+			return min(v, time.Hour)
+		}
+	}
+	return 0
+}
+
 // billingCodes mark rate-limit-shaped failures that will not clear by waiting.
 var billingCodes = map[string]bool{"insufficient_quota": true, "billing_not_active": true,
 	"billing_hard_limit_reached": true, "credit_balance_too_low": true}
@@ -259,7 +283,7 @@ func (c Client) Post(ctx context.Context, path string, request, response any) er
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-		d := &Detail{Code: errorCode(body), RetryAfter: retryAfter(res.Header), msg: "provider rejected HTTP request"}
+		d := &Detail{Code: errorCode(body), RetryAfter: retryAfterOf(res.Header, body), msg: "provider rejected HTTP request"}
 		retryable := res.StatusCode == 408 || res.StatusCode == 429 || res.StatusCode >= 500
 		if billingCodes[strings.ToLower(d.Code)] {
 			retryable = false

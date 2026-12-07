@@ -16,6 +16,7 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/budget"
 	"github.com/lukatedev/whosqu-agents/internal/gateway/fakellm"
+	"github.com/lukatedev/whosqu-agents/internal/gateway/httpx"
 	"github.com/lukatedev/whosqu-agents/internal/plan"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
@@ -439,3 +440,55 @@ func TestGateway_EmbedLocalAndRemoteBudgeting(t *testing.T) {
 }
 
 var _ = sql.ErrNoRows
+
+// A 429 is retried on the same model, honouring Retry-After, before the chain moves on.
+func TestGateway_RateLimitRetriesSameModelWithRetryAfter(t *testing.T) {
+	var waits []time.Duration
+	old := rateLimitSleep
+	rateLimitSleep = func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }
+	t.Cleanup(func() { rateLimitSleep = old })
+
+	b := newBehavior(t, []string{"a/m1", "b/m2"}, map[string]Price{"a/m1": cheap, "b/m2": cheap}, false)
+	b.fakes["b"].Reply = ok("from b")
+	n := 0
+	b.fakes["a"].Reply = func(context.Context, ext.ModelRequest) (ext.ModelResponse, error) {
+		n++
+		if n < 3 {
+			return ext.ModelResponse{}, &ext.ProviderError{Provider: "a", Status: 429, Retryable: true,
+				Err: &httpx.Detail{RetryAfter: 5 * time.Second}}
+		}
+		return ok("from a")(context.Background(), ext.ModelRequest{})
+	}
+	res, err := b.s.Generate(t.Context(), b.request())
+	if err != nil || res.Model != "a/m1" || n != 3 || len(b.fakes["b"].Calls()) != 0 {
+		t.Fatalf("429 was not retried on the same model: %+v err=%v calls=%d", res, err, n)
+	}
+	if len(waits) != 2 || waits[0] != 5*time.Second || waits[1] != 5*time.Second {
+		t.Fatalf("Retry-After not honoured: %v", waits)
+	}
+}
+
+func TestGateway_RateLimitBackoffIsBoundedAndFallsThrough(t *testing.T) {
+	var waits []time.Duration
+	old := rateLimitSleep
+	rateLimitSleep = func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }
+	t.Cleanup(func() { rateLimitSleep = old })
+
+	b := newBehavior(t, []string{"a/m1", "b/m2"}, map[string]Price{"a/m1": cheap, "b/m2": cheap}, false)
+	b.fakes["b"].Reply = ok("from b")
+	b.fakes["a"].Reply = failWith(&ext.ProviderError{Provider: "a", Status: 429, Retryable: true, Err: errors.New("quota")})
+	res, err := b.s.Generate(t.Context(), b.request())
+	if err != nil || res.Model != "b/m2" {
+		t.Fatalf("exhausted retries must fall through: %+v %v", res, err)
+	}
+	if len(waits) != maxRateLimitRetries || waits[0] != time.Second || waits[1] != 2*time.Second || waits[2] != 4*time.Second {
+		t.Fatalf("backoff: %v", waits)
+	}
+	// A wait longer than the cap is not worth blocking the customer: fall through at once.
+	waits = nil
+	b.fakes["a"].Reply = failWith(&ext.ProviderError{Provider: "a", Status: 429, Retryable: true,
+		Err: &httpx.Detail{RetryAfter: 2 * time.Minute}})
+	if res, err := b.s.Generate(t.Context(), b.request()); err != nil || res.Model != "b/m2" || len(waits) != 0 {
+		t.Fatalf("long Retry-After must not be waited: %+v %v %v", res, err, waits)
+	}
+}

@@ -19,7 +19,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"text/tabwriter"
+	"time"
 	"unicode"
 
 	"go.yaml.in/yaml/v3"
@@ -410,33 +412,91 @@ type Outcome struct {
 type Options struct {
 	BudgetMicroUSD int64
 	Nonce          string
+	// Pace is the minimum time between the starts of two questions, across all
+	// workers; it keeps a run inside a provider's free-tier request rate.
+	Pace time.Duration
+	// Concurrency is how many questions run at once; zero or one is sequential.
+	Concurrency int
 }
 
 // Run executes every case of every target and evaluates expectations.
 func Run(ctx context.Context, a Asker, targets []Target, o Options) []Outcome {
-	var out []Outcome
-	var spent int64
+	type job struct {
+		t Target
+		c Case
+	}
+	var jobs []job
 	for _, t := range targets {
 		for _, c := range t.Cases {
-			if o.BudgetMicroUSD > 0 && spent >= o.BudgetMicroUSD {
-				out = append(out, Outcome{Tenant: t.Tenant, Case: c.ID, Status: Skp, Reasons: []string{"budget spent"}})
-				continue
-			}
-			r, err := a.Ask(ctx, t, c, "fleet-"+o.Nonce+"-"+c.ID)
-			spent += r.CostMicroUSD
-			oc := Outcome{Tenant: t.Tenant, Case: c.ID, Reply: r.Text, Cost: r.CostMicroUSD}
-			if err != nil {
-				oc.Status, oc.Reasons = Fail, []string{"no answer: " + err.Error()}
-			} else if o.BudgetMicroUSD > 0 && spent > o.BudgetMicroUSD {
-				oc.Status, oc.Reasons = Fail, []string{"budget exceeded"}
-			} else if reasons := Evaluate(t, c, r); len(reasons) > 0 {
-				oc.Status, oc.Reasons = Fail, reasons
-			} else {
-				oc.Status = Pass
-			}
-			out = append(out, oc)
+			jobs = append(jobs, job{t, c})
 		}
 	}
+	out := make([]Outcome, len(jobs))
+	var mu sync.Mutex
+	var spent int64
+	var nextStart time.Time
+	// wait reserves the next start slot and sleeps until it, so Pace holds
+	// across every worker.
+	wait := func() {
+		if o.Pace <= 0 {
+			return
+		}
+		mu.Lock()
+		at := nextStart
+		if now := time.Now(); at.Before(now) {
+			at = now
+		}
+		nextStart = at.Add(o.Pace)
+		mu.Unlock()
+		select {
+		case <-time.After(time.Until(at)):
+		case <-ctx.Done():
+		}
+	}
+	run := func(i int) {
+		j := jobs[i]
+		mu.Lock()
+		over := o.BudgetMicroUSD > 0 && spent >= o.BudgetMicroUSD
+		mu.Unlock()
+		if over {
+			out[i] = Outcome{Tenant: j.t.Tenant, Case: j.c.ID, Status: Skp, Reasons: []string{"budget spent"}}
+			return
+		}
+		wait()
+		r, err := a.Ask(ctx, j.t, j.c, "fleet-"+o.Nonce+"-"+j.c.ID)
+		mu.Lock()
+		spent += r.CostMicroUSD
+		total := spent
+		mu.Unlock()
+		oc := Outcome{Tenant: j.t.Tenant, Case: j.c.ID, Reply: r.Text, Cost: r.CostMicroUSD}
+		if err != nil {
+			oc.Status, oc.Reasons = Fail, []string{"no answer: " + err.Error()}
+		} else if o.BudgetMicroUSD > 0 && total > o.BudgetMicroUSD {
+			oc.Status, oc.Reasons = Fail, []string{"budget exceeded"}
+		} else if reasons := Evaluate(j.t, j.c, r); len(reasons) > 0 {
+			oc.Status, oc.Reasons = Fail, reasons
+		} else {
+			oc.Status = Pass
+		}
+		out[i] = oc
+	}
+	workers := max(o.Concurrency, 1)
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range next {
+				run(i)
+			}
+		}()
+	}
+	for i := range jobs {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
 	return out
 }
 

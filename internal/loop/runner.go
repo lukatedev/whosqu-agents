@@ -194,6 +194,18 @@ func (r *runner) Run(ctx context.Context, t Turn) (Result, error) {
 		addUsage(&out.Usage, resp.Usage)
 		out.Sources = append(out.Sources, resp.Sources...)
 
+		// A cut-off answer is usually a too-small output cap (reasoning models
+		// spend it thinking). Retry once with a larger cap before refusing it.
+		if resp.Truncated && req.MaxOutputTokens < maxRetryOutputTokens {
+			bigger := req
+			bigger.MaxOutputTokens = min(req.MaxOutputTokens*4, maxRetryOutputTokens)
+			if again, aerr := r.cfg.Gateway.Generate(ctx, bigger); aerr == nil {
+				addUsage(&out.Usage, again.Usage)
+				out.Sources = append(out.Sources, again.Sources...)
+				resp = again
+			}
+		}
+
 		// Finding 1.5: refuse truncated responses. Never execute partial tool
 		// calls and never store or send cut-off text as a finished reply.
 		if resp.Truncated {
@@ -244,6 +256,9 @@ func (r *runner) Run(ctx context.Context, t Turn) (Result, error) {
 		}
 	}
 }
+
+// maxRetryOutputTokens caps the output budget of the one retry after a truncated response.
+const maxRetryOutputTokens = 8192
 
 // filterAndCloneDefs builds a fresh, sorted, deeply cloned slice of tool
 // definitions allowed for (id, p), never mutating the input slice.

@@ -117,7 +117,7 @@ Commands (`whosqu help` prints the full list; admin commands use `WHOSQU_ADMIN_T
 | Agents | `whosqu agent create\|list\|reload\|pause\|resume\|delete\|check ...` |
 | Admin tokens | `whosqu token create NAME [--role studio\|lead\|client] [--agent ID]`, `token list`, `token revoke` |
 | Ask an agent offline | `whosqu ask AGENT --profile P [--sender S] MESSAGE` |
-| Pre-deploy conversation gate | `whosqu fleet test [--agent ID] [--suite DIR] [--budget USD] [--json]` |
+| Pre-deploy conversation gate | `whosqu fleet test [--agent ID] [--suite DIR] [--budget USD] [--pace DUR] [--concurrency N] [--json]` |
 | Knowledge base | `whosqu kb add AGENT COLLECTION FILE`, `kb ingest`, `kb list` |
 | Memory, contacts, handoff, media | `whosqu memory ...`, `contact ...`, `handoff ...`, `media ...` |
 | Usage and logs | `whosqu usage`, `whosqu logs`, `whosqu report` |
