@@ -961,5 +961,33 @@ func (c *conv) providers(customerKeys []string) error {
 		}
 		c.rt.Providers[nw] = gateway.ProviderSpec{Kind: nw, SecretRef: operatorKeyRef(nw)}
 	}
+	return c.implicitProviders()
+}
+
+// implicitProviders gives every built-in provider a profile model refers to, without the
+// legacy agent.yaml declaring a block for it, the operator-key block the legacy engine
+// resolved implicitly. Without it the v1 gateway has no credentials for that model.
+func (c *conv) implicitProviders() error {
+	names := make([]string, 0, len(c.agent.Profiles))
+	for n := range c.agent.Profiles {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		for _, m := range c.agent.Profiles[n].Models {
+			prov, _, ok := strings.Cut(m, "/")
+			if !ok || !slices.Contains(providerKinds, prov) {
+				continue
+			}
+			if _, has := c.rt.Providers[prov]; has {
+				continue
+			}
+			if c.rt.Providers == nil {
+				c.rt.Providers = map[string]gateway.ProviderSpec{}
+			}
+			c.rt.Providers[prov] = gateway.ProviderSpec{Kind: prov, SecretRef: operatorKeyRef(prov)}
+			c.out.info = append(c.out.info, fmt.Sprintf("providers.%s: added built-in block with operator key %s (profile %s model %s used it implicitly)", prov, operatorKeyRef(prov), n, m))
+		}
+	}
 	return nil
 }

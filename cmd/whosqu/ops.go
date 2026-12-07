@@ -665,13 +665,17 @@ func (c *cliApp) cmdFleet(ctx context.Context, args []string) error {
 	if len(targets) == 0 {
 		return errors.New("fleet: no targets to test")
 	}
-	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
-	if err != nil {
-		return err
+	var asker fleet.Asker
+	if c.adminSet {
+		asker = &adminFleetAsker{c: c}
+	} else {
+		inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+		if err != nil {
+			return err
+		}
+		defer inst.Close()
+		asker = &engineFleetAsker{eng: inst.Engine()}
 	}
-	defer inst.Close()
-
-	asker := &engineFleetAsker{eng: inst.Engine()}
 	outcomes := fleet.Run(ctx, asker, targets, fleet.Options{
 		BudgetMicroUSD: int64(*budgetUSD * 1_000_000),
 		Nonce:          fmt.Sprintf("%d", time.Now().Unix()),
@@ -691,17 +695,29 @@ func (c *cliApp) cmdFleet(ctx context.Context, args []string) error {
 	return nil
 }
 
+// adminFleetAsker runs fleet cases through the admin API of a running server.
+type adminFleetAsker struct{ c *cliApp }
+
+func (a *adminFleetAsker) Ask(ctx context.Context, t fleet.Target, c fleet.Case, sender string) (fleet.Reply, error) {
+	res, err := a.c.adminAsk(ctx, t.Tenant, t.Profile, sender, c.Ask)
+	return fleetReply(res), err
+}
+
+func fleetReply(res engine.AskResult) fleet.Reply {
+	tools := make([]fleet.ToolCall, 0, len(res.ToolResults))
+	for _, tool := range res.ToolResults {
+		tools = append(tools, fleet.ToolCall{Name: tool.Name, Result: tool.Content, IsError: tool.IsError})
+	}
+	return fleet.Reply{Text: res.Reply, Tools: tools, CostMicroUSD: res.CostMicroUSD}
+}
+
 type engineFleetAsker struct {
 	eng *engine.Engine
 }
 
 func (a *engineFleetAsker) Ask(ctx context.Context, t fleet.Target, c fleet.Case, sender string) (fleet.Reply, error) {
 	res, err := a.eng.Ask(ctx, t.Tenant, t.Profile, sender, c.Ask)
-	tools := make([]fleet.ToolCall, 0, len(res.ToolResults))
-	for _, tool := range res.ToolResults {
-		tools = append(tools, fleet.ToolCall{Name: tool.Name, Result: tool.Content, IsError: tool.IsError})
-	}
-	return fleet.Reply{Text: res.Reply, Tools: tools, CostMicroUSD: res.CostMicroUSD}, err
+	return fleetReply(res), err
 }
 
 type stringSliceFlag []string
@@ -941,14 +957,23 @@ func (c *cliApp) cmdAsk(ctx context.Context, args []string) error {
 	if err := fs.Parse(args[1:]); err != nil || *profile == "" || fs.NArg() < 1 {
 		return errUsage
 	}
-	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
-	if err != nil {
-		return err
-	}
-	defer inst.Close()
-	res, err := inst.Engine().Ask(ctx, tid, core.ProfileID(*profile), *sender, strings.Join(fs.Args(), " "))
-	if err != nil {
-		return err
+	var res engine.AskResult
+	if c.adminSet {
+		var err error
+		res, err = c.adminAsk(ctx, tid, core.ProfileID(*profile), *sender, strings.Join(fs.Args(), " "))
+		if err != nil {
+			return err
+		}
+	} else {
+		inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
+		if err != nil {
+			return err
+		}
+		defer inst.Close()
+		res, err = inst.Engine().Ask(ctx, tid, core.ProfileID(*profile), *sender, strings.Join(fs.Args(), " "))
+		if err != nil {
+			return err
+		}
 	}
 	if *asJSON {
 		return json.NewEncoder(c.out).Encode(res)

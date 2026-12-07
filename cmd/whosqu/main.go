@@ -119,6 +119,11 @@ func execute(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	}
 
 	cli := &cliApp{home: home, in: in, out: out, adminURL: *adminURL, adminToken: os.Getenv("WHOSQU_ADMIN_TOKEN")}
+	global.Visit(func(f *flag.Flag) {
+		if f.Name == "admin" {
+			cli.adminSet = true
+		}
+	})
 	switch args[0] {
 	case "run":
 		return cli.cmdRun(ctx, args[1:])
@@ -174,6 +179,7 @@ type cliApp struct {
 	in          io.Reader
 	out         io.Writer
 	adminURL    string
+	adminSet    bool // --admin was given explicitly: ask and fleet test go through the admin API
 	adminToken  string
 	adminClient *http.Client
 }
