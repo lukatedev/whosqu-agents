@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="445" height="160" viewBox="0 0 445 160" role="img" aria-labelledby="t">
+<svg xmlns="http://www.w3.org/2000/svg" width="450" height="160" viewBox="0 0 450 160" role="img" aria-labelledby="t">
   <title id="t">whosqu agents</title>
   <rect x="16" y="16" width="128" height="128" rx="32" fill="#4338ca"/>
   <circle cx="76" cy="74" r="30" fill="none" stroke="#ffffff" stroke-width="12"/>
   <path d="M106 74 V122" fill="none" stroke="#ffffff" stroke-width="12" stroke-linecap="round"/>
   <circle cx="76" cy="74" r="7" fill="#fbbf24"/>
-  <text x="168" y="92" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="68" font-weight="700" letter-spacing="-1" fill="#1e1b4b">whosqu</text>
+  <text x="168" y="92" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="68" font-weight="700" textLength="266" lengthAdjust="spacingAndGlyphs" fill="#1e1b4b">whosqu</text>
   <text x="170" y="130" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="34" font-weight="400" letter-spacing="9" fill="#4b5563">agents</text>
 </svg>
