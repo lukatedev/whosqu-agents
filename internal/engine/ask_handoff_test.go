@@ -138,3 +138,32 @@ func TestAsk_TruncatedModelResponseGetsSafeFallback(t *testing.T) {
 		t.Fatalf("truncated: %+v err=%v", res, err)
 	}
 }
+
+func TestReplyClaimsTeamFollowUp(t *testing.T) {
+	if !replyClaimsTeamFollowUp("Ya les avisé para que una persona se ponga en contacto.") {
+		t.Fatal("expected team follow-up claim to be detected")
+	}
+	if !replyClaimsTeamFollowUp("El equipo se comunicará con su negocio pronto.") {
+		t.Fatal("expected team communication claim to be detected")
+	}
+	if replyClaimsTeamFollowUp("El pack Vitrina cuesta 590.000 COP.") {
+		t.Fatal("unexpected detection on normal pricing reply")
+	}
+}
+
+func TestEscalatorContactSummaryIncludesIdentity(t *testing.T) {
+	e, tid, _ := askEngine(t, func(int32) ext.ModelResponse { return text("ok") })
+	if _, err := e.Ask(t.Context(), tid, "customer", "573001112233@s.whatsapp.net", "hola"); err != nil {
+		t.Fatal(err)
+	}
+	rt, rel, err := e.acquireRuntime(t.Context(), tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	esc := &runtimeEscalator{rt: rt}
+	got := esc.contactSummary(t.Context(), "", "wa-bridge", "573001112233@s.whatsapp.net")
+	if !strings.Contains(got, "573001112233@s.whatsapp.net") || !strings.Contains(got, "wa-bridge") {
+		t.Fatalf("expected chat and channel in contact summary, got %q", got)
+	}
+}

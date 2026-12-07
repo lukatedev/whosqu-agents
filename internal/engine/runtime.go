@@ -975,21 +975,23 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 	if id.Conversation == "" {
 		return core.ErrInvalidIdentity
 	}
-	// Verify conversation belongs to id.Profile.
-	var exists int
-	if err := e.rt.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conversations WHERE id = ? AND profile_id = ?`,
-		string(id.Conversation), string(id.Profile)).Scan(&exists); err != nil {
-		return err
-	}
-	if exists == 0 {
+	// Verify conversation belongs to id.Profile and fetch contact context for the alert.
+	var channel, chatID, principalID string
+	err := e.rt.db.QueryRowContext(ctx, `SELECT channel, chat_id, COALESCE(principal_id, '') FROM conversations WHERE id = ? AND profile_id = ?`,
+		string(id.Conversation), string(id.Profile)).Scan(&channel, &chatID, &principalID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return core.ErrPermissionDenied
+	}
+	if err != nil {
+		return err
 	}
 	started, err := e.rt.handoff.Start(ctx, id, id.Conversation, handoff.Escalation, reason)
 	if err != nil {
 		return err
 	}
 	if started {
-		alertText := fmt.Sprintf("Escalamiento en %s (%s): %s — %s", e.rt.tenant, id.Profile, reason, summary)
+		contactInfo := e.contactSummary(ctx, principalID, channel, chatID)
+		alertText := fmt.Sprintf("Escalamiento en %s (%s): %s — %s\n%s", e.rt.tenant, id.Profile, reason, summary, contactInfo)
 		if e.rt.rtCfg.Handoff.Enabled {
 			alertText += "\n" + HandoffHelp(e.rt.tenant, id.Conversation)
 		}
@@ -1002,6 +1004,39 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 		}
 	}
 	return nil
+}
+
+func (e *runtimeEscalator) contactSummary(ctx context.Context, principalID, channel, chatID string) string {
+	var name string
+	var ids []string
+	if principalID != "" {
+		_ = e.rt.db.QueryRowContext(ctx, `SELECT COALESCE(display_name, '') FROM contacts WHERE id = ?`, principalID).Scan(&name)
+		if rows, err := e.rt.db.QueryContext(ctx, `SELECT external_id FROM contact_identities WHERE contact_id = ? ORDER BY external_id`, principalID); err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var extID string
+				if rows.Scan(&extID) == nil && extID != "" {
+					ids = append(ids, extID)
+				}
+			}
+		}
+	}
+	var parts []string
+	if strings.TrimSpace(name) != "" {
+		parts = append(parts, "Nombre: "+strings.TrimSpace(name))
+	}
+	if len(ids) > 0 {
+		parts = append(parts, "Tel/ID: "+strings.Join(ids, ", "))
+	} else if chatID != "" {
+		parts = append(parts, "Chat: "+chatID)
+	}
+	if channel != "" {
+		parts = append(parts, "Canal: "+channel)
+	}
+	if len(parts) == 0 {
+		return "Contacto: sin datos adicionales"
+	}
+	return "Contacto — " + strings.Join(parts, " | ")
 }
 
 func wake(ch chan struct{}) {

@@ -515,6 +515,7 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 
 	replyText := extractAssistantText(res.Reply)
 	if strings.TrimSpace(replyText) != "" {
+		rt.ensureClaimedEscalation(ctx, id, msg, replyText)
 		// Run Reply hooks FAIL-CLOSED: if any Reply hook returns an error,
 		// fail the turn and NEVER send the unverified reply!
 		for _, rh := range rt.e.opts.ReplyHooks {
@@ -824,4 +825,54 @@ func extractAssistantText(m core.Message) string {
 		}
 	}
 	return b.String()
+}
+
+// ensureClaimedEscalation guards against phantom escalations: if a public
+// assistant reply tells the customer that the team was notified or a person
+// will follow up without having called escalate_human, trigger escalation so
+// the owner always receives the alert with contact details.
+func (rt *runtime) ensureClaimedEscalation(ctx context.Context, id core.Identity, msg core.InboundMessage, replyText string) {
+	if id.EffectiveTrust() >= core.TrustOwner || id.Conversation == "" || !replyClaimsTeamFollowUp(replyText) {
+		return
+	}
+	if active, err := rt.handoff.Active(ctx, id.Conversation); err != nil || active {
+		return
+	}
+	summary := strings.TrimSpace(msg.Text)
+	if len([]rune(summary)) > 300 {
+		summary = string([]rune(summary)[:300]) + "..."
+	}
+	if summary == "" {
+		summary = "Solicitud de contacto detectada en respuesta del asistente."
+	}
+	if err := (&runtimeEscalator{rt: rt}).Escalate(ctx, id, "contacto solicitado (auto-detectado)", summary); err != nil {
+		rt.log.Warn("auto-escalation guard failed", "conversation", id.Conversation, "error", rt.e.redact(err))
+	}
+}
+
+func replyClaimsTeamFollowUp(reply string) bool {
+	low := strings.ToLower(reply)
+	for _, cue := range []string{
+		"ya les avisé",
+		"ya les avise",
+		"ya avisé al equipo",
+		"ya avise al equipo",
+		"ya notifiqué",
+		"ya notifique",
+		"una persona se pondrá en contacto",
+		"una persona se pondra en contacto",
+		"una persona se ponga en contacto",
+		"el equipo se pondrá en contacto",
+		"el equipo se pondra en contacto",
+		"el equipo se comunicará",
+		"el equipo se comunicara",
+		"he avisado al equipo",
+		"he notificado al equipo",
+		"someone will follow up",
+	} {
+		if strings.Contains(low, cue) {
+			return true
+		}
+	}
+	return false
 }
