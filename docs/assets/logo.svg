@@ -4,6 +4,6 @@
   <circle cx="76" cy="74" r="30" fill="none" stroke="#ffffff" stroke-width="12"/>
   <path d="M106 74 V122" fill="none" stroke="#ffffff" stroke-width="12" stroke-linecap="round"/>
   <circle cx="76" cy="74" r="7" fill="#fbbf24"/>
-  <text x="168" y="92" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="68" font-weight="700" textLength="266" lengthAdjust="spacingAndGlyphs" fill="#1e1b4b">whosqu</text>
+  <text x="168" y="92" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="68" font-weight="700" letter-spacing="-1" fill="#1e1b4b">whosqu</text>
   <text x="170" y="130" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="34" font-weight="400" letter-spacing="9" fill="#4b5563">agents</text>
 </svg>
