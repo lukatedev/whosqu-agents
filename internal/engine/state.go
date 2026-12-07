@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -41,13 +42,20 @@ func (e *Engine) SetGlobalPause(ctx context.Context, paused bool) error {
 	}
 	_, err := e.store.Engine().ExecContext(ctx, `INSERT INTO engine_state (key, value) VALUES (?, ?)
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value`, stateGlobalPause, val)
+	if err == nil {
+		for _, id := range e.ListTenants() {
+			if s := e.agent(id); s != nil {
+				e.notifySlot(s, true)
+			}
+		}
+	}
 	return err
 }
 
 // GlobalPaused reports whether the engine-wide pause switch is active.
 func (e *Engine) GlobalPaused(ctx context.Context) (bool, error) {
 	var val string
-	err := e.store.Engine().QueryRowContext(ctx, `SELECT value FROM engine_state WHERE key = ?`, stateGlobalPause).Scan(&val)
+	err := e.globalPause.QueryRowContext(ctx, stateGlobalPause).Scan(&val)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -59,24 +67,54 @@ func (e *Engine) GlobalPaused(ctx context.Context) (bool, error) {
 
 // TenantPauseState returns the pause flags for a tenant.
 func (e *Engine) TenantPauseState(ctx context.Context, id core.TenantID) (PauseState, error) {
-	g, err := e.GlobalPaused(ctx)
+	var configPaused bool
+	if s := e.agent(id); s != nil {
+		configPaused = s.rtCfg.Paused
+	}
+	root, err := e.opts.Home.OpenTenantRoot(id)
 	if err != nil {
 		return PauseState{}, err
 	}
-	ps := PauseState{Global: g}
-	if s := e.agent(id); s != nil {
-		ps.Config = s.rtCfg.Paused
+	_, err = root.Lstat("agent.db")
+	root.Close()
+	if errors.Is(err, fs.ErrNotExist) {
+		g, err := e.GlobalPaused(ctx)
+		return PauseState{Global: g, Config: configPaused}, err
+	}
+	if err != nil {
+		return PauseState{}, err
 	}
 	db, release, err := e.store.Tenant(ctx, id)
 	if err != nil {
-		return ps, err
+		return PauseState{}, err
 	}
 	defer release()
-	ps.Studio, err = agentStateFlag(ctx, db, stateStudioPause)
+	return e.pauseState(ctx, db, configPaused)
+}
+
+func (e *Engine) pauseState(ctx context.Context, db *sql.DB, configPaused bool) (PauseState, error) {
+	return e.readPauseState(ctx, configPaused, func() *sql.Row {
+		return db.QueryRowContext(ctx, tenantPauseSQL, stateStudioPause, stateClientPause)
+	})
+}
+
+const tenantPauseSQL = `SELECT
+	COALESCE((SELECT value FROM agent_state WHERE key = ?), '0') = '1',
+	COALESCE((SELECT value FROM agent_state WHERE key = ?), '0') = '1'`
+
+func (rt *runtime) pauseStatus(ctx context.Context) (PauseState, error) {
+	return rt.e.readPauseState(ctx, rt.rtCfg.Paused, func() *sql.Row {
+		return rt.tenantPause.QueryRowContext(ctx, stateStudioPause, stateClientPause)
+	})
+}
+
+func (e *Engine) readPauseState(ctx context.Context, configPaused bool, local func() *sql.Row) (PauseState, error) {
+	g, err := e.GlobalPaused(ctx)
+	ps := PauseState{Global: g, Config: configPaused}
 	if err != nil {
 		return ps, err
 	}
-	ps.Client, err = agentStateFlag(ctx, db, stateClientPause)
+	err = local().Scan(&ps.Studio, &ps.Client)
 	return ps, err
 }
 
@@ -124,19 +162,8 @@ func (e *Engine) SetTenantPause(ctx context.Context, id core.TenantID, actorRole
 		}
 	}
 	_, _ = e.store.Engine().ExecContext(ctx, `UPDATE tenants SET paused = ? WHERE id = ?`, b2i(eff), string(id))
+	e.NotifyTenantWork(id)
 	return nil
-}
-
-func agentStateFlag(ctx context.Context, db *sql.DB, key string) (bool, error) {
-	var val string
-	err := db.QueryRowContext(ctx, `SELECT value FROM agent_state WHERE key = ?`, key).Scan(&val)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return val == "1", nil
 }
 
 func b2i(b bool) int {

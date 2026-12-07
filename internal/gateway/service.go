@@ -398,6 +398,19 @@ func (s *Service) groundingReady(id core.Identity) bool {
 	return true
 }
 
+// GroundingCooldownUntil returns the latest outstanding provider backoff.
+func (s *Service) GroundingCooldownUntil() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var until time.Time
+	for _, deadline := range s.groundingUntil {
+		if deadline.After(until) {
+			until = deadline
+		}
+	}
+	return until
+}
+
 type remoteEmbedder interface {
 	Embed(context.Context, ext.EmbedRequest) (ext.EmbedResponse, error)
 }

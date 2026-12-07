@@ -148,3 +148,29 @@ func (l *TenantLimiter) BucketCount() int {
 	defer l.mu.Unlock()
 	return len(l.buckets)
 }
+
+// FullyRefilled reports when dropping the limiter cannot grant extra tokens.
+func (l *TenantLimiter) FullyRefilled(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	full := func(b bucket, r Rate) bool { return b.refill(r, now).tokens >= float64(r.Burst) }
+	if !full(l.total, l.cfg.Tenant) || !full(l.guest, l.cfg.Guest) {
+		return false
+	}
+	for _, b := range l.profiles {
+		if !full(b, l.cfg.Profile) {
+			return false
+		}
+	}
+	for e := l.lru.Front(); e != nil; e = e.Next() {
+		bucket := e.Value.(entry)
+		rate := l.cfg.Chat
+		if bucket.key.kind == "principal" {
+			rate = l.cfg.Principal
+		}
+		if !full(bucket.b, rate) {
+			return false
+		}
+	}
+	return true
+}

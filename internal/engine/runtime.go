@@ -58,15 +58,16 @@ type ReplyHook func(ctx context.Context, id core.Identity, reply string) (string
 
 // runtime holds all live components of one active tenant.
 type runtime struct {
-	e       *Engine
-	tenant  core.TenantID
-	tCfg    config.TenantConfig
-	rtCfg   RuntimeConfig
-	loc     *time.Location
-	dir     string
-	log     *slog.Logger
-	db      *sql.DB
-	release func()
+	e           *Engine
+	tenant      core.TenantID
+	tCfg        config.TenantConfig
+	rtCfg       RuntimeConfig
+	loc         *time.Location
+	dir         string
+	log         *slog.Logger
+	db          *sql.DB
+	release     func()
+	tenantPause *sql.Stmt
 
 	audit     *audit.Log
 	router    *router.DB
@@ -94,12 +95,14 @@ type runtime struct {
 	mediaProc *media.Processor
 	skillsLib *skills.Library
 
-	pumpCtx    context.Context
-	pumpCancel context.CancelFunc
-	workCtx    context.Context
-	workCancel context.CancelFunc
-	wg         sync.WaitGroup
-	pumpOnce   sync.Once
+	pumpCtx                 context.Context
+	pumpCancel              context.CancelFunc
+	workCtx                 context.Context
+	workCancel              context.CancelFunc
+	wg                      sync.WaitGroup
+	pumpOnce                sync.Once
+	workGate                sync.RWMutex // idle eviction requires exclusive ownership
+	nextAudit, nextBackfill time.Time
 
 	wakeIn  chan struct{}
 	wakeOut chan struct{}
@@ -132,6 +135,15 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	defer func() {
 		if !ok {
 			release()
+		}
+	}()
+	tenantPause, err := db.PrepareContext(ctx, tenantPauseSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !ok {
+			tenantPause.Close()
 		}
 	}()
 
@@ -202,7 +214,9 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		return nil, fmt.Errorf("engine: plan %s: %w", tid, err)
 	}
 
-	limiter := limits.NewTenantLimiter(tid, profileIDs, rtCfg.RateConfig())
+	if s.limiter == nil {
+		s.limiter = limits.NewTenantLimiter(tid, profileIDs, rtCfg.RateConfig())
+	}
 
 	var gw ext.Gateway
 	if e.opts.Gateway != nil {
@@ -285,38 +299,46 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	skillsLib := skills.New(e.opts.Home, tid)
 
 	rt := &runtime{
-		e:         e,
-		tenant:    tid,
-		tCfg:      tCfg,
-		rtCfg:     rtCfg,
-		loc:       loc,
-		dir:       dir,
-		log:       e.opts.Log.With("tenant", string(tid)),
-		db:        db,
-		release:   release,
-		audit:     auditLog,
-		router:    rtDB,
-		sessions:  sessStore,
-		actors:    actors,
-		inbox:     inboxDB,
-		outbox:    outboxDB,
-		outGuard:  outGuard,
-		policy:    pol,
-		hooks:     hookChain,
-		approvals: hitlDB,
-		handoff:   handoffDB,
-		budget:    budgetLedger,
-		plan:      planEnf,
-		limiter:   limiter,
-		gateway:   gw,
-		memory:    memDB,
-		rag:       ragDB,
-		embedder:  embedder,
-		skillsLib: skillsLib,
-		wakeIn:    make(chan struct{}, 1),
-		wakeOut:   make(chan struct{}, 1),
-		inflight:  map[string]bool{},
-		now:       time.Now,
+		e:            e,
+		tenant:       tid,
+		tCfg:         tCfg,
+		rtCfg:        rtCfg,
+		loc:          loc,
+		dir:          dir,
+		log:          e.opts.Log.With("tenant", string(tid)),
+		db:           db,
+		release:      release,
+		tenantPause:  tenantPause,
+		audit:        auditLog,
+		router:       rtDB,
+		sessions:     sessStore,
+		actors:       actors,
+		inbox:        inboxDB,
+		outbox:       outboxDB,
+		outGuard:     outGuard,
+		policy:       pol,
+		hooks:        hookChain,
+		approvals:    hitlDB,
+		handoff:      handoffDB,
+		budget:       budgetLedger,
+		plan:         planEnf,
+		limiter:      s.limiter,
+		gateway:      gw,
+		memory:       memDB,
+		rag:          ragDB,
+		embedder:     embedder,
+		skillsLib:    skillsLib,
+		wakeIn:       make(chan struct{}, 1),
+		wakeOut:      make(chan struct{}, 1),
+		inflight:     map[string]bool{},
+		now:          time.Now,
+		nextAudit:    s.nextAudit,
+		nextBackfill: s.nextBackfill,
+	}
+	if embedder == nil {
+		rt.nextBackfill = time.Time{}
+	} else if rt.nextBackfill.IsZero() {
+		rt.nextBackfill = rt.now().Add(backfillInterval(rtCfg))
 	}
 
 	// Context manager wired with memory, RAG, skills, and tenant instructions.
@@ -473,6 +495,11 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 			rt.log.Warn("mcp open failed", "error", e.redact(err))
 		} else {
 			rt.mcpMgr = mgr
+			defer func() {
+				if !ok {
+					mgr.Close()
+				}
+			}()
 			for _, tl := range mgr.Tools() {
 				if err := reg.Register(tl); err != nil {
 					rt.log.Warn("MCP tool registration failed", "error", e.redact(err))
@@ -606,11 +633,7 @@ func (rt *runtime) start() {
 	rt.pumpOnce.Do(func() {
 		rt.wg.Go(rt.dispatchLoop)
 		rt.wg.Go(rt.outboxLoop)
-		rt.wg.Go(func() {
-			rt.scheduler.Run(rt.pumpCtx, func(err error) {
-				rt.log.Warn("scheduler tick error", "error", rt.e.redact(err))
-			})
-		})
+		rt.wg.Go(rt.scheduleLoop)
 		rt.wg.Go(rt.maintenanceLoop)
 	})
 }
@@ -636,45 +659,38 @@ func (rt *runtime) close(grace time.Duration) {
 	if rt.mcpMgr != nil {
 		rt.mcpMgr.Close()
 	}
+	rt.tenantPause.Close()
 	rt.release()
 }
 
 // maintenanceLoop periodically sweeps expired budget reservations, purges
 // retention-aged audit logs, and runs memory Backfill (never Reindex!).
 func (rt *runtime) maintenanceLoop() {
-	sweepTick := time.NewTicker(time.Minute)
-	defer sweepTick.Stop()
-	backfillInterval := rt.rtCfg.Memory.BackfillInterval
-	if backfillInterval <= 0 {
-		backfillInterval = 15 * time.Minute
-	}
-	backfillTick := time.NewTicker(backfillInterval)
-	defer backfillTick.Stop()
-	var lastPurge time.Time
-	if rt.purgeAudit(rt.pumpCtx) {
-		lastPurge = rt.now()
-	}
-
-	for {
-		select {
-		case <-rt.pumpCtx.Done():
-			return
-		case <-sweepTick.C:
-			if _, err := rt.budget.Sweep(rt.pumpCtx); err != nil && rt.pumpCtx.Err() == nil {
+	nextSweep := rt.now().Add(time.Minute) // activation already swept expired reservations
+	rt.pump(nil, func(ctx context.Context) (time.Time, error) {
+		now := rt.now()
+		if !nextSweep.After(now) {
+			if _, err := rt.budget.Sweep(ctx); err != nil && ctx.Err() == nil {
 				rt.log.Warn("periodic budget sweep failed", "error", rt.e.redact(err))
 			}
-			if rt.now().Sub(lastPurge) >= 24*time.Hour && rt.purgeAudit(rt.pumpCtx) {
-				lastPurge = rt.now()
+			nextSweep = now.Add(time.Minute)
+		}
+		if !rt.nextAudit.After(now) {
+			rt.nextAudit = now.Add(time.Minute)
+			if rt.purgeAudit(ctx) {
+				rt.nextAudit = now.Add(24 * time.Hour)
 			}
-		case <-backfillTick.C:
-			if rt.embedder != nil && !rt.isPaused(rt.pumpCtx) {
+		}
+		if !rt.nextBackfill.IsZero() && !rt.nextBackfill.After(now) {
+			rt.nextBackfill = now.Add(backfillInterval(rt.rtCfg))
+			if !rt.isPaused(ctx) {
 				for _, pc := range rt.tCfg.Profiles {
 					if pc.Profile.Kind == core.ProfileOwner || len(rt.tCfg.Profiles) == 1 {
 						id, err := core.NewIdentity(rt.tenant, pc.Profile, "job:backfill", core.TrustOwner, core.OriginJob, "", "")
 						if err == nil {
-							_, err = rt.memory.Backfill(rt.pumpCtx, id)
+							_, err = rt.memory.Backfill(ctx, id)
 						}
-						if err != nil && rt.pumpCtx.Err() == nil {
+						if err != nil && ctx.Err() == nil {
 							rt.log.Warn("memory backfill failed", "error", rt.e.redact(err))
 						}
 						break
@@ -682,7 +698,15 @@ func (rt *runtime) maintenanceLoop() {
 				}
 			}
 		}
+		return firstDeadline(nextSweep, firstDeadline(rt.nextAudit, rt.nextBackfill)), nil
+	})
+}
+
+func backfillInterval(cfg RuntimeConfig) time.Duration {
+	if cfg.Memory.BackfillInterval > 0 {
+		return cfg.Memory.BackfillInterval
 	}
+	return 15 * time.Minute
 }
 
 func (rt *runtime) purgeAudit(ctx context.Context) bool {
@@ -800,7 +824,7 @@ func (rt *runtime) lookupVerifiedPhone(ctx context.Context, p core.PrincipalID) 
 }
 
 func (rt *runtime) isPaused(ctx context.Context) bool {
-	ps, err := rt.e.TenantPauseState(ctx, rt.tenant)
+	ps, err := rt.pauseStatus(ctx)
 	if err != nil && ctx.Err() == nil {
 		rt.log.Warn("tenant pause check failed", "error", rt.e.redact(err))
 	}

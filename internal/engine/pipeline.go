@@ -120,39 +120,18 @@ func (rt *runtime) receive(ctx context.Context, msg core.InboundMessage) error {
 }
 
 func (rt *runtime) dispatchLoop() {
-	tick := time.NewTicker(rt.e.opts.Tick)
-	defer tick.Stop()
-	timer := time.NewTimer(time.Hour)
-	defer timer.Stop()
-
-	for {
-		if !rt.isPaused(rt.pumpCtx) {
-			if err := rt.dispatch(rt.pumpCtx); err != nil && rt.pumpCtx.Err() == nil {
-				rt.log.Error("dispatch failed", "error", rt.e.redact(err))
-			}
-			if err := rt.resumeWaiting(rt.pumpCtx); err != nil && rt.pumpCtx.Err() == nil {
-				rt.log.Error("resume waiting failed", "error", rt.e.redact(err))
-			}
+	rt.pump(rt.wakeIn, func(ctx context.Context) (time.Time, error) {
+		paused, err := rt.pauseStatus(ctx)
+		if err != nil || paused.Effective() {
+			return time.Time{}, err
 		}
-		var held <-chan time.Time
-		if !rt.holdUntil.IsZero() {
-			timer.Reset(max(time.Until(rt.holdUntil), time.Millisecond))
-			held = timer.C
+		started := rt.now()
+		if err := errors.Join(rt.dispatch(ctx), rt.resumeWaiting(ctx)); err != nil {
+			return time.Time{}, err
 		}
-		select {
-		case <-rt.pumpCtx.Done():
-			return
-		case <-rt.wakeIn:
-		case <-tick.C:
-		case <-held:
-		}
-		if held != nil && !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-	}
+		next, err := rt.inbox.NextWake(ctx, started)
+		return firstDeadline(next, rt.holdUntil), err
+	})
 }
 
 func (rt *runtime) submit(chat, key string, job func()) bool {
@@ -219,10 +198,8 @@ func (rt *runtime) dispatch(ctx context.Context) error {
 	now := rt.now()
 	rt.holdUntil = time.Time{}
 	defer func() {
-		for _, id := range deferred {
-			if err := rt.inbox.Release(context.WithoutCancel(ctx), id); err != nil {
-				rt.log.Error("inbox release failed", "error", rt.e.redact(err))
-			}
+		if err := rt.inbox.ReleaseBatch(context.WithoutCancel(ctx), deferred); err != nil {
+			rt.log.Error("inbox release failed", "error", rt.e.redact(err))
 		}
 	}()
 	for {
@@ -603,13 +580,14 @@ func (rt *runtime) resumeWaiting(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var delayed error
 	for _, t := range waiting {
 		fail := func(reason string) {
 			rt.log.Warn("approval turn cannot resume", "turn", t.ID, "reason", reason)
-			_ = rt.setTurnState(ctx, t.ID, session.Failed, reason)
+			delayed = errors.Join(delayed, rt.setTurnState(ctx, t.ID, session.Failed, reason))
 		}
-		warn := func(reason string, err error) {
-			rt.log.Warn("approval turn delayed", "turn", t.ID, "reason", reason, "error", rt.e.redact(err))
+		retry := func(reason string, err error) {
+			delayed = errors.Join(delayed, fmt.Errorf("approval turn %s: %s: %w", t.ID, reason, err))
 		}
 		var state string
 		err := rt.db.QueryRowContext(ctx, `SELECT state FROM approvals WHERE turn_id = ? ORDER BY created_at DESC LIMIT 1`, string(t.ID)).Scan(&state)
@@ -618,7 +596,7 @@ func (rt *runtime) resumeWaiting(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			warn("approval lookup failed", err)
+			retry("approval lookup failed", err)
 			continue
 		}
 		if state == "pending" {
@@ -632,7 +610,7 @@ func (rt *runtime) resumeWaiting(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			warn("conversation lookup failed", err)
+			retry("conversation lookup failed", err)
 			continue
 		}
 		pc, ok := rt.tCfg.Profiles[core.ProfileID(profileID)]
@@ -642,7 +620,7 @@ func (rt *runtime) resumeWaiting(ctx context.Context) error {
 		}
 		trust, err := rt.resolveCurrentTrust(ctx, pc.Profile.ID, core.PrincipalID(principalID))
 		if err != nil {
-			warn("trust lookup failed", err)
+			retry("trust lookup failed", err)
 			continue
 		}
 		origin := core.OriginDirect
@@ -657,28 +635,18 @@ func (rt *runtime) resumeWaiting(ctx context.Context) error {
 		msg := core.InboundMessage{Channel: ch, Account: acct, ChatID: chatID, GroupID: groupID}
 		rt.submit(chatKey(msg), "resume:"+string(t.ID), func() {
 			if _, err := rt.runTurn(rt.workCtx, id, pc.Profile, msg, t.ID); err != nil {
-				warn("resumed turn failed", err)
+				rt.log.Warn("resumed approval turn failed", "turn", t.ID, "error", rt.e.redact(err))
 			}
 		})
 	}
-	return nil
+	return delayed
 }
 
 // outboxLoop delivers durable outbox messages and alerts.
 // CRITICAL INTEGRATION NOTE: every channel Send MUST receive
 // ctx = channels.WithOutboxID(ctx, item.ID) so durable outbox_progress works!
 func (rt *runtime) outboxLoop() {
-	tick := time.NewTicker(rt.e.opts.Tick)
-	defer tick.Stop()
-	for {
-		rt.flushOutbox(rt.pumpCtx)
-		select {
-		case <-rt.pumpCtx.Done():
-			return
-		case <-rt.wakeOut:
-		case <-tick.C:
-		}
-	}
+	rt.pump(rt.wakeOut, rt.flushOutbox)
 }
 
 const (
@@ -689,30 +657,35 @@ const (
 	outboxDeliveryPiece = 1<<31 - 1
 )
 
-func (rt *runtime) flushOutbox(ctx context.Context) {
-	drain := func(claim func(context.Context, int, time.Duration) ([]outbox.Item, error), alert bool) {
+func (rt *runtime) flushOutbox(ctx context.Context) (time.Time, error) {
+	drain := func(claim func(context.Context, int, time.Duration) ([]outbox.Item, error), alert bool) error {
 		for range 20 {
 			if ctx.Err() != nil {
-				return
+				return ctx.Err()
 			}
 			// Claim one item at a time so queued items do not age in a
 			// batch behind a slow send.
 			deadline := time.Now().Add(outboxLease)
 			items, err := claim(ctx, 1, outboxLease)
 			if err != nil {
-				rt.log.Warn("outbox claim failed", "alert", alert, "error", rt.e.redact(err))
-				return
+				return err
 			}
 			if len(items) == 0 {
-				return
+				return nil
 			}
 			rt.deliverOutboxItem(ctx, items[0], deadline, alert)
 		}
+		return nil
 	}
-	drain(rt.outbox.ClaimAlerts, true)
-	if !rt.isPaused(ctx) {
-		drain(rt.outbox.ClaimMessages, false)
+	err := drain(rt.outbox.ClaimAlerts, true)
+	ps, pauseErr := rt.pauseStatus(ctx)
+	if pauseErr == nil && !ps.Effective() {
+		err = errors.Join(err, drain(rt.outbox.ClaimMessages, false))
 	}
+	if err := errors.Join(err, pauseErr); err != nil {
+		return time.Time{}, err
+	}
+	return rt.outbox.NextWake(ctx, ps.Effective())
 }
 
 func (rt *runtime) deliverOutboxItem(ctx context.Context, it outbox.Item, deadline time.Time, alert bool) {

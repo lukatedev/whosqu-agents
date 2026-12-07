@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -59,10 +60,12 @@ type Options struct {
 	SubjectHandlers        []ext.SubjectHandler
 	HostDailyMicroUSD      int64
 	LLMSlots               int
+	MaxOpenTenantDBs       int
 	Tick                   time.Duration
 	RetryDelay             time.Duration
 	Grace                  time.Duration
 	AgentIdle              time.Duration
+	ObserveActivation      func(context.Context, core.TenantID, time.Duration)
 	TurnTries              int
 	PausedBacklog          int
 	Offline                bool
@@ -87,7 +90,7 @@ func (o *Options) defaults() {
 		o.Branding = assemble.DefaultBranding{}
 	}
 	if o.LLMSlots <= 0 {
-		o.LLMSlots = 8
+		o.LLMSlots = DefaultLLMSlots()
 	}
 	if o.Tick <= 0 {
 		o.Tick = 200 * time.Millisecond
@@ -109,6 +112,9 @@ func (o *Options) defaults() {
 	}
 }
 
+// DefaultLLMSlots scales concurrent I/O with the runtime's CPU budget.
+func DefaultLLMSlots() int { return min(128, 16*goruntime.GOMAXPROCS(0)) }
+
 type channelKey struct {
 	tenant        core.TenantID
 	kind, account string
@@ -119,12 +125,19 @@ type slot struct {
 	tCfg  config.TenantConfig
 	rtCfg RuntimeConfig
 
-	mu         sync.Mutex
-	rt         *runtime
-	refs       int
-	retiring   bool
-	refChanged chan struct{}
-	used       time.Time
+	mu           sync.Mutex
+	rt           *runtime
+	refs         int
+	retiring     bool
+	refChanged   chan struct{}
+	used         time.Time
+	timer        *time.Timer
+	evicting     chan struct{}
+	wakeAfter    bool
+	hasDB        bool
+	limiter      *limits.TenantLimiter
+	nextAudit    time.Time
+	nextBackfill time.Time
 }
 
 func newSlot(tCfg config.TenantConfig, rtCfg RuntimeConfig) *slot {
@@ -139,6 +152,14 @@ func newSlot(tCfg config.TenantConfig, rtCfg RuntimeConfig) *slot {
 func (s *slot) drainRuntime(grace time.Duration) {
 	s.mu.Lock()
 	s.retiring = true
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	if done := s.evicting; done != nil {
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
 	for s.refs > 0 {
 		ch := s.refChanged
 		s.mu.Unlock()
@@ -155,14 +176,17 @@ func (s *slot) drainRuntime(grace time.Duration) {
 
 // Engine runs all tenants under one $WHOSQU_HOME.
 type Engine struct {
-	opts      Options
-	unlock    func()
-	store     *store.LRU
-	ownStore  bool
-	loader    *config.Loader
-	fair      *limits.Fair
-	subjects  *assemble.SubjectRegistry
-	handleKey []byte
+	opts        Options
+	unlock      func()
+	store       *store.LRU
+	ownStore    bool
+	loader      *config.Loader
+	fair        *limits.Fair
+	globalPause *sql.Stmt
+	opening     chan struct{}
+	recovery    sync.WaitGroup
+	subjects    *assemble.SubjectRegistry
+	handleKey   []byte
 
 	lifecycle sync.Mutex
 	mapsMu    sync.RWMutex
@@ -202,7 +226,10 @@ func New(ctx context.Context, o Options) (*Engine, error) {
 	st := o.Store
 	ownStore := false
 	if st == nil {
-		st, err = store.NewLRU(ctx, o.Home, 0)
+		if o.MaxOpenTenantDBs <= 0 {
+			o.MaxOpenTenantDBs = store.SuggestedMaxOpen()
+		}
+		st, err = store.NewLRU(ctx, o.Home, o.MaxOpenTenantDBs)
 		if err != nil {
 			unlock()
 			return nil, err
@@ -226,7 +253,8 @@ func New(ctx context.Context, o Options) (*Engine, error) {
 		store:     st,
 		ownStore:  ownStore,
 		loader:    loader,
-		fair:      limits.NewFair(o.LLMSlots, 128, 32),
+		fair:      limits.NewFair(o.LLMSlots, max(128, 32*min(o.LLMSlots, 128)), 32),
+		opening:   make(chan struct{}, min(8, goruntime.GOMAXPROCS(0))),
 		handleKey: hk,
 		agents:    map[core.TenantID]*slot{},
 		chans:     map[channelKey]*liveChannel{},
@@ -236,6 +264,11 @@ func New(ctx context.Context, o Options) (*Engine, error) {
 	}
 	e.base, e.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	e.subjects = assemble.NewSubjectRegistry(o.Home, st.Engine(), e.tenantOutboundDirs, o.SubjectHandlers...)
+	e.globalPause, err = st.Engine().PrepareContext(ctx, `SELECT value FROM engine_state WHERE key = ?`)
+	if err != nil {
+		e.Close()
+		return nil, err
+	}
 
 	if err := e.loadInitial(ctx); err != nil {
 		e.Close()
@@ -255,8 +288,10 @@ func New(ctx context.Context, o Options) (*Engine, error) {
 
 func (e *Engine) loadInitial(ctx context.Context) error {
 	snap := e.loader.Current()
+	ids := snap.TenantIDs()
 	var leadTenant core.TenantID
-	for _, tid := range snap.TenantIDs() {
+	var registrations []core.Tenant
+	for _, tid := range ids {
 		tCfg := snap.Tenants[tid]
 		if tCfg.Tenant.Lead {
 			if leadTenant != "" {
@@ -270,15 +305,22 @@ func (e *Engine) loadInitial(ctx context.Context) error {
 			e.opts.Log.Error("tenant skipped: invalid runtime.yaml", "tenant", string(tid), "error", e.redact(err))
 			continue
 		}
-		if err := e.store.SyncTenant(ctx, tCfg.Tenant); err != nil {
-			return err
+		registrations = append(registrations, tCfg.Tenant)
+		e.agents[tid] = newSlot(tCfg, rtCfg)
+	}
+	if err := e.store.SyncTenants(ctx, registrations); err != nil {
+		return err
+	}
+	for _, tid := range ids {
+		s := e.agents[tid]
+		if s == nil {
+			continue
 		}
-		built, failed, err := e.buildTenantChannels(ctx, tid, rtCfg, nil)
+		built, failed, err := e.buildTenantChannels(ctx, tid, s.rtCfg, nil)
 		if err != nil {
 			return err
 		}
 		e.registerBridgeSubjects(tid, built)
-		e.agents[tid] = newSlot(tCfg, rtCfg)
 		for k, lc := range built {
 			e.chans[k] = lc
 		}
@@ -315,6 +357,9 @@ func (e *Engine) Loader() *config.Loader { return e.loader }
 
 // Ready closes once Run has started all tenant receivers.
 func (e *Engine) Ready() <-chan struct{} { return e.ready }
+
+// LLMSlots returns the configured concurrent model-call limit.
+func (e *Engine) LLMSlots() int { return e.opts.LLMSlots }
 
 func (e *Engine) isStopped() bool {
 	e.mu.Lock()
@@ -365,18 +410,51 @@ func (e *Engine) acquireRuntime(ctx context.Context, id core.TenantID) (*runtime
 	if s == nil {
 		return nil, nil, core.ErrNotFound
 	}
+	return e.acquireSlot(ctx, s)
+}
+
+func (e *Engine) acquireSlot(ctx context.Context, s *slot) (*runtime, func(), error) {
 	s.mu.Lock()
+	for s.evicting != nil && !s.retiring {
+		done := s.evicting
+		s.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+		s.mu.Lock()
+	}
 	if s.retiring {
 		s.mu.Unlock()
 		return nil, nil, ErrLifecycleBusy
 	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, nil, err
+	}
+	var activated time.Duration
 	if s.rt == nil {
+		start := time.Now()
+		select {
+		case e.opening <- struct{}{}:
+		case <-ctx.Done():
+			s.mu.Unlock()
+			return nil, nil, ctx.Err()
+		case <-e.base.Done():
+			s.mu.Unlock()
+			return nil, nil, ErrStopped
+		}
 		rt, err := e.openRuntime(ctx, s)
+		<-e.opening
 		if err != nil {
 			s.mu.Unlock()
 			return nil, nil, err
 		}
 		s.rt = rt
+		s.hasDB = true
+		e.armSlot(s, time.Time{})
+		activated = time.Since(start)
 	}
 	s.refs++
 	s.used = time.Now()
@@ -385,6 +463,9 @@ func (e *Engine) acquireRuntime(ctx context.Context, id core.TenantID) (*runtime
 		rt.start()
 	}
 	s.mu.Unlock()
+	if activated > 0 && e.opts.ObserveActivation != nil {
+		e.opts.ObserveActivation(ctx, s.tCfg.Tenant.ID, activated)
+	}
 
 	var once sync.Once
 	release := func() {
@@ -395,6 +476,9 @@ func (e *Engine) acquireRuntime(ctx context.Context, id core.TenantID) (*runtime
 			if s.refs == 0 {
 				close(s.refChanged)
 				s.refChanged = make(chan struct{})
+				if !s.retiring && e.isRunning() {
+					e.armSlot(s, s.used.Add(e.opts.AgentIdle))
+				}
 			}
 			s.mu.Unlock()
 		})
@@ -402,8 +486,8 @@ func (e *Engine) acquireRuntime(ctx context.Context, id core.TenantID) (*runtime
 	return rt, release, nil
 }
 
-// Run starts channel receivers, recovers pending inbox/outbox items, watches
-// SIGHUP reloads, and blocks until ctx ends.
+// Run starts channel receivers, discovers durable work in the background, and
+// blocks until ctx ends.
 func (e *Engine) Run(ctx context.Context) error {
 	e.lifecycle.Lock()
 	e.mu.Lock()
@@ -419,22 +503,20 @@ func (e *Engine) Run(ctx context.Context) error {
 
 	e.mapsMu.RLock()
 	chans := maps.Clone(e.chans)
-	tids := make([]core.TenantID, 0, len(e.agents))
-	for tid := range e.agents {
-		tids = append(tids, tid)
-	}
+	agents := maps.Clone(e.agents)
 	e.mapsMu.RUnlock()
 
-	for _, tid := range tids {
-		if _, rel, err := e.acquireRuntime(ctx, tid); err == nil {
-			rel()
-		} else {
-			e.opts.Log.Error("tenant startup recovery failed", "tenant", string(tid), "error", e.redact(err))
-		}
-	}
 	for k, lc := range chans {
 		e.startChannelReceiver(ctx, k.tenant, lc)
 	}
+	e.recovery.Go(func() {
+		for _, s := range agents {
+			if e.base.Err() != nil {
+				return
+			}
+			e.discoverWork(e.base, s)
+		}
+	})
 	e.lifecycle.Unlock()
 	e.readyOnce.Do(func() { close(e.ready) })
 
@@ -503,6 +585,7 @@ func (e *Engine) startChannelReceiver(ctx context.Context, tid core.TenantID, lc
 func (e *Engine) Close() error {
 	var retErr error
 	e.closed.Do(func() {
+		e.lifecycle.Lock()
 		e.mu.Lock()
 		e.stopped = true
 		e.mu.Unlock()
@@ -514,6 +597,8 @@ func (e *Engine) Close() error {
 		e.chans = map[channelKey]*liveChannel{}
 		e.agents = map[core.TenantID]*slot{}
 		e.mapsMu.Unlock()
+		e.lifecycle.Unlock()
+		e.recovery.Wait()
 
 		for _, lc := range chans {
 			stopLiveChannel(lc)
@@ -521,8 +606,11 @@ func (e *Engine) Close() error {
 		for _, s := range agents {
 			s.drainRuntime(e.opts.Grace)
 		}
+		if e.globalPause != nil {
+			retErr = e.globalPause.Close()
+		}
 		if e.ownStore && e.store != nil {
-			retErr = e.store.Close()
+			retErr = errors.Join(retErr, e.store.Close())
 		}
 		if e.unlock != nil {
 			e.unlock()
@@ -734,7 +822,6 @@ func (e *Engine) Health(ctx context.Context) HealthReport {
 		}
 		s.mu.Lock()
 		rt := s.rt
-		s.mu.Unlock()
 		if rt != nil {
 			if mst := rt.mcpStatus(); len(mst) > 0 {
 				info.MCP = map[string]string{}
@@ -748,6 +835,7 @@ func (e *Engine) Health(ctx context.Context) HealthReport {
 				}
 			}
 		}
+		s.mu.Unlock()
 		rep.Tenants[string(tid)] = info
 	}
 	return rep

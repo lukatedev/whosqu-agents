@@ -12,6 +12,27 @@ import (
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
+func TestLimiterCanBeDiscardedOnlyAfterRefill(t *testing.T) {
+	profile := core.Profile{TenantID: "shop", ID: "public", Kind: core.ProfilePublic}
+	id, err := core.NewIdentity(profile.TenantID, profile, "contact", core.TrustUntrusted, core.OriginDirect, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rate := Rate{PerSecond: 0.5, Burst: 4}
+	limiter := NewTenantLimiter(id.Tenant, []core.ProfileID{id.Profile}, RateConfig{
+		Principal: rate, Chat: rate, Tenant: rate, Profile: rate, Guest: rate,
+	})
+	if !limiter.FullyRefilled(time.Now()) || !limiter.Allow(id, "chat") {
+		t.Fatal("fresh limiter must have tokens")
+	}
+	if limiter.FullyRefilled(time.Now()) {
+		t.Fatal("discarding a live bucket would restore a consumed token")
+	}
+	if !limiter.FullyRefilled(time.Now().Add(3 * time.Second)) {
+		t.Fatal("tokens should be fully restored after refill")
+	}
+}
+
 func TestLimits_NoisyTenantCannotStallOrStarveOtherTenants(t *testing.T) {
 	// Security test #26: independent LRU shards and a capped, bounded fair queue.
 	makeID := func(tenant core.TenantID) core.Identity {

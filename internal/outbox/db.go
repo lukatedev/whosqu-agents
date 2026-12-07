@@ -120,6 +120,19 @@ func (d *DB) ClaimAlerts(ctx context.Context, limit int, lease time.Duration) ([
 	return d.claim(ctx, limit, lease, "AND idempotency_key GLOB ?4", escapeGLOB(AlertPrefix)+"*")
 }
 
+// NextWake returns the earliest retry, lease expiry or queued delivery.
+func (d *DB) NextWake(ctx context.Context, paused bool) (time.Time, error) {
+	var at sql.NullInt64
+	err := d.db.QueryRowContext(ctx, `SELECT MIN(at) FROM (
+		SELECT MIN(next_attempt_at) AS at FROM outbox WHERE state = 'pending' AND (NOT ?1 OR idempotency_key GLOB ?2)
+		UNION ALL SELECT MIN(lease_until) FROM outbox WHERE state = 'claimed' AND (NOT ?1 OR idempotency_key GLOB ?2))`,
+		paused, escapeGLOB(AlertPrefix)+"*").Scan(&at)
+	if err != nil || !at.Valid {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(at.Int64), nil
+}
+
 func (d *DB) claim(ctx context.Context, limit int, lease time.Duration, filter, pattern string) ([]Item, error) {
 	if limit <= 0 {
 		return nil, nil
