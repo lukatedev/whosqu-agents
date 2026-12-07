@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -278,7 +279,7 @@ def command(root, home, *args):
     )
 
 
-def prepare(root):
+def prepare(root, migrate_flags=()):
     source = root / "source"
     snapshot = root / "legacy-snapshot"
     shadow = root / "shadow"
@@ -294,8 +295,8 @@ def prepare(root):
         legacy = tmp / "legacy"
         migrated = tmp / "shadow"
         backup(snapshot, legacy)
-        command(root, migrated, "migrate", "v1", "--src", legacy, "--dry-run")
-        command(root, migrated, "migrate", "v1", "--src", legacy)
+        command(root, migrated, "migrate", "v1", "--src", legacy, *migrate_flags, "--dry-run")
+        command(root, migrated, "migrate", "v1", "--src", legacy, *migrate_flags)
         global_rules = legacy / "global" / "rules.md"
         if global_rules.is_file():
             (migrated / "global").mkdir(exist_ok=True)
@@ -447,7 +448,10 @@ def main():
         description=__doc__,
         epilog="Run init, place an existing cold home copy in source/ and the two "
         "local executables in bin/edition and bin/core, then run prepare. "
-        "Run drill or rollback separately. Each output directory must be new.",
+        "Run drill or rollback separately. Each output directory must be new. "
+        "prepare passes extra migrate v1 flags through: put them after the workspace "
+        "(prepare WORKSPACE --plan T=P --drop-profile T/P --enable-consent T "
+        "--replace-provider OLD=NEW) or set MIGRATE_FLAGS='...'.",
     )
     parser.add_argument(
         "script", choices=("cutover", "restore"), help=argparse.SUPPRESS
@@ -456,13 +460,18 @@ def main():
         "action", choices=("init", "prepare", "serve", "drill", "rollback")
     )
     parser.add_argument("workspace", nargs="?")
-    args = parser.parse_args()
+    args, extra = parser.parse_known_args()
     actions = {
         "cutover": {"init", "prepare", "serve"},
         "restore": {"drill", "rollback"},
     }
     if args.action not in actions[args.script]:
         parser.error("invalid action for this script")
+    if args.action != "prepare" and extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    migrate_flags = shlex.split(os.environ.get("MIGRATE_FLAGS", "")) + extra
     os.umask(0o077)
     if args.action == "init":
         if args.workspace:
@@ -485,9 +494,10 @@ def main():
             command(root, shadow, "doctor", "--security")
             command(root, shadow, "run", "--admin", "127.0.0.1:7879", "--panel", "off")
         else:
-            {"prepare": prepare, "drill": drill, "rollback": rollback}[args.action](
-                root
-            )
+            if args.action == "prepare":
+                prepare(root, migrate_flags)
+            else:
+                {"drill": drill, "rollback": rollback}[args.action](root)
 
 
 if __name__ == "__main__":

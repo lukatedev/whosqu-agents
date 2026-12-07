@@ -204,3 +204,30 @@ func TestCLIAskWithoutAdminFlagDoesNotCallAdminAPI(t *testing.T) {
 		})}}
 	_ = c.cmdAsk(t.Context(), []string{"shop", "--profile", "customer", "hola"}) // in-process path fails on the empty home
 }
+
+func TestCLIHelpFlagNeverBecomesAPositional(t *testing.T) {
+	for _, args := range [][]string{
+		{"token", "create", "--help"}, {"token", "create", "-h"},
+		{"agent", "create", "--help"}, {"key", "set", "-h"}, {"fleet", "test", "--help"},
+	} {
+		home := t.TempDir()
+		var out bytes.Buffer
+		if err := execute(t.Context(), append([]string{"--home", home}, args...), strings.NewReader(""), &out); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if !strings.Contains(out.String(), "--pace DURATION") || !strings.Contains(out.String(), "--concurrency N") {
+			t.Fatalf("%v: usage missing fleet flags: %q", args, out.String())
+		}
+		if _, err := os.Stat(filepath.Join(home, "engine.db")); err == nil {
+			t.Fatalf("%v: opened the home instead of printing help", args)
+		}
+	}
+}
+
+func TestCLITokenCreateRejectsDashName(t *testing.T) {
+	var out bytes.Buffer
+	err := execute(t.Context(), []string{"--home", t.TempDir(), "token", "create", "--bogus"}, strings.NewReader(""), &out)
+	if !errors.Is(err, errUsage) {
+		t.Fatalf("err = %v", err)
+	}
+}
