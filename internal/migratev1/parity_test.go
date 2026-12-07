@@ -586,11 +586,39 @@ profiles:
 			t.Fatal("consent enabled without flag")
 		}
 	})
-	t.Run("fails without version or notice", func(t *testing.T) {
-		for _, c := range []string{"", "consent:\n  version: v1\n", "consent:\n  notice: text\n"} {
-			if _, err := convertAgentConfigOpts("cs", []byte(base+c), nil, convertOptions{EnableConsent: true}); err == nil || !strings.Contains(err.Error(), "enable-consent") {
-				t.Fatalf("expected enable-consent failure for %q, got %v", c, err)
-			}
+	t.Run("defaults missing version or notice", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			yaml        string
+			wantVersion string
+			wantNotice  string
+		}{
+			{"neither set", "", defaultConsentVersion, defaultConsentNotice},
+			{"only version", "consent:\n  version: v1\n", "v1", defaultConsentNotice},
+			{"only notice", "consent:\n  notice: Custom notice\n", defaultConsentVersion, "Custom notice"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := convertAgentConfigOpts("cs", []byte(base+tc.yaml), nil, convertOptions{EnableConsent: true})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				rt, err := engine.ParseRuntime(res.runtimeYAML)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !rt.Consent.Enabled {
+					t.Fatal("consent.enabled not set")
+				}
+				if rt.Consent.Version != tc.wantVersion {
+					t.Fatalf("version = %q, want %q", rt.Consent.Version, tc.wantVersion)
+				}
+				if rt.Consent.NoticeFile != noticeFileName {
+					t.Fatalf("notice_file = %q, want %q", rt.Consent.NoticeFile, noticeFileName)
+				}
+				if res.notice != tc.wantNotice {
+					t.Fatalf("notice = %q, want %q", res.notice, tc.wantNotice)
+				}
+			})
 		}
 	})
 	t.Run("parse flag and unknown tenant", func(t *testing.T) {

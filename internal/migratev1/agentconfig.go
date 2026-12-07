@@ -708,6 +708,11 @@ func (c *conv) replacesWith(provider string) bool {
 	return false
 }
 
+const (
+	defaultConsentVersion = "1"
+	defaultConsentNotice  = "Para atender esta solicitud, el negocio necesita tratar los datos compartidos en esta conversación. Puede consultar la política de tratamiento y solicitar acceso, corrección o retiro de la autorización por el canal de atención del negocio. Responda SÍ para autorizar el tratamiento o NO para continuar con atención humana."
+)
+
 func (c *conv) consent() error {
 	k := c.f.Consent
 	c.rt.Consent = engine.ConsentSpec{
@@ -717,21 +722,27 @@ func (c *conv) consent() error {
 		OptOut:  k.OptOut,
 		OptIn:   k.OptIn,
 	}
+	notice := k.Notice
 	if c.opts.EnableConsent {
-		if strings.TrimSpace(k.Version) == "" || strings.TrimSpace(k.Notice) == "" {
-			return fmt.Errorf("enable-consent: tenant %s legacy agent.yaml requires both consent.version and consent.notice", c.id)
+		if strings.TrimSpace(c.rt.Consent.Version) == "" {
+			c.rt.Consent.Version = defaultConsentVersion
+			c.out.info = append(c.out.info, fmt.Sprintf("consent: version defaulted to %q (--enable-consent)", defaultConsentVersion))
+		}
+		if strings.TrimSpace(notice) == "" {
+			notice = defaultConsentNotice
+			c.out.info = append(c.out.info, "consent: notice defaulted to standard data-processing notice (--enable-consent)")
 		}
 		if !k.Enabled {
-			c.out.info = append(c.out.info, fmt.Sprintf("consent: enabled false -> true (version %q; --enable-consent)", k.Version))
+			c.out.info = append(c.out.info, fmt.Sprintf("consent: enabled false -> true (version %q; --enable-consent)", c.rt.Consent.Version))
 		} else {
-			c.out.info = append(c.out.info, fmt.Sprintf("consent: enabled true (version %q; --enable-consent)", k.Version))
+			c.out.info = append(c.out.info, fmt.Sprintf("consent: enabled true (version %q; --enable-consent)", c.rt.Consent.Version))
 		}
 		c.rt.Consent.Enabled = true
 	} else if k.Version != "" && !k.Enabled {
 		c.skip("consent", fmt.Sprintf("version %q was set with enabled: false; v1 requires consent.enabled: true to enforce the consent notice (enable consent.enabled in runtime.yaml to keep the notice gate active)", k.Version))
 	}
-	if k.Notice != "" {
-		c.out.notice = k.Notice
+	if notice != "" {
+		c.out.notice = notice
 		c.rt.Consent.NoticeFile = noticeFileName
 	}
 	return nil
