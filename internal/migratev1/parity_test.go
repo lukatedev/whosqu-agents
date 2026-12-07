@@ -919,3 +919,33 @@ INSERT INTO outbox (id, idempotency_key, channel, account, chat_id, payload_json
 		t.Fatalf("sent outbox row should not have been rewritten: %s", sentPayload)
 	}
 }
+
+func TestNormalizeMessagePartsTrust(t *testing.T) {
+	raw := `[{"kind":"text","text":"hola","trust":1},{"kind":"tool_result","trust":4,"tool_result":{"call_id":"c1","content":"ok","trust":0}},{"kind":"text","text":"bad","trust":99}]`
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var parts []map[string]any
+	if err := dec.Decode(&parts); err != nil {
+		t.Fatal(err)
+	}
+	if !normalizeTrustInSlice(parts) {
+		t.Fatal("expected normalization change")
+	}
+	encoded, err := json.Marshal(parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []core.Part
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatalf("unmarshal []core.Part failed: %v (json=%s)", err, string(encoded))
+	}
+	if got[0].Trust != core.TrustCustomer {
+		t.Fatalf("part[0].Trust = %v, want customer", got[0].Trust)
+	}
+	if got[1].Trust != core.TrustSystem || got[1].ToolResult == nil || got[1].ToolResult.Trust != core.TrustUntrusted {
+		t.Fatalf("part[1] = %+v, want system + untrusted tool_result", got[1])
+	}
+	if got[2].Trust != core.TrustUntrusted {
+		t.Fatalf("part[2].Trust = %v, want untrusted (fail-closed)", got[2].Trust)
+	}
+}

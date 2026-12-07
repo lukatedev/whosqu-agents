@@ -266,6 +266,10 @@ func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind
 		if err := sanitizeAgentAudit(ctx, tx); err != nil {
 			return rep, err
 		}
+		// Legacy messages stored core.Trust as numeric 0..4 inside parts_json; v1 requires strings.
+		if err := normalizeMessagePartsTrust(ctx, tx); err != nil {
+			return rep, err
+		}
 	}
 	if err := redactAdminTargets(ctx, tx, kind); err != nil {
 		return rep, err
@@ -1465,4 +1469,82 @@ func redactAdminTargets(ctx context.Context, conn dbx, kind migrations.Kind) err
 		}
 	}
 	return nil
+}
+
+// normalizeMessagePartsTrust converts legacy integer trust tiers (0..4) inside
+// messages.parts_json (both top-level parts and nested tool_result.trust) into
+// their canonical v1 string names so contextmgr can unmarshal []core.Part.
+func normalizeMessagePartsTrust(ctx context.Context, conn dbx) error {
+	rows, err := conn.QueryContext(ctx, `SELECT id, parts_json FROM messages WHERE parts_json LIKE '%"trust"%'`)
+	if err != nil {
+		return err
+	}
+	type msgRow struct {
+		id  int64
+		raw string
+	}
+	var all []msgRow
+	for rows.Next() {
+		var r msgRow
+		if err := rows.Scan(&r.id, &r.raw); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, r)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, r := range all {
+		dec := json.NewDecoder(strings.NewReader(r.raw))
+		dec.UseNumber()
+		var parts []map[string]any
+		if err := dec.Decode(&parts); err != nil {
+			continue
+		}
+		if !normalizeTrustInSlice(parts) {
+			continue
+		}
+		encoded, err := json.Marshal(parts)
+		if err != nil {
+			return fmt.Errorf("migratev1: encode normalized message %d: %w", r.id, err)
+		}
+		if _, err := conn.ExecContext(ctx, "UPDATE messages SET parts_json = ? WHERE id = ?", string(encoded), r.id); err != nil {
+			return fmt.Errorf("migratev1: update normalized message %d: %w", r.id, err)
+		}
+	}
+	return nil
+}
+
+func normalizeTrustInSlice(parts []map[string]any) bool {
+	changed := false
+	for _, p := range parts {
+		if normalizeTrustField(p) {
+			changed = true
+		}
+		if tr, ok := p["tool_result"].(map[string]any); ok {
+			if normalizeTrustField(tr) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func normalizeTrustField(m map[string]any) bool {
+	raw, ok := m["trust"]
+	if !ok {
+		return false
+	}
+	num, ok := raw.(json.Number)
+	if !ok {
+		return false
+	}
+	n, err := num.Int64()
+	if err != nil || n < 0 || n > int64(core.TrustSystem) {
+		m["trust"] = core.TrustUntrusted.String()
+		return true
+	}
+	m["trust"] = core.Trust(n).String()
+	return true
 }
