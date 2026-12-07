@@ -1480,7 +1480,7 @@ func normalizeMessagePartsTrust(ctx context.Context, conn dbx) error {
 		return err
 	}
 	type msgRow struct {
-		id  int64
+		id  string
 		raw string
 	}
 	var all []msgRow
@@ -1507,10 +1507,10 @@ func normalizeMessagePartsTrust(ctx context.Context, conn dbx) error {
 		}
 		encoded, err := json.Marshal(parts)
 		if err != nil {
-			return fmt.Errorf("migratev1: encode normalized message %d: %w", r.id, err)
+			return fmt.Errorf("migratev1: encode normalized message %q: %w", r.id, err)
 		}
 		if _, err := conn.ExecContext(ctx, "UPDATE messages SET parts_json = ? WHERE id = ?", string(encoded), r.id); err != nil {
-			return fmt.Errorf("migratev1: update normalized message %d: %w", r.id, err)
+			return fmt.Errorf("migratev1: update normalized message %q: %w", r.id, err)
 		}
 	}
 	return nil
