@@ -387,6 +387,9 @@ func (s *Server) handleDecideApproval(r *http.Request) (any, error) {
 	}
 	p := principalFrom(r)
 	app, err := h.Decide(r.Context(), aid, core.PrincipalID("admin:"+p.TokenID), core.OriginDirect, body.Approve)
+	// A decision can commit before a readback error, and an expired approval
+	// can be updated while Decide returns ErrExpired. Wake after either result.
+	s.opts.Engine.NotifyTenantWork(tid)
 	if err != nil {
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
@@ -535,6 +538,7 @@ func (s *Server) handleReplyHandoff(r *http.Request) (any, error) {
 	if err := hd.Reply(r.Context(), id, convID, body.Text, body.Key, "admin reply"); err != nil {
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
+	s.opts.Engine.NotifyTenantWork(tid)
 	return map[string]bool{"sent": true}, nil
 }
 

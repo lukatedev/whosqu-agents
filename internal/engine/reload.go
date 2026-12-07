@@ -261,15 +261,7 @@ func (e *Engine) Reload(ctx context.Context, id core.TenantID) error {
 			}
 			e.startChannelReceiver(e.runCtx, id, lc)
 		}
-		// Warm up the new runtime so any pending inbox items re-run with updated config/hooks.
-		if rt, rel, err := e.acquireRuntime(e.runCtx, id); err == nil {
-			wake(rt.wakeIn)
-			wake(rt.wakeOut)
-			rel()
-		} else {
-			e.opts.Log.Error("tenant reload warm-up failed", "tenant", string(id), "error", e.redact(err))
-			return err
-		}
+		e.discoverWork(e.runCtx, newS)
 	}
 	return nil
 }

@@ -52,6 +52,10 @@ type Builder struct {
 	panelAddr              string
 	trustedProxies         []netip.Prefix
 	hostDailyMicroUSD      int64
+	agentIdle              time.Duration
+	maxOpenTenantDBs       int
+	llmSlots               int
+	observeActivation      func(context.Context, core.TenantID, time.Duration)
 	offline                bool
 	development            bool
 	tolerateChannelErrors  bool
@@ -106,8 +110,17 @@ func WithAdminAddr(addr string) Option           { return func(b *Builder) { b.a
 func WithPanelAddr(addr string) Option           { return func(b *Builder) { b.panelAddr = addr } }
 func WithTrustedProxies(p []netip.Prefix) Option { return func(b *Builder) { b.trustedProxies = p } }
 func WithHostDailyMicroUSD(cap int64) Option     { return func(b *Builder) { b.hostDailyMicroUSD = cap } }
-func WithOffline(v bool) Option                  { return func(b *Builder) { b.offline = v } }
-func WithDevelopment(v bool) Option              { return func(b *Builder) { b.development = v } }
+func WithAgentIdle(d time.Duration) Option       { return func(b *Builder) { b.agentIdle = d } }
+func WithMaxOpenTenantDBs(n int) Option          { return func(b *Builder) { b.maxOpenTenantDBs = n } }
+func WithLLMSlots(n int) Option                  { return func(b *Builder) { b.llmSlots = n } }
+
+// WithActivationObserver reports successful cold runtime construction.
+// The duration includes waiting for the shared activation limit.
+func WithActivationObserver(f func(context.Context, core.TenantID, time.Duration)) Option {
+	return func(b *Builder) { b.observeActivation = f }
+}
+func WithOffline(v bool) Option     { return func(b *Builder) { b.offline = v } }
+func WithDevelopment(v bool) Option { return func(b *Builder) { b.development = v } }
 func WithTolerateChannelErrors(v bool) Option {
 	return func(b *Builder) { b.tolerateChannelErrors = v }
 }
@@ -137,6 +150,9 @@ type Instance struct {
 // Build wires storage, secrets, extensions, brain supervisor, templates, engine,
 // admin API, and panel into a ready Instance.
 func (b *Builder) Build(ctx context.Context) (*Instance, error) {
+	if err := b.loadScalingOptions(); err != nil {
+		return nil, err
+	}
 	home := b.home
 	if home == "" {
 		var err error
@@ -151,7 +167,7 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 	if err := home.Init(); err != nil {
 		return nil, err
 	}
-	st, err := store.NewLRU(ctx, home, 0)
+	st, err := store.NewLRU(ctx, home, b.maxOpenTenantDBs)
 	if err != nil {
 		return nil, err
 	}
@@ -276,6 +292,9 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 		ExtraTools:             extraTools,
 		SubjectHandlers:        subjHandlers,
 		HostDailyMicroUSD:      b.hostDailyMicroUSD,
+		AgentIdle:              b.agentIdle,
+		LLMSlots:               b.llmSlots,
+		ObserveActivation:      b.observeActivation,
 		Offline:                b.offline,
 		Development:            b.development,
 		TolerateChannelErrors:  b.tolerateChannelErrors,

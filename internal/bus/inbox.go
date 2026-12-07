@@ -66,9 +66,18 @@ func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item,
 	if limit <= 0 {
 		return nil, nil
 	}
+	for {
+		items, discarded, err := d.claim(ctx, limit, lease)
+		if err != nil || len(items) > 0 || !discarded {
+			return items, err
+		}
+	}
+}
+
+func (d *DB) claim(ctx context.Context, limit int, lease time.Duration) ([]Item, bool, error) {
 	now := d.now()
 	if err := d.deadLetterExhausted(ctx, "state IN ('pending', 'claimed') AND attempts >= ?"); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	rows, err := d.db.QueryContext(ctx, `UPDATE inbox SET state = 'claimed', attempts = attempts + 1, lease_until = ?1
 		WHERE id IN (SELECT i.id FROM inbox i
@@ -78,7 +87,7 @@ func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item,
 		RETURNING rowid, id, payload_json, attempts, received_at`,
 		now.Add(lease).UnixMilli(), now.UnixMilli(), limit)
 	if err != nil {
-		return nil, fmt.Errorf("bus: claim: %w", err)
+		return nil, false, fmt.Errorf("bus: claim: %w", err)
 	}
 	defer rows.Close()
 	type ordered struct {
@@ -91,7 +100,7 @@ func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item,
 		var o ordered
 		var payload string
 		if err := rows.Scan(&o.rowid, &o.item.ID, &payload, &o.item.Attempts, &o.at); err != nil {
-			return nil, fmt.Errorf("bus: claim: %w", err)
+			return nil, false, fmt.Errorf("bus: claim: %w", err)
 		}
 		o.item.ReceivedAt = time.UnixMilli(o.at)
 		if err := json.Unmarshal([]byte(payload), &o.item.Message); err != nil {
@@ -101,13 +110,13 @@ func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item,
 		got = append(got, o)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, fmt.Errorf("bus: claim: %w", err)
+		return nil, false, fmt.Errorf("bus: claim: %w", err)
 	}
 	// A corrupt row must not stall the queue: dead-letter it and go on.
 	for _, id := range poison {
 		slog.Error("bus: dead-lettering unreadable inbox item", "id", id)
 		if err := d.exec(ctx, "UPDATE inbox SET state = 'dead', lease_until = NULL, error = ? WHERE id = ?", "unreadable payload", id); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	// RETURNING has no defined order.
@@ -121,7 +130,7 @@ func (d *DB) Claim(ctx context.Context, limit int, lease time.Duration) ([]Item,
 	for i, o := range got {
 		out[i] = o.item
 	}
-	return out, nil
+	return out, len(poison) > 0, nil
 }
 
 // earlierRetry matches an item p of the same chat as i that arrived before it
@@ -130,6 +139,19 @@ const earlierRetry = `SELECT 1 FROM inbox p WHERE p.state = 'pending' AND p.next
 	AND p.channel = i.channel AND p.account = i.account
 	AND json_extract(p.payload_json, '$.ChatID') = json_extract(i.payload_json, '$.ChatID')
 	AND (p.received_at < i.received_at OR (p.received_at = i.received_at AND p.rowid < i.rowid))`
+
+// NextWake is the next retry or lease expiry. Newly queued items wake the
+// runtime directly. In-flight actor completions wake it when space frees up.
+func (d *DB) NextWake(ctx context.Context, dispatchStarted time.Time) (time.Time, error) {
+	var at sql.NullInt64
+	err := d.db.QueryRowContext(ctx, `SELECT MIN(at) FROM (
+		SELECT MIN(next_attempt_at) AS at FROM inbox WHERE state = 'pending' AND next_attempt_at > ?
+		UNION ALL SELECT MIN(lease_until) FROM inbox WHERE state = 'claimed')`, dispatchStarted.UnixMilli()).Scan(&at)
+	if err != nil || !at.Valid {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(at.Int64), nil
+}
 
 // Blocked reports whether an earlier item of the same chat waits for a retry.
 func (d *DB) Blocked(ctx context.Context, id string) (bool, error) {
@@ -189,6 +211,22 @@ func (d *DB) Fail(ctx context.Context, id, reason string, retryAt time.Time) err
 func (d *DB) Release(ctx context.Context, id string) error {
 	return d.exec(ctx, `UPDATE inbox SET state = 'pending', attempts = MAX(attempts - 1, 0), lease_until = NULL
 		WHERE id = ? AND state = 'claimed'`, id)
+}
+
+// ReleaseBatch returns deferred claims in one write without charging attempts.
+func (d *DB) ReleaseBatch(ctx context.Context, ids []string) error {
+	switch len(ids) {
+	case 0:
+		return nil
+	case 1:
+		return d.Release(ctx, ids[0])
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	return d.exec(ctx, `UPDATE inbox SET state = 'pending', attempts = MAX(attempts - 1, 0), lease_until = NULL
+		WHERE state = 'claimed' AND id IN (SELECT value FROM json_each(?))`, string(encoded))
 }
 
 // Recover makes every claimed item pending again after a restart.

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
@@ -25,6 +27,18 @@ var ErrTenantBusy = errors.New("store: tenant busy")
 
 // DefaultMaxOpen is the number of tenant databases kept open.
 const DefaultMaxOpen = 16
+
+// SuggestedMaxOpen sizes the engine's idle cache for available CPU and file descriptors.
+// A WAL database normally holds three file descriptors. Allow room for extra
+// connections, transports and files. Active borrows can exceed the idle limit.
+func SuggestedMaxOpen() int {
+	n := min(128, max(DefaultMaxOpen, 32*runtime.GOMAXPROCS(0)))
+	var limit syscall.Rlimit
+	if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit) == nil {
+		n = int(min(uint64(n), max(1, limit.Cur/16)))
+	}
+	return n
+}
 
 // LRU is the ext.Store over $WHOSQU_HOME. Handles in use are never closed, so the limit may
 // be exceeded while more tenants than that are active.
@@ -241,6 +255,30 @@ func (l *LRU) ReserveTenantRemoval(id core.TenantID) (func(), error) {
 
 // SyncTenant records a tenant in the engine.db registry.
 func (l *LRU) SyncTenant(ctx context.Context, t core.Tenant) error {
+	return syncTenant(ctx, l.engine, t)
+}
+
+// SyncTenants records startup registrations in a single transaction.
+func (l *LRU) SyncTenants(ctx context.Context, tenants []core.Tenant) error {
+	if len(tenants) == 0 {
+		return nil
+	}
+	tx, err := l.engine.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, tenant := range tenants {
+		if err := syncTenant(ctx, tx, tenant); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func syncTenant(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, t core.Tenant) error {
 	if !core.ValidTenantID(t.ID) {
 		return core.ErrInvalidTenantID
 	}
@@ -251,7 +289,7 @@ func (l *LRU) SyncTenant(ctx context.Context, t core.Tenant) error {
 	if _, err := time.LoadLocation(tz); err != nil {
 		return fmt.Errorf("store: sync tenant: invalid timezone %q", tz)
 	}
-	_, err := l.engine.ExecContext(ctx, `INSERT INTO tenants (id, name, paused, plan, timezone, lead, created_at)
+	_, err := db.ExecContext(ctx, `INSERT INTO tenants (id, name, paused, plan, timezone, lead, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET name = excluded.name, paused = excluded.paused,
 		  plan = excluded.plan, timezone = excluded.timezone, lead = excluded.lead`,

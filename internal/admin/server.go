@@ -44,6 +44,7 @@ type EngineAPI interface {
 	GlobalPaused(ctx context.Context) (bool, error)
 	TenantPauseState(ctx context.Context, id core.TenantID) (engine.PauseState, error)
 	SetTenantPause(ctx context.Context, id core.TenantID, actorRole string, paused bool) error
+	NotifyTenantWork(id core.TenantID)
 	Ask(ctx context.Context, tenant core.TenantID, profile core.ProfileID, sender, text string) (engine.AskResult, error)
 	EnqueueTemplate(ctx context.Context, tenant core.TenantID, account, chatID, key string, tpl core.Template) (string, error)
 	ListSupportRequests(ctx context.Context, status string) ([]engine.SupportRequest, error)

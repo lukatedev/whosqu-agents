@@ -60,6 +60,7 @@ type DB struct {
 	cfg      Config
 	mu       sync.RWMutex
 	handlers map[string]Handler
+	wake     chan struct{}
 }
 
 var _ Scheduler = (*DB)(nil)
@@ -84,7 +85,29 @@ func New(c Config) (*DB, error) {
 	if c.Now == nil {
 		c.Now = time.Now
 	}
-	return &DB{cfg: c, handlers: map[string]Handler{}}, nil
+	return &DB{cfg: c, handlers: map[string]Handler{}, wake: make(chan struct{}, 1)}, nil
+}
+
+// Wake prompts the runner to recompute its next deadline, including on unpause.
+func (s *DB) Wake() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Wakeups signals that a previously computed deadline may have changed.
+func (s *DB) Wakeups() <-chan struct{} { return s.wake }
+
+// NextRun returns the earliest eligible job deadline, including abandoned leases.
+func NextRun(ctx context.Context, db *sql.DB) (time.Time, error) {
+	var at sql.NullInt64
+	err := db.QueryRowContext(ctx, `SELECT MIN(MAX(next_run_at, COALESCE(lease_until + 1, 0)))
+		FROM jobs WHERE state = 'active'`).Scan(&at)
+	if err != nil || !at.Valid {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(at.Int64), nil
 }
 
 // Register sets the handler of a kind. Only registered kinds may be scheduled.
@@ -206,6 +229,7 @@ func (s *DB) Add(ctx context.Context, id core.Identity, job Job) (string, error)
 	if err := tx.Commit(); err != nil {
 		return "", fmt.Errorf("scheduler: add: %w", err)
 	}
+	s.Wake()
 	return jobID, nil
 }
 
@@ -244,8 +268,12 @@ func (s *DB) Touch(ctx context.Context, id core.Identity, kind string, delay tim
 	if s.handler(kind) == nil || id.Conversation == "" || delay <= 0 {
 		return fmt.Errorf("%w: idle trigger", ErrInvalid)
 	}
-	return s.insert(ctx, s.cfg.DB, "idle:"+kind+":"+string(id.Conversation), id,
+	err := s.insert(ctx, s.cfg.DB, "idle:"+kind+":"+string(id.Conversation), id,
 		Job{Kind: kind, Timezone: s.cfg.Timezone, NextRun: s.cfg.Now().Add(delay + s.jitter())})
+	if err == nil {
+		s.Wake()
+	}
+	return err
 }
 
 // Ensure keeps one recurring engine job identified by kind and profile.
@@ -419,6 +447,7 @@ func (s *DB) Cancel(ctx context.Context, id core.Identity, jobID string) error {
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return ErrNotFound
 	}
+	s.Wake()
 	return nil
 }
 

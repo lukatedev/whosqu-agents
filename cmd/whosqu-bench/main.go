@@ -12,9 +12,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"math/rand/v2"
 	"os"
@@ -57,6 +57,8 @@ var plainPhrases = []string{
 
 type result struct {
 	Agents          int     `json:"agents"`
+	ActivePct       int     `json:"active_pct"`
+	ActiveAgents    int     `json:"active_agents"`
 	ProviderDelayMs int     `json:"provider_delay_ms"`
 	CustomersPerAgt int     `json:"customers_per_agent"`
 	ThinkMeanMs     int     `json:"think_mean_ms"`
@@ -69,6 +71,13 @@ type result struct {
 
 	ProvisionSec float64 `json:"provision_sec"`
 	StartupSec   float64 `json:"startup_sec"`
+	Ready        bool    `json:"ready"`
+	Activations  int     `json:"cold_activations"`
+	ColdP50Ms    float64 `json:"cold_activation_p50_ms"`
+	ColdP95Ms    float64 `json:"cold_activation_p95_ms"`
+	FirstP50Ms   float64 `json:"first_reply_p50_ms"`
+	FirstP95Ms   float64 `json:"first_reply_p95_ms"`
+	WarmTurns    int     `json:"warm_turns"`
 
 	Turns           int     `json:"turns_completed_in_window"`
 	TurnsTotal      int     `json:"turns_completed_total"`
@@ -97,21 +106,26 @@ type result struct {
 
 type turn struct {
 	lat   time.Duration
+	end   time.Time
 	calls int
-	start time.Time
+	first bool
 }
+
+type timingKey struct{}
+type deliveryTiming struct{ activation time.Duration }
 
 type bench struct {
 	delay     time.Duration
-	pending   sync.Map // platform id -> chan time.Time
+	pending   sync.Map // reply platform ID -> chan time.Time
 	modelCall atomic.Int64
 	inflight  atomic.Int64
-	chMu      sync.Mutex
 	channels  map[core.TenantID]*fake.Channel
 }
 
+func (*bench) Name() string { return "scripted" }
+
 func (b *bench) Generate(ctx context.Context, req ext.ModelRequest) (ext.ModelResponse, error) {
-	b.modelCall.Add(1)
+	callID := b.modelCall.Add(1)
 	if b.delay > 0 {
 		t := time.NewTimer(b.delay)
 		select {
@@ -134,7 +148,7 @@ func (b *bench) Generate(ctx context.Context, req ext.ModelRequest) (ext.ModelRe
 	}
 	for _, p := range lookupPhrases {
 		if strings.Contains(text, p) {
-			return resp(model, core.Part{ToolCall: &core.ToolCall{ID: "c" + strconv.FormatInt(b.modelCall.Load(), 10), Name: "kb_search", Args: json.RawMessage(`{"query":"envio horario precio"}`)}}), nil
+			return resp(model, core.Part{ToolCall: &core.ToolCall{ID: "c" + strconv.FormatInt(callID, 10), Name: "kb_search", Args: json.RawMessage(`{"query":"envio horario precio"}`)}}), nil
 		}
 	}
 	return resp(model, core.Part{Text: "Hola, con gusto le ayudamos. Cuenteme en que podemos servirle."}), nil
@@ -145,13 +159,11 @@ func resp(model string, p core.Part) ext.ModelResponse {
 		Usage: core.Usage{InputTokens: 900, OutputTokens: 60}}
 }
 
-func (b *bench) Embed(ctx context.Context, req ext.EmbedRequest) (ext.EmbedResponse, error) {
-	vecs := make([][]float32, len(req.Texts))
-	for i := range vecs {
-		vecs[i] = make([]float32, 8)
-		vecs[i][0] = 1
-	}
-	return ext.EmbedResponse{Model: req.Model, Dim: 8, Vectors: vecs}, nil
+type providerFactory struct{ b *bench }
+
+func (providerFactory) Kind() string { return "scripted" }
+func (f providerFactory) New(context.Context, ext.ProviderConfig) (ext.Provider, error) {
+	return f.b, nil
 }
 
 type factory struct{ b *bench }
@@ -165,31 +177,14 @@ func (f factory) New(_ context.Context, cfg ext.ChannelConfig) (ext.Channel, err
 			v.(chan time.Time) <- time.Now()
 		}
 	}
-	f.b.chMu.Lock()
 	f.b.channels[cfg.Tenant] = c
-	f.b.chMu.Unlock()
 	return c, nil
-}
-
-func (b *bench) channel(ctx context.Context, t core.TenantID) (*fake.Channel, error) {
-	for {
-		b.chMu.Lock()
-		c := b.channels[t]
-		b.chMu.Unlock()
-		if c != nil {
-			return c, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
 }
 
 func main() {
 	var (
 		agents    = flag.Int("agents", 1, "synthetic tenants")
+		active    = flag.Int("active-pct", 100, "percent of registered tenants in the simultaneous burst")
 		delayMs   = flag.Int("delay-ms", 0, "simulated provider latency per model call")
 		customers = flag.Int("customers", 2, "concurrent customers per agent")
 		thinkMs   = flag.Int("think-ms", 5000, "mean customer think time between messages")
@@ -198,22 +193,26 @@ func main() {
 		startupTO = flag.Duration("startup-timeout", 10*time.Minute, "give up when the engine is not ready after this long")
 		tmplID    = flag.String("template", "shop-general", "community template id")
 		out       = flag.String("out", "", "write the JSON result here (default stdout)")
+		profile   = flag.String("profile-dir", "", "write startup and steady-state pprof profiles here")
 	)
 	flag.Parse()
-	res := result{Agents: *agents, ProviderDelayMs: *delayMs, CustomersPerAgt: *customers, ThinkMeanMs: *thinkMs,
+	if *agents < 1 || *active < 1 || *active > 100 || *customers < 1 || *delayMs < 0 || *thinkMs < 0 || *window <= 0 || *grace < 0 || *startupTO <= 0 {
+		fmt.Fprintln(os.Stderr, "whosqu-bench: invalid load or timing flags")
+		os.Exit(2)
+	}
+	res := result{Agents: *agents, ActivePct: *active, ActiveAgents: (*agents**active + 99) / 100,
+		ProviderDelayMs: *delayMs, CustomersPerAgt: *customers, ThinkMeanMs: *thinkMs,
 		WindowSec: window.Seconds(), Template: *tmplID, GoVersion: runtime.Version(), GOMAXPROCS: runtime.GOMAXPROCS(0),
-		GOMEMLIMIT: os.Getenv("GOMEMLIMIT"), LLMSlots: 8}
-	err := run(&res, *agents, time.Duration(*delayMs)*time.Millisecond, *customers, time.Duration(*thinkMs)*time.Millisecond, *window, *grace, *startupTO, *tmplID)
+		GOMEMLIMIT: os.Getenv("GOMEMLIMIT")}
+	err := run(&res, *agents, time.Duration(*delayMs)*time.Millisecond, *customers, time.Duration(*thinkMs)*time.Millisecond, *window, *grace, *startupTO, *tmplID, *profile)
 	if err != nil {
 		res.Error = err.Error()
 	}
 	res.RSSPeakMB = vmHWMMB()
 	res.CgroupPeakMB = cgroupPeakMB()
-	enc, _ := json.MarshalIndent(res, "", "  ")
-	if *out != "" {
-		_ = os.WriteFile(*out, enc, 0o644)
-	} else {
-		fmt.Println(string(enc))
+	if writeErr := writeResult(*out, res); writeErr != nil {
+		fmt.Fprintln(os.Stderr, "whosqu-bench:", writeErr)
+		os.Exit(1)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "whosqu-bench:", err)
@@ -222,12 +221,36 @@ func main() {
 	os.Exit(0)
 }
 
-func run(res *result, n int, delay time.Duration, customers int, think, window, grace, startupTO time.Duration, tmplID string) error {
+func writeResult(path string, res result) error {
+	if path == "" {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".whosqu-result-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	if err := errors.Join(enc.Encode(res), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func run(res *result, n int, delay time.Duration, customers int, think, window, grace, startupTO time.Duration, tmplID, profile string) error {
 	base, err := os.MkdirTemp("", "whosqu-bench-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(base)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(base)
+		}
+	}()
 	home := config.Home(filepath.Join(base, "home"))
 	if err := home.Init(); err != nil {
 		return err
@@ -238,70 +261,137 @@ func run(res *result, n int, delay time.Duration, customers int, think, window, 
 	}
 	res.ProvisionSec = time.Since(t0).Seconds()
 
-	b := &bench{delay: delay, channels: map[core.TenantID]*fake.Channel{}}
+	b := &bench{delay: delay, channels: make(map[core.TenantID]*fake.Channel, n)}
+	secrets := extfake.NewTenantSecretResolver()
+	for a := range n {
+		secrets.SetTenantSecret(core.TenantID(tenantName(a)), "SCRIPTED_KEY", "synthetic")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	cpu0, t1 := cpuTime(), time.Now()
-	inst, err := app.New(
-		app.WithHome(home), app.WithDevelopment(true), app.WithGateway(b),
-		app.WithSecrets(extfake.NewTenantSecretResolver()), app.WithChannelFactory(factory{b}),
-		app.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-	).Build(ctx)
+	stopStartup, err := profilePhase(profile, "startup")
 	if err != nil {
-		return fmt.Errorf("build: %w", err)
+		return err
+	}
+	cpu0, started := cpuTime(), time.Now()
+	startup := time.NewTimer(startupTO)
+	defer startup.Stop()
+	type built struct {
+		inst *app.Instance
+		err  error
+	}
+	builtCh := make(chan built, 1)
+	go func() {
+		inst, err := app.New(
+			app.WithHome(home), app.WithDevelopment(true), app.WithSecrets(secrets),
+			app.WithProviderFactory(providerFactory{b}), app.WithChannelFactory(factory{b}),
+			app.WithActivationObserver(func(ctx context.Context, _ core.TenantID, elapsed time.Duration) {
+				if timing, ok := ctx.Value(timingKey{}).(*deliveryTiming); ok {
+					timing.activation = elapsed
+				}
+			}),
+			app.WithLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))),
+		).Build(ctx)
+		builtCh <- built{inst, err}
+	}()
+	finishStartup := func() {
+		res.StartupSec = time.Since(started).Seconds()
+		res.CPUPercentStart = 100 * (cpuTime() - cpu0).Seconds() / res.StartupSec
+		stopStartup()
+	}
+	timeoutErr := fmt.Errorf("engine not ready after %s with %d agents (startup timeout)", startupTO, n)
+	var inst *app.Instance
+	select {
+	case result := <-builtCh:
+		if result.err != nil {
+			finishStartup()
+			return fmt.Errorf("build: %w", result.err)
+		}
+		inst = result.inst
+	case <-startup.C:
+		cancel()
+		cleanup = false // the enclosing scope will clean up the private TMPDIR
+		finishStartup()
+		return timeoutErr
 	}
 	done := make(chan error, 1)
 	go func() { done <- inst.Engine().Run(ctx) }()
 	defer func() {
 		cancel()
-		// Bounded teardown: report the result even when a saturated engine is slow to stop.
 		closed := make(chan struct{})
 		go func() { <-done; _ = inst.Close(); close(closed) }()
 		select {
 		case <-closed:
 		case <-time.After(20 * time.Second):
+			cleanup = false
 			fmt.Fprintln(os.Stderr, "whosqu-bench: engine did not stop within 20s")
 		}
 	}()
 	select {
 	case <-inst.Engine().Ready():
+		select {
+		case err := <-done:
+			done <- err
+			finishStartup()
+			return fmt.Errorf("engine exited before readiness: %w", err)
+		default:
+		}
 	case err := <-done:
+		done <- err
+		finishStartup()
 		return fmt.Errorf("engine exited before readiness: %w", err)
-	case <-time.After(startupTO):
-		res.StartupSec = time.Since(t1).Seconds()
-		return fmt.Errorf("engine not ready after %s with %d agents (startup timeout)", startupTO, n)
+	case <-startup.C:
+		finishStartup()
+		return timeoutErr
 	}
-	res.StartupSec = time.Since(t1).Seconds()
-	fmt.Fprintf(os.Stderr, "ready after %.1fs\n", res.StartupSec)
-	res.CPUPercentStart = 100 * (cpuTime() - cpu0).Seconds() / res.StartupSec
+	res.Ready = true
+	res.LLMSlots = inst.Engine().LLMSlots()
+	finishStartup()
+	fmt.Fprintf(os.Stderr, "ready after %.3fs\n", res.StartupSec)
+	for a := range res.ActiveAgents {
+		if b.channels[core.TenantID(tenantName(a))] == nil {
+			return fmt.Errorf("missing fake channel for %s", tenantName(a))
+		}
+	}
+
+	stopSteady, err := profilePhase(profile, "steady")
+	if err != nil {
+		return err
+	}
+	b.load(ctx, res, customers, think, window, grace, stopSteady)
+	return nil
+}
+
+func (b *bench) load(ctx context.Context, res *result, customers int, think, window, grace time.Duration, stopSteady func()) {
 	var (
 		mu        sync.Mutex
 		turns     []turn
+		cold      []float64
 		delivErrs atomic.Int64
 		timeouts  atomic.Int64
 		sent      atomic.Int64
-		replied   atomic.Int64
-		loadStart = time.Now()
-		loadEnd   = loadStart.Add(window)
+		wg        sync.WaitGroup
 	)
+	loadEnd := time.Now().Add(window)
 	cpuLoad0 := cpuTime()
-	var wg sync.WaitGroup
-	for a := 0; a < n; a++ {
-		tid := core.TenantID(tenantName(a))
-		for c := 0; c < customers; c++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				ch, err := b.channel(ctx, tid)
-				if err != nil {
-					return
-				}
+	load, stopLoad := context.WithDeadline(ctx, loadEnd.Add(grace))
+	defer stopLoad()
+
+	for a := range res.ActiveAgents {
+		ch := b.channels[core.TenantID(tenantName(a))]
+		firstIngress := make(chan struct{})
+		for c := range customers {
+			wg.Go(func() {
 				rng := rand.New(rand.NewPCG(uint64(a), uint64(c)+1))
-				sleep(ctx, time.Duration(rng.Float64()*float64(think)))
-				for seq := 0; time.Now().Before(loadEnd) && ctx.Err() == nil; seq++ {
-					calls := 1
-					text := plainPhrases[rng.IntN(len(plainPhrases))]
+				if c != 0 {
+					select {
+					case <-firstIngress:
+					case <-load.Done():
+						return
+					}
+				}
+				chatID, sender := fmt.Sprintf("chat-%d", c), fmt.Sprintf("customer-%d", c)
+				for seq := 0; time.Now().Before(loadEnd) && load.Err() == nil; seq++ {
+					calls, text := 1, plainPhrases[rng.IntN(len(plainPhrases))]
 					if seq%2 == 0 {
 						calls, text = 2, lookupPhrases[rng.IntN(len(lookupPhrases))]
 					}
@@ -311,103 +401,98 @@ func run(res *result, n int, delay time.Duration, customers int, think, window, 
 					start := time.Now()
 					sent.Add(1)
 					b.inflight.Add(1)
-					err := ch.Deliver(ctx, core.InboundMessage{PlatformID: id, ChatID: fmt.Sprintf("chat-%d", c),
-						SenderID: fmt.Sprintf("customer-%d", c), Text: text, SentAt: start.UTC()})
-					if err != nil {
-						delivErrs.Add(1)
-						b.pending.Delete(id)
-						b.inflight.Add(-1)
-						sleep(ctx, think)
-						continue
+					timing := &deliveryTiming{}
+					err := ch.Deliver(context.WithValue(load, timingKey{}, timing), core.InboundMessage{PlatformID: id, ChatID: chatID,
+						SenderID: sender, Text: text, SentAt: start.UTC()})
+					first := c == 0 && seq == 0
+					if first {
+						close(firstIngress)
 					}
-					select {
-					case end := <-reply:
-						replied.Add(1)
-						b.inflight.Add(-1)
+					if timing.activation > 0 {
 						mu.Lock()
-						turns = append(turns, turn{lat: end.Sub(start), calls: calls, start: start})
+						cold = append(cold, float64(timing.activation)/float64(time.Millisecond))
 						mu.Unlock()
-					case <-time.After(grace + window):
-						timeouts.Add(1)
-						b.inflight.Add(-1)
-						b.pending.Delete(id)
-					case <-ctx.Done():
+					}
+					switch {
+					case err != nil:
+						delivErrs.Add(1)
+					default:
+						select {
+						case end := <-reply:
+							mu.Lock()
+							turns = append(turns, turn{lat: end.Sub(start), calls: calls, end: end, first: timing.activation > 0})
+							mu.Unlock()
+						case <-load.Done():
+							timeouts.Add(1)
+						}
+					}
+					b.pending.Delete(id)
+					b.inflight.Add(-1)
+					if !time.Now().Before(loadEnd) {
 						return
 					}
-					sleep(ctx, time.Duration((0.5+rng.Float64())*float64(think)))
+					sleep(load, time.Duration((0.5+rng.Float64())*float64(think)))
 				}
-			}()
+			})
 		}
 	}
 
-	// Sampler: queue depth (messages delivered to the engine and not yet answered).
+	// Sample the number of messages awaiting replies during the offered load.
+	tick := time.NewTicker(250 * time.Millisecond)
+	untilEnd := time.NewTimer(time.Until(loadEnd))
 	var qSum, qN, qMax int64
-	sampleDone := make(chan struct{})
-	go func() {
-		defer close(sampleDone)
-		tk := time.NewTicker(250 * time.Millisecond)
-		defer tk.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case now := <-tk.C:
-				if now.After(loadEnd) {
-					return
-				}
-				q := b.inflight.Load()
-				qSum += q
-				qN++
-				qMax = max(qMax, q)
-			}
+measure:
+	for {
+		select {
+		case <-tick.C:
+			q := b.inflight.Load()
+			qSum += q
+			qN++
+			qMax = max(qMax, q)
+		case <-untilEnd.C:
+			break measure
 		}
-	}()
-	time.Sleep(time.Until(loadEnd))
-	<-sampleDone
-	cpuLoad := cpuTime() - cpuLoad0
-	callsAtEnd := b.modelCall.Load()
-	// Drain: let in-flight turns finish.
-	drained := make(chan struct{})
-	go func() { wg.Wait(); close(drained) }()
-	select {
-	case <-drained:
-	case <-time.After(grace):
 	}
-	res.Incomplete = b.inflight.Load()
-	cancel()
+	tick.Stop()
+	cpuLoad := cpuTime() - cpuLoad0
+	res.ModelCalls = b.modelCall.Load()
+	stopSteady()
+	wg.Wait()
 
-	mu.Lock()
-	all := slices.Clone(turns)
-	mu.Unlock()
-	var lat, over []float64
-	for _, t := range all {
-		if !t.start.Before(loadEnd) {
-			continue
+	var first, warm, over []float64
+	for _, t := range turns {
+		if t.end.Before(loadEnd) {
+			res.Turns++
 		}
 		ms := float64(t.lat) / float64(time.Millisecond)
-		lat = append(lat, ms)
-		over = append(over, ms-float64(t.calls)*float64(delay)/float64(time.Millisecond))
+		if t.first {
+			first = append(first, ms)
+		} else {
+			warm = append(warm, ms)
+			over = append(over, ms-float64(t.calls)*float64(b.delay)/float64(time.Millisecond))
+		}
 		if t.calls == 2 {
 			res.ToolTurns++
 		}
 	}
-	res.TurnsTotal = len(all)
-	res.Turns = len(lat)
-	res.Throughput = float64(len(lat)) / window.Seconds()
-	res.OfferedPerSec = float64(sent.Load()) / window.Seconds()
-	res.LatP50Ms, res.LatP95Ms, res.LatP99Ms = pct(lat, 50), pct(lat, 95), pct(lat, 99)
+	res.Activations, res.WarmTurns = len(cold), len(warm)
+	res.ColdP50Ms, res.ColdP95Ms = pct(cold, 50), pct(cold, 95)
+	res.FirstP50Ms, res.FirstP95Ms = pct(first, 50), pct(first, 95)
+	res.LatP50Ms, res.LatP95Ms, res.LatP99Ms = pct(warm, 50), pct(warm, 95), pct(warm, 99)
 	res.OverheadP50Ms, res.OverheadP95Ms, res.OverheadP99Ms = pct(over, 50), pct(over, 95), pct(over, 99)
-	res.ModelCalls = callsAtEnd
+	res.TurnsTotal = len(turns)
+	res.Throughput = float64(res.Turns) / window.Seconds()
+	res.OfferedPerSec = float64(sent.Load()) / window.Seconds()
 	if qN > 0 {
 		res.QueueMean = float64(qSum) / float64(qN)
 	}
 	res.QueueMax = qMax
 	res.CPUPercent = 100 * cpuLoad.Seconds() / window.Seconds()
 	res.DeliverErrors, res.Timeouts = delivErrs.Load(), timeouts.Load()
+	res.Incomplete = res.Timeouts
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	res.HeapInuseMB = float64(ms.HeapInuse) / (1 << 20)
-	return nil
 }
 
 func tenantName(i int) string { return fmt.Sprintf("bench-%04d", i) }
@@ -499,7 +584,7 @@ func provision(home config.Home, n int, tmplID string) error {
 		return err
 	}
 	const agentYAML = "name: %q\nplan: bench\nprofiles:\n  customer:\n    kind: public\n    channels: [fake]\n    models: [fake/scripted]\n    tools: [kb_search, kb_read, escalate_human]\n"
-	const runtimeYAML = "channels:\n  - type: fake\n    account: probe\nroutes:\n  - match: default\n    profile: customer\nrates:\n  per_minute: 100000\n  burst: 100000\n"
+	const runtimeYAML = "providers:\n  fake: {kind: scripted, secretref: SCRIPTED_KEY}\nprices:\n  fake/scripted: {input: 0.001, output: 0.001}\nchannels:\n  - type: fake\n    account: probe\nroutes:\n  - match: default\n    profile: customer\nrates:\n  per_minute: 100000\n  burst: 100000\n"
 	for i := 0; i < n; i++ {
 		tid := core.TenantID(tenantName(i))
 		if err := home.InitTenant(tid, "customer"); err != nil {
