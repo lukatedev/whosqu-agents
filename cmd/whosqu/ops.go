@@ -189,6 +189,9 @@ func (c *cliApp) cmdToken(ctx context.Context, args []string) error {
 			return errUsage
 		}
 		name := args[1]
+		if strings.HasPrefix(name, "-") {
+			return fmt.Errorf("%w: token create NAME [--role studio|lead|client] [--agent ID]: NAME must not start with \"-\"", errUsage)
+		}
 		fs := flag.NewFlagSet("token create", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		role := fs.String("role", admin.RoleStudio, "")

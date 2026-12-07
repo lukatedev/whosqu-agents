@@ -42,7 +42,7 @@ Admin API commands use WHOSQU_ADMIN_TOKEN. The default URL is http://127.0.0.1:7
   privacy apply [LEDGER...]        re-apply Ley 1581 erasures and opt-outs to a restored home
   handoff list|start|reply|release ...
   template list|send|status ...
-  fleet test [--agent ID] [--suite DIR] [--budget USD] [--json]
+  fleet test [--agent ID] [--suite DIR] [--budget USD] [--pace DURATION] [--concurrency N] [--json]
   migrate v1 --src DIR [--dry-run] [--plan T=P]... [--drop-profile T/P]... [--enable-consent T]... [--replace-provider OLD=NEW]...
                                    upgrade legacy v10/v4 home to rewrite v1
   media add|list|remove ...
@@ -84,6 +84,12 @@ func execute(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	args = global.Args()
 	if len(args) == 0 {
 		return errUsage
+	}
+	for _, a := range args[1:min(len(args), 3)] {
+		if a == "-h" || a == "--help" {
+			fmt.Fprint(out, usageText)
+			return nil
+		}
 	}
 	switch args[0] {
 	case "help":
