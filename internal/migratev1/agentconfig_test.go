@@ -509,3 +509,37 @@ func TestParseReplaceProviderFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestConvertAgentConfig_ImplicitBuiltinProviderGetsOperatorBlock(t *testing.T) {
+	y := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\n    models: [gemini/gemini-3.5-flash-lite]\n"
+	res, err := convertAgentConfig("s", []byte(y), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := engine.ParseRuntime(res.runtimeYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := rt.Providers["gemini"]
+	if got.Kind != "gemini" || got.SecretRef != "OPERATOR_GEMINI" || got.BaseURL != "" {
+		t.Fatalf("implicit gemini block: %+v", got)
+	}
+	if err := gateway.ValidateProviderSpec(got); err != nil {
+		t.Fatal(err)
+	}
+	if !hasPrefixIn(res.info, "providers.gemini: added built-in block") {
+		t.Errorf("info: %v", res.info)
+	}
+}
+
+func TestConvertAgentConfig_ImplicitProviderKeepsExplicitBlock(t *testing.T) {
+	y := "name: S\ntimezone: UTC\nprofiles:\n  p:\n    public: true\n    models: [gemini/gemini-3.5-flash-lite]\nproviders:\n  gemini: {customer_key: true}\n"
+	res, err := convertAgentConfig("s", []byte(y), []string{"gemini"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, _ := engine.ParseRuntime(res.runtimeYAML)
+	if rt.Providers["gemini"].SecretRef != "CUSTOMER_KEY_GEMINI" {
+		t.Fatalf("explicit block overridden: %+v", rt.Providers["gemini"])
+	}
+}

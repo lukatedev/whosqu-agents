@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
 var cliAdminClient = &http.Client{
@@ -27,16 +29,26 @@ var cliAdminClient = &http.Client{
 }
 
 func (c *cliApp) adminRequest(ctx context.Context, method, path string, body any) error {
+	raw, err := c.adminCall(ctx, method, path, body)
+	if err != nil {
+		return err
+	}
+	_, err = c.out.Write(raw)
+	return err
+}
+
+// adminCall performs one admin API request and returns the response body of a 200.
+func (c *cliApp) adminCall(ctx context.Context, method, path string, body any) ([]byte, error) {
 	base, err := url.Parse(c.adminURL)
 	if err != nil || base.Scheme != "http" || base.User != nil || base.RawQuery != "" ||
 		base.Fragment != "" || (base.Path != "" && base.Path != "/") {
-		return errors.New("admin address must be an HTTP loopback URL")
+		return nil, errors.New("admin address must be an HTTP loopback URL")
 	}
 	host := base.Hostname()
 	if host != "localhost" {
 		ip := net.ParseIP(host)
 		if ip == nil || !ip.IsLoopback() {
-			return errors.New("admin address must be an HTTP loopback URL")
+			return nil, errors.New("admin address must be an HTTP loopback URL")
 		}
 	} else {
 		port := base.Port()
@@ -46,19 +58,19 @@ func (c *cliApp) adminRequest(ctx context.Context, method, path string, body any
 		}
 	}
 	if c.adminToken == "" {
-		return errors.New("WHOSQU_ADMIN_TOKEN is required for this command")
+		return nil, errors.New("WHOSQU_ADMIN_TOKEN is required for this command")
 	}
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		reader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(base.String(), "/")+path, reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.adminToken)
 	if body != nil {
@@ -70,7 +82,7 @@ func (c *cliApp) adminRequest(ctx context.Context, method, path string, body any
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("admin request: %w", err)
+		return nil, fmt.Errorf("admin request: %w", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -79,12 +91,28 @@ func (c *cliApp) adminRequest(ctx context.Context, method, path string, body any
 		}
 		_ = json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&response)
 		if response.Error != "" {
-			return fmt.Errorf("admin HTTP %d: %s", res.StatusCode, response.Error)
+			return nil, fmt.Errorf("admin HTTP %d: %s", res.StatusCode, response.Error)
 		}
-		return fmt.Errorf("admin HTTP %d", res.StatusCode)
+		return nil, fmt.Errorf("admin HTTP %d", res.StatusCode)
 	}
-	_, err = io.Copy(c.out, res.Body)
-	return err
+	return io.ReadAll(res.Body)
+}
+
+// adminAsk runs one isolated turn through POST /v1/agents/{agent}/ask.
+func (c *cliApp) adminAsk(ctx context.Context, tid core.TenantID, profile core.ProfileID, sender, message string) (engine.AskResult, error) {
+	path, err := agentAPI(string(tid))
+	if err != nil {
+		return engine.AskResult{}, err
+	}
+	raw, err := c.adminCall(ctx, http.MethodPost, path+"/ask", map[string]string{"profile": string(profile), "sender": sender, "message": message})
+	if err != nil {
+		return engine.AskResult{}, err
+	}
+	var res engine.AskResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return engine.AskResult{}, fmt.Errorf("admin ask: decode response: %w", err)
+	}
+	return res, nil
 }
 
 func agentAPI(id string) (string, error) {

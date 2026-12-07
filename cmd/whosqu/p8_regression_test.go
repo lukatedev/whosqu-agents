@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/fleet"
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
 )
 
@@ -168,4 +169,38 @@ func TestP8CLIOperatorMemoryAndMedia(t *testing.T) {
 	if err := c.cmdMedia(ctx, []string{"remove", "shop", item.ID, "--yes"}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCLIAskAndFleetUseAdminAPIWhenAdminGiven(t *testing.T) {
+	var gotPath, gotAuth string
+	var gotBody map[string]string
+	rt := p8RoundTrip(func(r *http.Request) (*http.Response, error) {
+		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+			`{"reply":"hola","tool_calls":["kb_search"],"tool_results":[{"call_id":"c","name":"kb_search","content":"x","trust":"system"}],"cost_micro_usd":5}`))}, nil
+	})
+	var out bytes.Buffer
+	c := &cliApp{home: config.Home(t.TempDir()), out: &out, adminURL: "http://127.0.0.1:7878", adminSet: true, adminToken: "tok",
+		adminClient: &http.Client{Transport: rt}}
+	if err := c.cmdAsk(t.Context(), []string{"shop", "--profile", "customer", "--sender", "s1", "hola", "ahi"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "hola\n" || gotPath != "/v1/agents/shop/ask" || gotAuth != "Bearer tok" ||
+		gotBody["profile"] != "customer" || gotBody["sender"] != "s1" || gotBody["message"] != "hola ahi" {
+		t.Fatalf("out=%q path=%s auth=%s body=%v", out.String(), gotPath, gotAuth, gotBody)
+	}
+	rep, err := (&adminFleetAsker{c: c}).Ask(t.Context(), fleet.Target{Tenant: "shop", Profile: "customer"}, fleet.Case{Ask: "q"}, "s2")
+	if err != nil || rep.Text != "hola" || len(rep.Tools) != 1 || rep.Tools[0].Name != "kb_search" || rep.CostMicroUSD != 5 {
+		t.Fatalf("reply=%+v err=%v", rep, err)
+	}
+}
+
+func TestCLIAskWithoutAdminFlagDoesNotCallAdminAPI(t *testing.T) {
+	c := &cliApp{home: config.Home(t.TempDir()), out: io.Discard, adminToken: "tok",
+		adminClient: &http.Client{Transport: p8RoundTrip(func(*http.Request) (*http.Response, error) {
+			t.Fatal("admin API must not be used without --admin")
+			return nil, nil
+		})}}
+	_ = c.cmdAsk(t.Context(), []string{"shop", "--profile", "customer", "hola"}) // in-process path fails on the empty home
 }
