@@ -102,3 +102,24 @@ func TestProviderErrorUnwrap(t *testing.T) {
 		t.Fatalf("ProviderError.Error() must be non-empty")
 	}
 }
+
+type richBrandStub struct{}
+
+func (richBrandStub) BrandName() string           { return "stub" }
+func (richBrandStub) DefaultNotice(string) string { return "notice" }
+func (richBrandStub) PanelTheme() ext.Theme       { return ext.Theme{AccentColor: "#4338ca"} }
+func (richBrandStub) RichPanelTheme() ext.RichTheme {
+	return ext.RichTheme{AccentColor: "#4338ca", SecondaryAccentColor: "#fbbf24", LogoSVG: "<svg></svg>"}
+}
+
+func TestRichBrandingProviderOptional(t *testing.T) {
+	var b ext.BrandingProvider = richBrandStub{}
+	rb, ok := b.(ext.RichBrandingProvider)
+	if !ok {
+		t.Fatal("expected richBrandStub to satisfy ext.RichBrandingProvider")
+	}
+	rt := rb.RichPanelTheme()
+	if rt.AccentColor != "#4338ca" || rt.SecondaryAccentColor != "#fbbf24" || rt.LogoSVG == "" {
+		t.Fatalf("unexpected RichPanelTheme: %+v", rt)
+	}
+}

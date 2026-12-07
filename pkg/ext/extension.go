@@ -84,3 +84,18 @@ type BrandingProvider interface {
 	DefaultNotice(lang string) string
 	PanelTheme() Theme
 }
+
+// RichTheme extends Theme with secondary accent and inline SVG logo mark for
+// editions that customize the control panel beyond BrandingProvider.PanelTheme.
+type RichTheme struct {
+	AccentColor          string `json:"accent_color,omitempty"`
+	SecondaryAccentColor string `json:"secondary_accent_color,omitempty"`
+	LogoSVG              string `json:"logo_svg,omitempty"`
+}
+
+// RichBrandingProvider is an optional interface implemented by BrandingProvider
+// implementations that supply secondary accent colors and an inline SVG logo.
+type RichBrandingProvider interface {
+	BrandingProvider
+	RichPanelTheme() RichTheme
+}
