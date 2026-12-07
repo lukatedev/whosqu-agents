@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -141,11 +142,14 @@ func (s *Server) SessionCount() int {
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /panel/styles.css", s.handleStyles)
+	s.mux.HandleFunc("GET /panel/app.js", s.handleScript)
 	s.mux.HandleFunc("GET /panel/login", s.handleLoginPage)
 	s.mux.HandleFunc("POST /panel/login", s.handleLoginSubmit)
 	s.mux.HandleFunc("POST /panel/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /panel", s.handleDashboard)
 	s.mux.HandleFunc("GET /panel/", s.handleDashboard)
+	s.mux.HandleFunc("GET /panel/agents", s.handleAgentsList)
 	s.mux.HandleFunc("GET /panel/agents/{agent}", s.handleAgentView)
 	s.mux.HandleFunc("GET /panel/agents/{agent}/{screen}", s.operationsPage)
 	s.mux.HandleFunc("POST /panel/agents/{agent}/{screen}", s.operationsSubmit)
@@ -159,7 +163,7 @@ func (s *Server) routes() {
 
 // ServeHTTP applies strict security headers and dispatches to panel routes.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -532,43 +536,87 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/panel/login", http.StatusSeeOther)
 }
 
+type statusPayload struct {
+	OK           bool   `json:"ok"`
+	GlobalPaused bool   `json:"global_paused"`
+	SandboxOK    bool   `json:"sandbox_ok"`
+	BrainState   string `json:"brain_state"`
+	Tenants      map[string]struct {
+		Name   string `json:"name"`
+		Plan   string `json:"plan"`
+		Paused struct {
+			Global bool `json:"global"`
+			Config bool `json:"config"`
+			Studio bool `json:"studio"`
+			Client bool `json:"client"`
+		} `json:"paused"`
+		Channels map[string]string `json:"channels"`
+	} `json:"tenants"`
+}
+
+func (s *Server) fetchStatus(ctx context.Context, token string) (statusPayload, []agentCard, error) {
+	var st statusPayload
+	code, data, err := s.callAdmin(ctx, token, http.MethodGet, "/v1/status", nil)
+	if err != nil || code != http.StatusOK {
+		return st, nil, errors.New("failed to load status")
+	}
+	_ = json.Unmarshal(data, &st)
+	rows := make([]agentCard, 0, len(st.Tenants))
+	for id, t := range st.Tenants {
+		name := t.Name
+		if name == "" {
+			name = id
+		}
+		rows = append(rows, agentCard{
+			ID:       id,
+			Name:     name,
+			Initials: agentInitials(name),
+			Plan:     t.Plan,
+			Paused:   t.Paused.Global || t.Paused.Config || t.Paused.Studio || t.Paused.Client,
+			Channels: len(t.Channels),
+		})
+	}
+	return st, rows, nil
+}
+
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	se, ok := s.requireSession(w, r)
 	if !ok {
 		return
 	}
-	code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/status", nil)
-	if err != nil || code != http.StatusOK {
+	st, rows, err := s.fetchStatus(r.Context(), se.token)
+	if err != nil {
 		http.Error(w, "failed to load status", http.StatusBadGateway)
 		return
 	}
-	var st struct {
-		OK           bool `json:"ok"`
-		GlobalPaused bool `json:"global_paused"`
-		SandboxOK    bool `json:"sandbox_ok"`
-		Tenants      map[string]struct {
-			Name   string `json:"name"`
-			Plan   string `json:"plan"`
-			Paused struct {
-				Global bool `json:"global"`
-				Config bool `json:"config"`
-				Studio bool `json:"studio"`
-				Client bool `json:"client"`
-			} `json:"paused"`
-		} `json:"tenants"`
-	}
-	_ = json.Unmarshal(data, &st)
-	var rows []agentCard
-	for id, t := range st.Tenants {
-		rows = append(rows, agentCard{
-			ID:     id,
-			Name:   t.Name,
-			Plan:   t.Plan,
-			Paused: t.Paused.Global || t.Paused.Config || t.Paused.Studio || t.Paused.Client,
-		})
-	}
-	s.renderDashboard(w, dashboardData{
+	d := dashboardData{
 		CSRF:         se.csrf,
+		Role:         se.role,
+		Studio:       se.role == "studio",
+		GlobalPaused: st.GlobalPaused,
+		SandboxOK:    st.SandboxOK,
+		BrainState:   st.BrainState,
+		CanOnboard:   se.role == "studio" && se.scope == "unscoped",
+		Agents:       rows,
+	}
+	s.populateDashboardMetrics(r.Context(), se, &d)
+	s.renderDashboard(w, d)
+}
+
+func (s *Server) handleAgentsList(w http.ResponseWriter, r *http.Request) {
+	se, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	st, rows, err := s.fetchStatus(r.Context(), se.token)
+	if err != nil {
+		http.Error(w, "failed to load status", http.StatusBadGateway)
+		return
+	}
+	s.renderAgentsList(w, dashboardData{
+		CSRF:         se.csrf,
+		Role:         se.role,
+		Studio:       se.role == "studio",
 		GlobalPaused: st.GlobalPaused,
 		SandboxOK:    st.SandboxOK,
 		CanOnboard:   se.role == "studio" && se.scope == "unscoped",
@@ -603,15 +651,70 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid business profile response.", http.StatusBadGateway)
 		return
 	}
-	s.renderAgent(w, agentViewData{
-		CSRF:       se.csrf,
-		AgentID:    agentID,
-		Business:   biz,
-		Studio:     se.role == "studio",
-		CanOnboard: se.role == "studio" && se.scope == "unscoped",
-		Tones:      config.ValidTones(),
-		Notice:     r.URL.Query().Get("notice"),
-	})
+	view := agentViewData{
+		CSRF:               se.csrf,
+		AgentID:            agentID,
+		Business:           biz,
+		Studio:             se.role == "studio",
+		CanOnboard:         se.role == "studio" && se.scope == "unscoped",
+		Tones:              config.ValidTones(),
+		Notice:             r.URL.Query().Get("notice"),
+		CostTodayFormatted: "$0.00",
+		BudgetSubtitle:     "No daily budget set",
+	}
+	if st, _, err := s.fetchStatus(r.Context(), se.token); err == nil {
+		if t, ok := st.Tenants[agentID]; ok {
+			view.Plan = t.Plan
+			view.Paused = t.Paused.Global || t.Paused.Config || t.Paused.Studio || t.Paused.Client
+			for ch := range t.Channels {
+				view.ChannelNames = append(view.ChannelNames, ch)
+			}
+			sort.Strings(view.ChannelNames)
+		}
+	}
+	today := s.now().UTC().Format(time.DateOnly)
+	if code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/agents/"+agentID+"/usage?days=1", nil); err == nil && code == http.StatusOK {
+		var u struct {
+			Usage []struct {
+				Day          string `json:"day"`
+				Requests     int    `json:"requests"`
+				CostMicroUSD int64  `json:"cost_micro_usd"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal(data, &u) == nil {
+			var costMicro int64
+			for _, row := range u.Usage {
+				if row.Day == today {
+					view.MessagesToday += row.Requests
+					costMicro += row.CostMicroUSD
+				}
+			}
+			view.CostTodayFormatted = fmt.Sprintf("$%.2f", float64(costMicro)/1_000_000.0)
+		}
+	}
+	if se.role == "studio" {
+		if code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/agents/"+agentID+"/budget", nil); err == nil && code == http.StatusOK {
+			var b struct {
+				DailyUSD float64 `json:"daily_usd"`
+			}
+			if json.Unmarshal(data, &b) == nil && b.DailyUSD > 0 {
+				view.BudgetSubtitle = fmt.Sprintf("of $%.2f daily budget", b.DailyUSD)
+			}
+		}
+		if code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/agents/"+agentID+"/conversations", nil); err == nil && code == http.StatusOK {
+			var cv struct {
+				Conversations []convPreview `json:"conversations"`
+			}
+			if json.Unmarshal(data, &cv) == nil {
+				for _, c := range cv.Conversations {
+					if c.LastActivity > view.LastActivity {
+						view.LastActivity = c.LastActivity
+					}
+				}
+			}
+		}
+	}
+	s.renderAgent(w, view)
 }
 
 func (s *Server) handleAgentPause(w http.ResponseWriter, r *http.Request) {
