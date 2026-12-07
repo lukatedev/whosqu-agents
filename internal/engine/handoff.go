@@ -21,6 +21,12 @@ const (
 	textHandoff = "Listo. Una persona le responderá por este mismo chat."
 	textOptOut  = "Listo. No le enviaremos más mensajes. Si desea volver a recibirlos, escriba %s."
 	textOptIn   = "Listo. Volverá a recibir nuestros mensajes."
+	// textHandoffActive answers messages that arrive while a person holds the chat.
+	textHandoffActive = "Una persona ya está atendiendo su conversación y verá su mensaje. Le responderá por este mismo chat."
+	// textApprovalPending is the holding reply while an action waits for the owner.
+	textApprovalPending = "Recibimos su solicitud. Estamos esperando una confirmación del equipo y le responderemos por este mismo chat."
+	// textTruncatedFallback replaces an answer the model could not finish.
+	textTruncatedFallback = "Disculpe, no logré terminar mi respuesta. ¿Puede repetir o precisar su pregunta?"
 )
 
 // ErrOptedOut means the recipient asked not to receive messages (Ley 1581).

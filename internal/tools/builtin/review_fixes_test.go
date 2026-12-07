@@ -196,6 +196,18 @@ func TestSendMedia_PartialFailureReportsSentAndNotSent(t *testing.T) {
 	}
 }
 
+// A test run (Engine.Ask) has no customer chat: send_media describes what it would
+// send and delivers nothing.
+func TestSendMedia_DryRunDescribesWithoutDelivering(t *testing.T) {
+	var sent int
+	tool, id := mediaSetup(t, "items:\n- id: site\n  product: Demo item\n  kind: link\n  url: https://example.com/demo\n",
+		func(context.Context, core.Identity, core.OutboundMessage) error { sent++; return nil })
+	res, err := tool.Call(builtin.WithDryRun(t.Context()), core.Invocation{Identity: id, CallID: "m", IdempotencyKey: "k3", Args: json.RawMessage(`{"query":"demo item"}`)})
+	if err != nil || res.IsError || !strings.Contains(res.Content, "Would send to the customer") || !strings.Contains(res.Content, "site (link)") || sent != 0 {
+		t.Fatalf("dry run: %+v err=%v sends=%d", res, err, sent)
+	}
+}
+
 func sendMessageSetup(t *testing.T, o *builtin.Outbound) (core.Tool, core.Invocation) {
 	t.Helper()
 	db := openDB(t)

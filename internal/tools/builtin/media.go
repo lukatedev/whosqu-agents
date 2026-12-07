@@ -24,6 +24,20 @@ type Media struct {
 	Send func(ctx context.Context, id core.Identity, msg core.OutboundMessage) error
 }
 
+type dryRunKey struct{}
+
+// WithDryRun marks ctx as a test run (Engine.Ask): tools that would deliver
+// something to a customer or alert a person describe what they would do instead.
+func WithDryRun(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dryRunKey{}, true)
+}
+
+// DryRun reports whether ctx belongs to a test run.
+func DryRun(ctx context.Context) bool {
+	v, _ := ctx.Value(dryRunKey{}).(bool)
+	return v
+}
+
 // maxMediaPerCall is the number of items one send_media call delivers.
 const maxMediaPerCall = 3
 
@@ -111,6 +125,16 @@ func sendMediaTool(d Deps) core.Tool {
 		}
 		if len(items) > maxMediaPerCall {
 			items = items[:maxMediaPerCall]
+		}
+		if DryRun(ctx) {
+			// A test run has no customer chat to deliver to; the answer is the same
+			// shape the model gets from a real send.
+			names := make([]string, 0, len(items))
+			for _, it := range items {
+				names = append(names, it.ID+" ("+string(it.Kind)+")")
+			}
+			return ok("Would send to the customer (test run, nothing delivered): " + strings.Join(names, "; ") +
+				". Tell the customer briefly what you sent; do not invent details of the photos.")
 		}
 		var sent, failed []string
 		for i, it := range items {

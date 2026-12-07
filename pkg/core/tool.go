@@ -13,7 +13,7 @@ type Effect uint8
 
 const (
 	EffectExternal       Effect = iota // 0: external IO / destructive / cross-agent
-	EffectWriteSensitive               // 1: send_file, claude_message, escalate_human, MCP write_tools -> HITL when tainted
+	EffectWriteSensitive               // 1: send_file, claude_message, MCP write_tools -> HITL when tainted
 	EffectWriteInternal                // 2: idempotent reversible internal writes (e.g. memory_propose forced TrustUntrusted)
 	EffectRead                         // 3: pure read; parallelizable
 )

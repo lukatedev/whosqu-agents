@@ -46,12 +46,19 @@ func (c *cliApp) cmdHealth(ctx context.Context, args []string) error {
 	}
 	brain, _ := assemble.NewBrainSupervisor(assemble.BrainConfig{Home: c.home})
 	if brain != nil {
-		rep["brain_running"] = brain.SocketReachable()
+		reachable := brain.SocketReachable()
+		rep["brain_running"] = reachable
+		// The brain is lazy: not reachable means idle until the first request.
+		rep["brain_state"] = map[bool]string{true: "running", false: "idle"}[reachable]
 	}
 	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
 	if err == nil {
 		defer inst.Close()
 		h := inst.Engine().Health(ctx)
+		if state, ok := rep["brain_state"].(string); ok && !h.BrainRunning {
+			// An offline CLI engine has no supervisor of its own; report the daemon's.
+			h.BrainState = state
+		}
 		if len(args) > 0 {
 			if info, ok := h.Tenants[args[0]]; ok {
 				rep["tenant"] = info
@@ -634,8 +641,13 @@ func (c *cliApp) cmdFleet(ctx context.Context, args []string) error {
 	suiteDir := fs.String("suite", "testdata/fleet", "")
 	budgetUSD := fs.Float64("budget", 0, "")
 	asJSON := fs.Bool("json", false, "")
+	pace := fs.Duration("pace", 0, "")
+	concurrency := fs.Int("concurrency", 1, "")
 	if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 {
 		return errUsage
+	}
+	if *pace < 0 || *concurrency < 1 {
+		return errors.New("fleet: --pace must not be negative and --concurrency must be at least 1")
 	}
 	if math.IsNaN(*budgetUSD) || math.IsInf(*budgetUSD, 0) || *budgetUSD < 0 || *budgetUSD >= float64(math.MaxInt64)/1_000_000 {
 		return errors.New("fleet budget must be a nonnegative dollar amount")
@@ -679,6 +691,8 @@ func (c *cliApp) cmdFleet(ctx context.Context, args []string) error {
 	outcomes := fleet.Run(ctx, asker, targets, fleet.Options{
 		BudgetMicroUSD: int64(*budgetUSD * 1_000_000),
 		Nonce:          fmt.Sprintf("%d", time.Now().Unix()),
+		Pace:           *pace,
+		Concurrency:    *concurrency,
 	})
 	if *asJSON {
 		if err := json.NewEncoder(c.out).Encode(outcomes); err != nil {

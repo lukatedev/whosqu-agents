@@ -399,9 +399,19 @@ func classifyError(err error) (int, string) {
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, core.ErrConflict), errors.Is(err, engine.ErrLifecycleBusy), errors.Is(err, store.ErrTenantBusy):
 		return http.StatusConflict, err.Error()
-	default:
-		return http.StatusInternalServerError, "internal error"
 	}
+	// A model provider that stays down after the gateway's retries is a
+	// temporary condition for the caller, not an engine fault.
+	var pe *ext.ProviderError
+	if errors.As(err, &pe) {
+		if pe.Status == http.StatusTooManyRequests {
+			return http.StatusTooManyRequests, "model provider rate limited; retry later"
+		}
+		if pe.Retryable || pe.NeverSent {
+			return http.StatusServiceUnavailable, "model provider unavailable; retry later"
+		}
+	}
+	return http.StatusInternalServerError, "internal error"
 }
 
 func (s *Server) registerRoutes() {
