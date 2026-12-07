@@ -19,6 +19,7 @@
 - **Channels.** WhatsApp (linked-device bridge and Cloud API) and a web relay, behind one `Channel` interface.
 - **Providers.** Gemini, Anthropic, OpenAI (chat completions), OpenAI Responses and OpenCode Go, plain `net/http`, no vendor SDKs.
 - **Human handoff, consent and data-subject rights.** Handoff to a person, consent notice, opt-out, export and erasure (Colombian Ley 1581), recorded in a ledger that survives restoring an older backup.
+- **Scales by activation.** Tenants start on their first message and are evicted when idle, so hundreds of registered agents cost almost nothing until they are used.
 - **Operations.** Loopback admin API with scoped tokens, a control panel, hash-chained audit log, doctor and security checks, a pre-deploy conversation gate (`fleet test`), an offline upgrader from the legacy engine.
 - **Community templates.** Twelve data-only business templates (see [Templates](#templates)).
 
@@ -113,15 +114,15 @@ Commands (`whosqu help` prints the full list; admin commands use `WHOSQU_ADMIN_T
 | Task | Command |
 |---|---|
 | Run the daemon (admin API and optional panel) | `whosqu run [--admin ADDR\|off] [--panel ADDR\|off] [--allow-channel-errors]` |
-| Health and installation checks | `whosqu doctor [--security]`, `whosqu health [AGENT]`, `whosqu status` |
+| Health and installation checks | `whosqu doctor [--security]`, `whosqu health [AGENT]` (reports `brain_state`: running, starting, idle, failed, stopped or unconfigured; the brain starts lazily, so idle is normal), `whosqu status` |
 | Agents | `whosqu agent create\|list\|reload\|pause\|resume\|delete\|check ...` |
 | Admin tokens | `whosqu token create NAME [--role studio\|lead\|client] [--agent ID]`, `token list`, `token revoke` |
-| Ask an agent offline | `whosqu ask AGENT --profile P [--sender S] MESSAGE` |
-| Pre-deploy conversation gate | `whosqu fleet test [--agent ID] [--suite DIR] [--budget USD] [--pace DUR] [--concurrency N] [--json]` |
+| Ask an agent | `whosqu ask AGENT --profile P [--sender S] [--json] MESSAGE`. Offline it opens the home directly; with `--admin URL` and `WHOSQU_ADMIN_TOKEN` it goes through the running daemon (needed while `run` holds the home). The result can be `pending_approval` or `handoff`. |
+| Pre-deploy conversation gate | `whosqu fleet test [--agent ID] [--suite DIR] [--budget USD] [--pace DUR] [--concurrency N] [--json]`. `--pace` is the minimum time between question starts, `--concurrency` the number of workers (default 1), to stay inside a provider rate limit. With `--admin URL` it runs against the daemon via `WHOSQU_ADMIN_TOKEN`. |
 | Knowledge base | `whosqu kb add AGENT COLLECTION FILE`, `kb ingest`, `kb list` |
 | Memory, contacts, handoff, media | `whosqu memory ...`, `contact ...`, `handoff ...`, `media ...` |
 | Usage and logs | `whosqu usage`, `whosqu logs`, `whosqu report` |
-| Upgrade a legacy home | `whosqu migrate v1 --src DIR [--dry-run]` |
+| Upgrade a legacy home | `whosqu migrate v1 --src DIR [--dry-run] [--plan T=P] [--drop-profile T/P] [--enable-consent T] [--replace-provider OLD=NEW]`. Profiles that use a built-in provider without a `providers` block get an operator-key block automatically. See [`docs/operator-secrets.md`](docs/operator-secrets.md). |
 | Backups | `whosqu backup check FILE...` verifies SQLite images; after restoring a home run `whosqu privacy apply` to re-apply erasures and opt-outs |
 
 The control panel is the `--panel ADDR` option of `run` (or `WHOSQU_PANEL_ADDR`); it is off by default.
@@ -153,18 +154,41 @@ Requirements on the host: `bubblewrap` installed and unprivileged user namespace
 
 ## Benchmarks
 
-Measured on a laptop-class CPU (AMD Ryzen 5 7520U) confined to a small VPS profile (2 CPUs via `taskset` and `CPUQuota=200%`, `MemoryMax=4G`, no swap), with a fake model provider, in-process fake channel and no brain. Two concurrent synthetic customers per agent, `GOMEMLIMIT=256MiB` as in the systemd unit. Selected rows (full table, method and caveats in [`docs/benchmarks.md`](docs/benchmarks.md)):
+Measured on a laptop-class CPU (AMD Ryzen 5 7520U) confined to a small VPS profile (2 CPUs via `taskset` and `CPUQuota=200%`, `MemoryMax=4G`, no swap, `GOMEMLIMIT=256MiB` as in the systemd unit), with a scripted model provider behind the normal gateway, an in-process fake channel and no brain. Each active tenant has two closed-loop customers. Tenants activate on their first message, so "ready" means the engine accepts traffic with zero tenants active. Selected rows, medians of 3 runs (full table, method and caveats in [`docs/benchmarks.md`](docs/benchmarks.md)):
 
-| Agents | Model latency | Startup | Peak RSS | Throughput | Turn latency p50 / p95 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 800 ms | 0.05 s | 32 MB | 0.3 msg/s | 1.6 s / 1.6 s |
-| 20 | 800 ms | 0.65 s | 66 MB | 6.4 msg/s | 1.6 s / 1.6 s |
-| 50 | 0 ms (engine only) | 1.9 s | 116 MB | 19.7 msg/s | 34 ms / 114 ms |
-| 50 | 800 ms | 2.0 s | 122 MB | 16.2 msg/s | 1.6 s / 1.7 s |
-| 250 | 800 ms | 80 s | 534 MB | 37 msg/s (saturated) | 9.8 s / 15.7 s |
-| 500 | any | not ready after 10 min | 450 to 470 MB | n/a | n/a |
+| Registered | Active | Model latency | Ready | Peak RSS | Replies/s | Warm turn p50 / p95 | Errors |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 800 ms | 0.03 s | 32 MiB | 0.3 | 832 ms / 1.6 s | 0 |
+| 20 | 20 | 800 ms | 0.03 s | 60 MiB | 6.7 | 879 ms / 1.8 s | 0 |
+| 50 | 50 | 800 ms | 0.05 s | 104 MiB | 15.8 | 1.6 s / 3.1 s | 0 |
+| 250 | 250 | 800 ms | 0.13 s | 408 MiB | 23.4 | 12.7 s / 22.9 s | 0 |
+| 500 | 25 (5%) | 800 ms | 0.25 s | 82 MiB | 8.3 | 827 ms / 2.0 s | 0 |
+| 500 | 50 (10%) | 800 ms | 0.24 s | 116 MiB | 15.8 | 1.6 s / 3.3 s | 0 |
+| 500 | 125 (25%) | 800 ms | 0.23 s | 233 MiB | 24.7 | 4.0 s / 9.1 s | 0 |
+| 500 | 500 (100%) | 800 ms | 0.27 s | 769 MiB | 15.6 | 22.7 s / 49.3 s | 0 |
 
-Takeaways: no run was OOM-killed (memory stays under 1 GB); engine overhead is tens of milliseconds up to 50 agents, so the model provider dominates latency; at 250 agents the engine saturates the two CPUs, and at 500 agents startup does not finish in 10 minutes. Treat tens of agents per small VPS as the supported size until this is improved. Re-run with `heavy make bench-capacity` (about 50 minutes).
+Takeaways:
+
+- 500 registered agents are ready in about 0.25 s because tenants activate lazily and idle ones are evicted. With 5, 10 and 25% of them active (on demand) there were 0 errors and memory stayed between 80 and 235 MiB.
+- Engine overhead is tens of milliseconds per warm turn; the model provider dominates latency.
+- The limit is concurrent model calls, not registered agents. All tenants are served through shared LLM slots (see below), so a slow provider caps throughput: with a 2500 ms provider and 250 or 500 agents all active, replies queue past their timeout (425 and 2718 errors in the benchmark). Size the slots and the active set for your provider, not for the registered count.
+- Re-run with `heavy make bench-capacity` (about 50 minutes).
+
+### Scaling knobs
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `WHOSQU_LLM_SLOTS` | 16 per Go CPU, capped at 128 | Concurrent model calls shared across all tenants by the gateway. |
+| `WHOSQU_MAX_OPEN_TENANT_DBS` | 32 per Go CPU, bounded to 16 to 128 and by the file-descriptor limit | Size of the open tenant database cache. In-use handles can exceed it. |
+| `WHOSQU_AGENT_IDLE` | `10m` | Go duration after which an idle tenant runtime is evicted. Queued or in-flight work, scheduled jobs and provider backoff keep it alive. |
+
+Tenants are activated lazily on their first inbound message, scheduled job or pending queue item, and evicted after the idle timeout; state stays on disk, so the next message re-activates them. Details in [`docs/perf-notes.md`](docs/perf-notes.md).
+
+## Provider behaviour
+
+- A retryable 429 is retried on the same model (`Retry-After` header, or the Gemini `retryDelay` in the body, else 1 s, 2 s, 4 s; at most 3 retries, never waiting more than 60 s) before the model chain moves on.
+- A response cut off by the output limit (`MAX_TOKENS`, common with reasoning models) is retried once with a larger output budget; if it stays truncated the agent sends a safe fallback reply instead of failing the turn.
+- A provider that stays rate limited or down surfaces as 429 or 503 from the admin API.
 
 ## Templates
 
