@@ -1,5 +1,5 @@
 name: whosqu-agents
-arch: ${ARCH}
+arch: amd64
 platform: linux
 version: ${VERSION}
 section: net
@@ -15,11 +15,11 @@ recommends:
   - bubblewrap
 
 contents:
-  - src: ./dist/${ARCH}/whosqu
+  - src: ./dist/amd64/whosqu
     dst: /usr/bin/whosqu
     file_info:
       mode: 0755
-  - src: ./dist/${ARCH}/whosqu-wa-bridge
+  - src: ./dist/amd64/whosqu-wa-bridge
     dst: /usr/bin/whosqu-wa-bridge
     file_info:
       mode: 0755
