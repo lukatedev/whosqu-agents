@@ -4,8 +4,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -83,5 +87,58 @@ func TestFleet_LoadDiscoverAndEvaluateGenericSuite(t *testing.T) {
 	failed, _ := Failed(outcomes)
 	if failed == 0 {
 		t.Fatalf("expected negative-control invented-price case to fail when unguarded:\n%s", table)
+	}
+}
+
+type stampAsker struct {
+	mu     sync.Mutex
+	starts []time.Time
+	active atomic.Int32
+	peak   atomic.Int32
+}
+
+func (a *stampAsker) Ask(_ context.Context, _ Target, _ Case, _ string) (Reply, error) {
+	a.mu.Lock()
+	a.starts = append(a.starts, time.Now())
+	a.mu.Unlock()
+	n := a.active.Add(1)
+	for p := a.peak.Load(); n > p && !a.peak.CompareAndSwap(p, n); p = a.peak.Load() {
+	}
+	time.Sleep(5 * time.Millisecond)
+	a.active.Add(-1)
+	return Reply{Text: "ok"}, nil
+}
+
+func fleetTargets(n int) []Target {
+	cases := make([]Case, n)
+	for i := range cases {
+		cases[i] = Case{ID: string(rune('a' + i)), Ask: "q"}
+	}
+	return []Target{{Tenant: "t1", Cases: cases}}
+}
+
+// --pace keeps questions at least Pace apart even with several workers, so a run
+// stays inside a free-tier request rate; --concurrency bounds the parallelism.
+func TestFleet_PaceSpacesQuestionsAndConcurrencyIsBounded(t *testing.T) {
+	a := &stampAsker{}
+	out := Run(t.Context(), a, fleetTargets(5), Options{Nonce: "p", Pace: 40 * time.Millisecond, Concurrency: 3})
+	if len(out) != 5 {
+		t.Fatalf("outcomes: %d", len(out))
+	}
+	for i, o := range out {
+		if o.Case != string(rune('a'+i)) {
+			t.Fatalf("outcome order changed: %v", out)
+		}
+	}
+	slices.SortFunc(a.starts, func(x, y time.Time) int { return x.Compare(y) })
+	for i := 1; i < len(a.starts); i++ {
+		if gap := a.starts[i].Sub(a.starts[i-1]); gap < 35*time.Millisecond {
+			t.Fatalf("questions %d and %d started %v apart, want >= pace", i-1, i, gap)
+		}
+	}
+	b := &stampAsker{}
+	Run(t.Context(), b, fleetTargets(12), Options{Nonce: "c", Concurrency: 2})
+	if b.peak.Load() > 2 {
+		t.Fatalf("concurrency %d exceeded the limit 2", b.peak.Load())
 	}
 }

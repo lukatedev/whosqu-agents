@@ -219,12 +219,16 @@ func askUser(d Deps) core.Tool {
 		})
 }
 
+// escalateTool is EffectWriteInternal on purpose: it only flips the
+// conversation to a person (idempotent, undone by "handoff release") and alerts
+// the owner. A customer is untrusted, so a sensitive-write class would park every
+// handoff behind an owner approval and wedge the chat.
 func escalateTool(d Deps) core.Tool {
 	type args struct {
 		Reason  string `json:"reason"`
 		Summary string `json:"summary"`
 	}
-	return define("escalate_human", "Hand the conversation to a person when the user asks for one or you cannot help.", core.EffectWriteSensitive, core.TrustUntrusted, false, false,
+	return define("escalate_human", "Hand the conversation to a person when the user asks for one or you cannot help.", core.EffectWriteInternal, core.TrustUntrusted, false, false,
 		object([]string{"reason", "summary"}, map[string]any{"reason": str("Why a person is needed"), "summary": str("What the person must know, briefly")}),
 		func(ctx context.Context, id core.Identity, a args) (answer, error) {
 			if len(a.Reason)+len(a.Summary) > 2000 || strings.TrimSpace(a.Summary) == "" {

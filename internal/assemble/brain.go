@@ -135,6 +135,35 @@ func (b *BrainSupervisor) Running() bool {
 	}
 }
 
+// State names the lifecycle of the lazy brain: "running", "starting", "idle"
+// (not started yet or stopped after the idle timeout; the next request starts
+// it), "failed" (the last start failed) or "stopped" (supervisor closed).
+func (b *BrainSupervisor) State() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return "stopped"
+	}
+	p := b.proc
+	if p == nil || p.stopping {
+		return "idle"
+	}
+	select {
+	case <-p.exited:
+		if p.startErr != nil {
+			return "failed"
+		}
+		return "idle"
+	case <-p.ready:
+		if p.startErr != nil {
+			return "failed"
+		}
+		return "running"
+	default:
+		return "starting"
+	}
+}
+
 // SocketReachable probes a running daemon's brain socket for standalone health
 // checks. The supervisor uses only its own process state to authorize requests.
 func (b *BrainSupervisor) SocketReachable() bool {

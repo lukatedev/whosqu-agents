@@ -750,3 +750,59 @@ func TestLoop_SourcesPropagateTaintAndWriteAheadJournalDoesNotRepeatInterruptedW
 		t.Fatalf("unexpected resumed reply: %+v", res.Reply)
 	}
 }
+
+// A cut-off answer (a reasoning model that spent a small cap thinking) is retried
+// once with a larger output budget; the finished reply is delivered.
+func TestLoop_TruncatedResponseRetriesOnceWithLargerOutputBudget(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	tenant := core.TenantID("shop-trunc-retry")
+	prof := core.Profile{ID: "owner", TenantID: tenant, Kind: core.ProfileOwner, Channels: []string{"whatsmeow"},
+		Models: []string{"gemini/gemini-2.5-flash"}}
+	sess := session.NewStore(db)
+	conv, err := sess.Conversation(ctx, core.InboundMessage{Channel: "whatsmeow", Account: "a1", ChatID: "c1"}, prof.ID, "owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := sess.Open(ctx, conv, "in-trunc-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := core.NewIdentity(tenant, prof, "owner-1", core.TrustOwner, core.OriginDirect, conv, tr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxMgr, err := contextmgr.New(contextmgr.Config{DB: db, Tenant: tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctxMgr.Append(ctx, id, core.Message{Role: core.RoleUser, Parts: []core.Part{{Text: "hola", Trust: core.TrustOwner}}}, false); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.New(tenant, map[core.ProfileID]core.Profile{"owner": prof})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var caps []int
+	gw := extfake.NewGateway()
+	gw.GenerateFn = func(_ context.Context, req ext.ModelRequest) (ext.ModelResponse, error) {
+		caps = append(caps, req.MaxOutputTokens)
+		resp := ext.ModelResponse{Model: "gemini/gemini-2.5-flash",
+			Message: core.Message{Role: core.RoleAssistant, Parts: []core.Part{{Text: "respuesta completa"}}}}
+		resp.Truncated = len(caps) == 1
+		return resp, nil
+	}
+	runner, err := loop.New(loop.Config{Context: ctxMgr, Gateway: gw, Tools: newTestRegistry(),
+		Hooks: hooks.NewChain(time.Second, pol), Audit: newTestAudit(t, db, tenant), Journal: loop.NewJournal(db),
+		MaxOutputTokens: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := runner.Run(ctx, loop.Turn{Identity: id, Profile: prof})
+	if err != nil || len(res.Reply.Parts) != 1 || res.Reply.Parts[0].Text != "respuesta completa" {
+		t.Fatalf("retry after truncation: reply %+v err %v", res.Reply, err)
+	}
+	if len(caps) != 2 || caps[0] != 1024 || caps[1] != 4096 {
+		t.Fatalf("output caps = %v, want [1024 4096]", caps)
+	}
+}

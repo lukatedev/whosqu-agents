@@ -501,6 +501,11 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 		rt.notifyApprovalPending(ctx, id, msg, susp.ApprovalID)
 		return false, nil
 	}
+	if errors.Is(err, core.ErrTruncated) && ctx.Err() == nil {
+		// The model could not finish even with a larger budget: tell the
+		// customer instead of failing the turn silently.
+		res, err = loop.Result{Reply: core.Message{Role: core.RoleAssistant, Parts: []core.Part{{Text: textTruncatedFallback}}}, Usage: res.Usage}, nil
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return true, err

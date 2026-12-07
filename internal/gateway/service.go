@@ -208,9 +208,16 @@ func (s *Service) Generate(ctx context.Context, req ext.ModelRequest) (ext.Model
 				return ext.ModelResponse{}, err
 			}
 		}
-		attempt, cancel := httpx.Timeout(ctx, req.Timeout)
-		response, err := s.generate(attempt, profile, call, name, model, price, &consumed)
-		cancel()
+		var response ext.ModelResponse
+		for try := 0; ; try++ {
+			attempt, cancel := httpx.Timeout(ctx, req.Timeout)
+			response, err = s.generate(attempt, profile, call, name, model, price, &consumed)
+			cancel()
+			wait, again := rateLimitWait(err, call.Grounding, try)
+			if err == nil || !again || rateLimitSleep(ctx, wait) != nil {
+				break
+			}
+		}
 		if err == nil {
 			return response, nil
 		}
@@ -231,6 +238,41 @@ func (s *Service) Generate(ctx context.Context, req ext.ModelRequest) (ext.Model
 		return ext.ModelResponse{}, core.ErrPermissionDenied
 	}
 	return ext.ModelResponse{}, errors.Join(failures...)
+}
+
+// Rate-limit retries stay on the same model before the chain moves on.
+const (
+	maxRateLimitRetries = 3
+	maxRateLimitWait    = 60 * time.Second
+)
+
+// rateLimitSleep waits d or until ctx ends; tests replace it.
+var rateLimitSleep = func(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// rateLimitWait reports whether a failed attempt is a retryable 429 and
+// how long to wait: the provider's Retry-After when given, else 1s, 2s, 4s.
+// A wait beyond maxRateLimitWait is not worth blocking the customer for, so the
+// chain moves on instead. Grounding 429s keep their own cooldown.
+func rateLimitWait(err error, grounding bool, try int) (time.Duration, bool) {
+	var pe *ext.ProviderError
+	if err == nil || grounding || try >= maxRateLimitRetries || !errors.As(err, &pe) || !pe.Retryable ||
+		pe.Status != 429 {
+		return 0, false
+	}
+	wait := time.Second << try
+	if d, ok := httpx.DetailOf(pe); ok && d.RetryAfter > 0 {
+		wait = d.RetryAfter
+	}
+	return wait, wait <= maxRateLimitWait
 }
 
 // accountingError marks a failed budget operation. It stops the fallback

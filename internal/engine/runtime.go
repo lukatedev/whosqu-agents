@@ -993,6 +993,10 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 		if e.rt.rtCfg.Handoff.Enabled {
 			alertText += "\n" + HandoffHelp(e.rt.tenant, id.Conversation)
 		}
+		if builtin.DryRun(ctx) {
+			// A test run (Engine.Ask) must not page the owner.
+			return nil
+		}
 		if err := e.rt.SendAlert(ctx, fmt.Sprintf("handoff:%s", id.Conversation), alertText); err != nil {
 			e.rt.log.Warn("handoff alert incomplete", "conversation", id.Conversation)
 		}

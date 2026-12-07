@@ -96,3 +96,15 @@ func TestPost_DecodeFailureIsNotRetryableAndTransportErrorsAreLabelled(t *testin
 		t.Fatalf("connection refused: %v", err)
 	}
 }
+
+func TestPost_GeminiRetryDelayInBodyBecomesRetryAfter(t *testing.T) {
+	_, err := post(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"34s"}]}}`)
+	}, true)
+	var pe *ext.ProviderError
+	d, _ := DetailOf(err)
+	if !errors.As(err, &pe) || !pe.Retryable || d == nil || d.RetryAfter != 34*time.Second {
+		t.Fatalf("retryDelay not read from the body: %v", err)
+	}
+}

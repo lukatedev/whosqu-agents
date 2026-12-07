@@ -23,12 +23,15 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/handoff"
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/internal/limits"
 	"github.com/lukatedev/whosqu-agents/internal/loop"
 	"github.com/lukatedev/whosqu-agents/internal/mcp/sandbox"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
+	"github.com/lukatedev/whosqu-agents/internal/session"
 	"github.com/lukatedev/whosqu-agents/internal/store"
+	"github.com/lukatedev/whosqu-agents/internal/tools/builtin"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 )
@@ -638,6 +641,10 @@ type AskResult struct {
 	CostMicroUSD int64             `json:"cost_micro_usd"`
 	Usage        core.Usage        `json:"usage"`
 	Escalated    bool              `json:"escalated"`
+	// Status is "ok", "handoff" (a person holds the conversation, the message
+	// was kept for them) or "pending_approval" (a tool waits for the owner).
+	Status     string `json:"status"`
+	ApprovalID string `json:"approval_id,omitempty"`
 }
 
 // Ask runs one isolated turn against a tenant profile without delivering to an
@@ -683,6 +690,29 @@ func (e *Engine) Ask(ctx context.Context, tenant core.TenantID, profile core.Pro
 	if err := rt.ctxMgr.Append(ctx, id, userMessageFromInbound(msg, id.Trust), id.Trust == core.TrustUntrusted); err != nil {
 		return AskResult{}, err
 	}
+	// A person already holds this conversation: keep the message for them,
+	// do not call the model, and say so.
+	if active, herr := rt.handoff.Active(ctx, convID); herr != nil {
+		return AskResult{}, herr
+	} else if active {
+		if err := rt.setTurnState(ctx, turn.ID, session.Done, handoff.TurnNote); err != nil {
+			return AskResult{}, err
+		}
+		return AskResult{Reply: textHandoffActive, Escalated: true, Status: "handoff"}, nil
+	}
+	// An earlier turn of this conversation still waits for the owner: its tool
+	// call has no result yet, so a new model call would see a broken history.
+	var waiting int
+	if err := rt.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM turns WHERE conversation_id = ? AND state = ? AND id <> ?`,
+		string(convID), string(session.WaitingApproval), string(turn.ID)).Scan(&waiting); err != nil {
+		return AskResult{}, err
+	}
+	if waiting > 0 {
+		if err := rt.setTurnState(ctx, turn.ID, session.Done, "pending approval"); err != nil {
+			return AskResult{}, err
+		}
+		return AskResult{Reply: textApprovalPending, Status: "pending_approval"}, nil
+	}
 	var before, after int64
 	usageTotal := func(value *int64) error {
 		return rt.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(cost_micro_usd), 0) FROM usage
@@ -691,12 +721,25 @@ func (e *Engine) Ask(ctx context.Context, tenant core.TenantID, profile core.Pro
 	if err := usageTotal(&before); err != nil {
 		return AskResult{}, err
 	}
-	res, err := rt.loop.Run(ctx, loop.Turn{
+	// Ask is a probe: media is described, not delivered, and no owner is alerted.
+	res, err := rt.loop.Run(builtin.WithDryRun(ctx), loop.Turn{
 		Identity: id,
 		Profile:  pc.Profile,
 		Limits:   loop.Limits{MaxModelCalls: rt.rtCfg.Memory.MaxModelCalls},
 	})
-	result := AskResult{Reply: extractAssistantText(res.Reply), Usage: res.Usage}
+	result := AskResult{Reply: extractAssistantText(res.Reply), Usage: res.Usage, Status: "ok"}
+	var susp *loop.SuspendedError
+	if errors.As(err, &susp) {
+		// Not a failure: the action waits for the owner and the customer gets a
+		// normal holding reply.
+		if serr := rt.setTurnState(ctx, turn.ID, session.WaitingApproval, susp.ApprovalID); serr != nil {
+			return result, serr
+		}
+		result.Reply, result.Status, result.ApprovalID = textApprovalPending, "pending_approval", susp.ApprovalID
+		err = nil
+	} else if errors.Is(err, core.ErrTruncated) {
+		result.Reply, err = textTruncatedFallback, nil
+	}
 	if usageErr := usageTotal(&after); usageErr != nil {
 		return result, errors.Join(err, usageErr)
 	}
@@ -736,12 +779,15 @@ func (e *Engine) Ask(ctx context.Context, tenant core.TenantID, profile core.Pro
 
 // HealthReport summarizes engine, sandbox, MCP, channel, and tenant health.
 type HealthReport struct {
-	OK           bool                        `json:"ok"`
-	GlobalPaused bool                        `json:"global_paused"`
-	SandboxOK    bool                        `json:"sandbox_ok"`
-	SandboxErr   string                      `json:"sandbox_error,omitempty"`
-	BrainRunning bool                        `json:"brain_running"`
-	Tenants      map[string]TenantHealthInfo `json:"tenants"`
+	OK           bool   `json:"ok"`
+	GlobalPaused bool   `json:"global_paused"`
+	SandboxOK    bool   `json:"sandbox_ok"`
+	SandboxErr   string `json:"sandbox_error,omitempty"`
+	BrainRunning bool   `json:"brain_running"`
+	// BrainState is "running", "starting", "idle" (the brain is lazy and starts on
+	// first use), "failed", "stopped" or "unconfigured".
+	BrainState string                      `json:"brain_state"`
+	Tenants    map[string]TenantHealthInfo `json:"tenants"`
 }
 
 // TenantHealthInfo summarizes one tenant's live channels, MCP status, and pause state.
@@ -760,7 +806,11 @@ func (e *Engine) Health(ctx context.Context) HealthReport {
 		OK:           true,
 		GlobalPaused: gp,
 		BrainRunning: e.opts.Brain != nil && e.opts.Brain.Running(),
+		BrainState:   "unconfigured",
 		Tenants:      map[string]TenantHealthInfo{},
+	}
+	if e.opts.Brain != nil {
+		rep.BrainState = e.opts.Brain.State()
 	}
 	if err := sandbox.Probe(ctx); err != nil {
 		rep.SandboxOK = false

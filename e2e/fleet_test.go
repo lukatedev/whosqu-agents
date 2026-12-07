@@ -111,7 +111,7 @@ func (a *fleetAsker) adminRequest(ctx context.Context, method, path, body string
 	return w.Body.Bytes(), nil
 }
 
-// Human handoffs are sensitive writes. Exercise their approval path through
+// Human handoffs must complete without an owner approval. Exercise them through
 // the production inbox, authenticated admin handler, and outbound queue.
 func (a *fleetAsker) askWithApproval(parent context.Context, target fleet.Target, c fleet.Case, sender string) (fleet.Reply, error) {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
@@ -138,8 +138,11 @@ func (a *fleetAsker) askWithApproval(parent context.Context, target fleet.Target
 			next = len(sent) + 1
 		}
 	}
-	if _, err := wait("approval-prompt:"); err != nil {
-		return fleet.Reply{}, fmt.Errorf("await handoff approval: %w", err)
+	// A handoff is not parked behind an owner approval: the customer gets a
+	// normal reply and no approval is created.
+	message, err := wait("reply:")
+	if err != nil {
+		return fleet.Reply{}, fmt.Errorf("await handoff reply: %w", err)
 	}
 	path := "/v1/agents/" + string(target.Tenant) + "/approvals"
 	body, err := a.adminRequest(ctx, http.MethodGet, path, "")
@@ -150,15 +153,8 @@ func (a *fleetAsker) askWithApproval(parent context.Context, target fleet.Target
 	if err := json.Unmarshal(body, &pending); err != nil {
 		return fleet.Reply{}, err
 	}
-	if len(pending.Approvals) != 1 || pending.Approvals[0].Request.Call.Name != "escalate_human" {
-		return fleet.Reply{}, fmt.Errorf("expected exactly one handoff approval")
-	}
-	if _, err := a.adminRequest(ctx, http.MethodPost, path+"/"+pending.Approvals[0].ID, `{"approve":true}`); err != nil {
-		return fleet.Reply{}, err
-	}
-	message, err := wait("reply:")
-	if err != nil {
-		return fleet.Reply{}, err
+	if len(pending.Approvals) != 0 {
+		return fleet.Reply{}, fmt.Errorf("handoff must not wait for approval, got %d pending", len(pending.Approvals))
 	}
 	db, release, err := a.engine.Store().Tenant(ctx, target.Tenant)
 	if err != nil {
@@ -166,8 +162,9 @@ func (a *fleetAsker) askWithApproval(parent context.Context, target fleet.Target
 	}
 	defer release()
 	var raw string
-	if err := db.QueryRowContext(ctx, `SELECT result_json FROM tool_calls
-  WHERE turn_id=? AND tool='escalate_human' AND state='done'`, pending.Approvals[0].Request.Identity.Turn).Scan(&raw); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT tc.result_json FROM tool_calls tc
+  JOIN turns t ON t.id = tc.turn_id JOIN conversations c ON c.id = t.conversation_id
+  WHERE c.chat_id = ? AND tc.tool = 'escalate_human' AND tc.state = 'done' LIMIT 1`, sender).Scan(&raw); err != nil {
 		return fleet.Reply{}, err
 	}
 	var result core.ToolResult
