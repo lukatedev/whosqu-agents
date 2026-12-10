@@ -88,7 +88,7 @@ func (s *Server) operationsPage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/agents/"+agent+"/"+screen, nil)
+		code, data, err := s.callAdmin(r.Context(), se.cred(), http.MethodGet, "/v1/agents/"+agent+"/"+screen, nil)
 		if !panelAPIOK(w, code, err) {
 			return
 		}
@@ -189,7 +189,7 @@ func (s *Server) operationsSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid action or missing confirmation.", http.StatusBadRequest)
 		return
 	}
-	code, data, err := s.callAdmin(r.Context(), se.token, method, path, body)
+	code, data, err := s.callAdmin(r.Context(), se.cred(), method, path, body)
 	if !panelAPIOK(w, code, err) {
 		return
 	}
@@ -230,7 +230,7 @@ func (s *Server) contactDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := fmt.Sprintf("/v1/agents/%s/contacts/%s/export", agent, contact)
-	code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, path, nil)
+	code, data, err := s.callAdmin(r.Context(), se.cred(), http.MethodGet, path, nil)
 	if !panelAPIOK(w, code, err) {
 		return
 	}

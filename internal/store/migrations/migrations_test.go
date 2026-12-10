@@ -92,6 +92,17 @@ func TestMigrations_ApplyFreshSQLiteAndEnforceFKRestrict(t *testing.T) {
 		t.Fatalf("insert host_budget_day: %v", err)
 	}
 
+	// panel_sessions (engine v2): hashes only, role/scope constrained.
+	if _, err := engineDB.Exec(`INSERT INTO panel_sessions (session_hash, token_id, role, scope, tenant_id, csrf_hash, created_at, last_seen, expires_at) VALUES (X'AA', 'tok-ok', 'studio', 'tenant', 'acme', X'BB', 1000, 1000, 2000)`); err != nil {
+		t.Fatalf("insert panel_sessions: %v", err)
+	}
+	if _, err := engineDB.Exec(`INSERT INTO panel_sessions (session_hash, token_id, role, scope, csrf_hash, created_at, last_seen, expires_at) VALUES (X'AB', 'tok-ok', 'root', 'tenant', X'BB', 1000, 1000, 2000)`); err == nil {
+		t.Fatalf("expected CHECK failure for panel_sessions role")
+	}
+	if len(engineFiles) != 2 || engineFiles[1].Name != "002_panel_sessions.sql" {
+		t.Fatalf("engine migrations: %+v", engineFiles)
+	}
+
 	// 2. Apply agent.db v1 migrations and prove FK ON DELETE RESTRICT + v1 schema invariants.
 	agentFiles, err := migrations.AgentFiles()
 	if err != nil {

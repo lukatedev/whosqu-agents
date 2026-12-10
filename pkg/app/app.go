@@ -323,6 +323,7 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 
 	panelSrv, err := panel.New(panel.Options{
 		AdminHandler:   admSrv,
+		DB:             st.Engine(),
 		Branding:       branding,
 		TrustedProxies: b.trustedProxies,
 	})

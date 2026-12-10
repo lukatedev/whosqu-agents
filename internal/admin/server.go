@@ -225,8 +225,16 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 		strings.HasSuffix(pattern, "/logs")
 
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		rawTok := bearerToken(r)
-		p, ok, err := Authenticate(r.Context(), s.engineDB, rawTok)
+		var (
+			p   Principal
+			ok  bool
+			err error
+		)
+		if tokID, trusted := sessionTokenID(r); trusted {
+			p, ok, err = AuthenticateByID(r.Context(), s.engineDB, tokID)
+		} else {
+			p, ok, err = Authenticate(r.Context(), s.engineDB, bearerToken(r))
+		}
 		if err != nil {
 			s.logFailure(pattern, Principal{}, err)
 			s.auditDecision(r.Context(), Principal{}, pattern, "auth", http.StatusInternalServerError)

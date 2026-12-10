@@ -73,7 +73,7 @@ func (s *Server) populateDashboardMetrics(ctx context.Context, se *sessionEntry,
 	var hasBudget bool
 
 	for _, ag := range d.Agents[:limit] {
-		if code, data, err := s.callAdmin(ctx, se.token, http.MethodGet, "/v1/agents/"+ag.ID+"/usage?days=30", nil); err == nil && code == http.StatusOK {
+		if code, data, err := s.callAdmin(ctx, se.cred(), http.MethodGet, "/v1/agents/"+ag.ID+"/usage?days=30", nil); err == nil && code == http.StatusOK {
 			var u struct {
 				Usage []struct {
 					Day          string `json:"day"`
@@ -99,7 +99,7 @@ func (s *Server) populateDashboardMetrics(ctx context.Context, se *sessionEntry,
 			continue
 		}
 
-		if code, data, err := s.callAdmin(ctx, se.token, http.MethodGet, "/v1/agents/"+ag.ID+"/budget", nil); err == nil && code == http.StatusOK {
+		if code, data, err := s.callAdmin(ctx, se.cred(), http.MethodGet, "/v1/agents/"+ag.ID+"/budget", nil); err == nil && code == http.StatusOK {
 			var b struct {
 				DailyUSD float64 `json:"daily_usd"`
 			}
@@ -109,7 +109,7 @@ func (s *Server) populateDashboardMetrics(ctx context.Context, se *sessionEntry,
 			}
 		}
 
-		if code, data, err := s.callAdmin(ctx, se.token, http.MethodGet, "/v1/agents/"+ag.ID+"/approvals", nil); err == nil && code == http.StatusOK {
+		if code, data, err := s.callAdmin(ctx, se.cred(), http.MethodGet, "/v1/agents/"+ag.ID+"/approvals", nil); err == nil && code == http.StatusOK {
 			var ap struct {
 				Approvals []hitl.Approval `json:"approvals"`
 			}
@@ -129,7 +129,7 @@ func (s *Server) populateDashboardMetrics(ctx context.Context, se *sessionEntry,
 			}
 		}
 
-		if code, data, err := s.callAdmin(ctx, se.token, http.MethodGet, "/v1/agents/"+ag.ID+"/logs?n=20", nil); err == nil && code == http.StatusOK {
+		if code, data, err := s.callAdmin(ctx, se.cred(), http.MethodGet, "/v1/agents/"+ag.ID+"/logs?n=20", nil); err == nil && code == http.StatusOK {
 			var lg struct {
 				Logs []panelLog `json:"logs"`
 			}
@@ -142,7 +142,7 @@ func (s *Server) populateDashboardMetrics(ctx context.Context, se *sessionEntry,
 			}
 		}
 
-		if code, data, err := s.callAdmin(ctx, se.token, http.MethodGet, "/v1/agents/"+ag.ID+"/conversations", nil); err == nil && code == http.StatusOK {
+		if code, data, err := s.callAdmin(ctx, se.cred(), http.MethodGet, "/v1/agents/"+ag.ID+"/conversations", nil); err == nil && code == http.StatusOK {
 			var cv struct {
 				Conversations []convPreview `json:"conversations"`
 			}

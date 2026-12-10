@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lukatedev/whosqu-agents/internal/admin"
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
@@ -51,6 +53,11 @@ type Options struct {
 	// TrustedProxies is the allowlist of reverse-proxy IP prefixes permitted to
 	// assert X-Forwarded-Proto: https. Empty means X-Forwarded-Proto is ignored.
 	TrustedProxies []netip.Prefix
+	// DB is engine.db. When set (it requires AdminHandler) sessions persist in
+	// panel_sessions as hashes and the panel calls the Admin handler in-process
+	// as the session's admin token ID; the raw token is never kept. Without it
+	// sessions are memory-only and hold the bearer token (tests, remote admin).
+	DB *sql.DB
 	// MaxSessions bounds the number of concurrent in-memory sessions (default 256).
 	MaxSessions int
 	// HTTPClient optionally overrides the client used to call AdminBaseURL.
@@ -60,7 +67,9 @@ type Options struct {
 
 type sessionEntry struct {
 	id        string
-	token     string
+	token     string // memory-only mode
+	tokenID   string // persistent mode
+	tenant    string
 	csrf      string
 	role      string
 	scope     string
@@ -77,6 +86,7 @@ type ipFailWindow struct {
 // Server serves the hardened HTML panel.
 type Server struct {
 	opts     Options
+	db       *sql.DB
 	branding ext.BrandingProvider
 	maxSess  int
 	client   *http.Client
@@ -99,6 +109,9 @@ func New(o Options) (*Server, error) {
 	if o.Branding == nil {
 		o.Branding = assemble.DefaultBranding{}
 	}
+	if o.DB != nil && o.AdminHandler == nil {
+		return nil, errors.New("panel: persistent sessions require an in-process AdminHandler")
+	}
 	if o.MaxSessions <= 0 {
 		o.MaxSessions = defaultMaxSessions
 	}
@@ -115,6 +128,7 @@ func New(o Options) (*Server, error) {
 	}
 	s := &Server{
 		opts:     o,
+		db:       o.DB,
 		branding: o.Branding,
 		maxSess:  o.MaxSessions,
 		client:   o.HTTPClient,
@@ -136,6 +150,9 @@ func ValidID(id string) bool {
 
 // SessionCount reports the current active session count (for monitoring/tests).
 func (s *Server) SessionCount() int {
+	if s.db != nil {
+		return s.countSessionsDB()
+	}
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	return len(s.sessions)
@@ -331,6 +348,9 @@ func (s *Server) getSession(r *http.Request) *sessionEntry {
 	if err != nil || c.Value == "" {
 		return nil
 	}
+	if s.db != nil {
+		return s.getSessionDB(r.Context(), c.Value)
+	}
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	se, ok := s.sessions[c.Value]
@@ -354,6 +374,10 @@ func (s *Server) getSession(r *http.Request) *sessionEntry {
 }
 
 func (s *Server) deleteSession(sid string) {
+	if s.db != nil {
+		s.deleteSessionDB(context.Background(), sid)
+		return
+	}
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	if se, ok := s.sessions[sid]; ok {
@@ -371,11 +395,27 @@ func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) (*sessio
 		return nil, false
 	}
 	// Re-validate token against Admin API on every request.
-	code, _, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/status", nil)
+	code, data, err := s.callAdmin(r.Context(), se.cred(), http.MethodGet, "/v1/status", nil)
 	if err != nil || code != http.StatusOK {
 		s.deleteSession(se.id)
 		http.Redirect(w, r, "/panel/login", http.StatusSeeOther)
 		return nil, false
+	}
+	if s.db != nil {
+		// The Admin API's stored role and scope win over the session row.
+		var st struct {
+			Role  string `json:"role"`
+			Scope string `json:"scope"`
+		}
+		if json.Unmarshal(data, &st) != nil || st.Role == "" || st.Scope == "" {
+			s.deleteSession(se.id)
+			http.Redirect(w, r, "/panel/login", http.StatusSeeOther)
+			return nil, false
+		}
+		if st.Role != se.role || st.Scope != se.scope {
+			se.role, se.scope = st.Role, st.Scope
+			s.updateSessionRoleDB(r.Context(), se, st.Role, st.Scope)
+		}
 	}
 	return se, true
 }
@@ -407,7 +447,7 @@ func (s *Server) verifyPOST(w http.ResponseWriter, r *http.Request, se *sessionE
 	return true
 }
 
-func (s *Server) callAdmin(ctx context.Context, token, method, path string, body any) (int, []byte, error) {
+func (s *Server) callAdmin(ctx context.Context, cred adminCred, method, path string, body any) (int, []byte, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -422,7 +462,11 @@ func (s *Server) callAdmin(ctx context.Context, token, method, path string, body
 			return 0, nil, err
 		}
 		req.Host = "localhost"
-		req.Header.Set("Authorization", "Bearer "+token)
+		if cred.tokenID != "" {
+			req = admin.InProcessSessionRequest(req, cred.tokenID)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+cred.token)
+		}
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -435,7 +479,10 @@ func (s *Server) callAdmin(ctx context.Context, token, method, path string, body
 	if err != nil {
 		return 0, nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if cred.tokenID != "" {
+		return 0, nil, errNoSessionStore
+	}
+	req.Header.Set("Authorization", "Bearer "+cred.token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -485,7 +532,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		s.renderLogin(w, "Token is required.")
 		return
 	}
-	code, data, err := s.callAdmin(r.Context(), tok, http.MethodGet, "/v1/status", nil)
+	code, data, err := s.callAdmin(r.Context(), adminCred{token: tok}, http.MethodGet, "/v1/status", nil)
 	if err != nil || code != http.StatusOK {
 		s.recordLoginFailure(ip)
 		w.WriteHeader(http.StatusUnauthorized)
@@ -497,7 +544,19 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		Scope string `json:"scope"`
 	}
 	_ = json.Unmarshal(data, &st)
-	se, err := s.createSession(tok, st.Role, st.Scope)
+	var se *sessionEntry
+	if s.db != nil {
+		p, ok, aerr := admin.Authenticate(r.Context(), s.db, tok)
+		if aerr != nil || !ok {
+			s.recordLoginFailure(ip)
+			w.WriteHeader(http.StatusUnauthorized)
+			s.renderLogin(w, "Invalid or revoked token.")
+			return
+		}
+		se, err = s.createSessionDB(r.Context(), p.TokenID, p.Role, p.Scope, string(p.TenantID))
+	} else {
+		se, err = s.createSession(tok, st.Role, st.Scope)
+	}
 	if err != nil {
 		http.Error(w, "session error", http.StatusInternalServerError)
 		return
@@ -554,9 +613,9 @@ type statusPayload struct {
 	} `json:"tenants"`
 }
 
-func (s *Server) fetchStatus(ctx context.Context, token string) (statusPayload, []agentCard, error) {
+func (s *Server) fetchStatus(ctx context.Context, cred adminCred) (statusPayload, []agentCard, error) {
 	var st statusPayload
-	code, data, err := s.callAdmin(ctx, token, http.MethodGet, "/v1/status", nil)
+	code, data, err := s.callAdmin(ctx, cred, http.MethodGet, "/v1/status", nil)
 	if err != nil || code != http.StatusOK {
 		return st, nil, errors.New("failed to load status")
 	}
@@ -584,7 +643,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st, rows, err := s.fetchStatus(r.Context(), se.token)
+	st, rows, err := s.fetchStatus(r.Context(), se.cred())
 	if err != nil {
 		http.Error(w, "failed to load status", http.StatusBadGateway)
 		return
@@ -608,7 +667,7 @@ func (s *Server) handleAgentsList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st, rows, err := s.fetchStatus(r.Context(), se.token)
+	st, rows, err := s.fetchStatus(r.Context(), se.cred())
 	if err != nil {
 		http.Error(w, "failed to load status", http.StatusBadGateway)
 		return
@@ -634,7 +693,7 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid agent id", http.StatusBadRequest)
 		return
 	}
-	code, bizData, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/agents/"+agentID+"/business", nil)
+	code, bizData, err := s.callAdmin(r.Context(), se.cred(), http.MethodGet, "/v1/agents/"+agentID+"/business", nil)
 	if err != nil {
 		http.Error(w, "admin unreachable", http.StatusBadGateway)
 		return
@@ -662,7 +721,7 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 		CostTodayFormatted: "$0.00",
 		BudgetSubtitle:     "No daily budget set",
 	}
-	if st, _, err := s.fetchStatus(r.Context(), se.token); err == nil {
+	if st, _, err := s.fetchStatus(r.Context(), se.cred()); err == nil {
 		if t, ok := st.Tenants[agentID]; ok {
 			view.Plan = t.Plan
 			view.Paused = t.Paused.Global || t.Paused.Config || t.Paused.Studio || t.Paused.Client
@@ -673,7 +732,7 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	today := s.now().UTC().Format(time.DateOnly)
-	if code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/agents/"+agentID+"/usage?days=1", nil); err == nil && code == http.StatusOK {
+	if code, data, err := s.callAdmin(r.Context(), se.cred(), http.MethodGet, "/v1/agents/"+agentID+"/usage?days=1", nil); err == nil && code == http.StatusOK {
 		var u struct {
 			Usage []struct {
 				Day          string `json:"day"`
@@ -693,7 +752,7 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if se.role == "studio" {
-		if code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/agents/"+agentID+"/budget", nil); err == nil && code == http.StatusOK {
+		if code, data, err := s.callAdmin(r.Context(), se.cred(), http.MethodGet, "/v1/agents/"+agentID+"/budget", nil); err == nil && code == http.StatusOK {
 			var b struct {
 				DailyUSD float64 `json:"daily_usd"`
 			}
@@ -701,7 +760,7 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 				view.BudgetSubtitle = fmt.Sprintf("of $%.2f daily budget", b.DailyUSD)
 			}
 		}
-		if code, data, err := s.callAdmin(r.Context(), se.token, http.MethodGet, "/v1/agents/"+agentID+"/conversations", nil); err == nil && code == http.StatusOK {
+		if code, data, err := s.callAdmin(r.Context(), se.cred(), http.MethodGet, "/v1/agents/"+agentID+"/conversations", nil); err == nil && code == http.StatusOK {
 			var cv struct {
 				Conversations []convPreview `json:"conversations"`
 			}
@@ -738,7 +797,7 @@ func (s *Server) handleAgentToggle(w http.ResponseWriter, r *http.Request, actio
 	if !s.verifyPOST(w, r, se) {
 		return
 	}
-	code, _, err := s.callAdmin(r.Context(), se.token, http.MethodPost, fmt.Sprintf("/v1/agents/%s/%s", agentID, action), nil)
+	code, _, err := s.callAdmin(r.Context(), se.cred(), http.MethodPost, fmt.Sprintf("/v1/agents/%s/%s", agentID, action), nil)
 	if err != nil || code >= 400 {
 		http.Error(w, "action failed", http.StatusBadRequest)
 		return
@@ -770,7 +829,7 @@ func (s *Server) handleAgentBusiness(w http.ResponseWriter, r *http.Request) {
 	if biz.Tone == "" {
 		biz.Tone = "formal"
 	}
-	code, data, err := s.callAdmin(r.Context(), se.token, http.MethodPut, "/v1/agents/"+agentID+"/business", biz)
+	code, data, err := s.callAdmin(r.Context(), se.cred(), http.MethodPut, "/v1/agents/"+agentID+"/business", biz)
 	if err != nil || code >= 400 {
 		http.Error(w, "failed to save business profile", http.StatusBadRequest)
 		return
