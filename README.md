@@ -127,7 +127,7 @@ Commands (`whosqu help` prints the full list; admin commands use `WHOSQU_ADMIN_T
 | Run the daemon (admin API and optional panel) | `whosqu run [--admin ADDR\|off] [--panel ADDR\|off] [--allow-channel-errors]` |
 | Health and installation checks | `whosqu doctor [--security]`, `whosqu health [AGENT]` (reports `brain_state`: running, starting, idle, failed, stopped or unconfigured; the brain starts lazily, so idle is normal), `whosqu status` |
 | Agents | `whosqu agent create\|list\|reload\|pause\|resume\|delete\|check ...` |
-| Admin tokens | `whosqu token create NAME [--role studio\|lead\|client] [--agent ID]`, `token list`, `token revoke` |
+| Admin tokens | `whosqu token create NAME [--role studio\|lead\|client] [--agent ID]`, `token list`, `token revoke`. Roles: `studio` (unscoped, or tenant-scoped with `--agent`), `client` (always tenant-scoped, needs `--agent`), `lead` (read-only and strictly global: it cannot be scoped, so `--role lead --agent ID` is rejected). |
 | Ask an agent | `whosqu ask AGENT --profile P [--sender S] [--json] MESSAGE`. Offline it opens the home directly; with `--admin URL` and `WHOSQU_ADMIN_TOKEN` it goes through the running daemon (needed while `run` holds the home). The result can be `pending_approval` or `handoff`. |
 | Pre-deploy conversation gate | `whosqu fleet test [--agent ID] [--suite DIR] [--budget USD] [--pace DUR] [--concurrency N] [--json]`. `--pace` is the minimum time between question starts, `--concurrency` the number of workers (default 1), to stay inside a provider rate limit. With `--admin URL` it runs against the daemon via `WHOSQU_ADMIN_TOKEN`. |
 | Knowledge base | `whosqu kb add AGENT COLLECTION FILE`, `kb ingest`, `kb list` |

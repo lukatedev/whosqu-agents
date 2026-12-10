@@ -76,8 +76,13 @@ func (s *Server) handleListAgents(r *http.Request) (any, error) {
 		Profiles int    `json:"profiles"`
 		Error    string `json:"error,omitempty"`
 	}
+	caller := principalFrom(r)
 	out := make([]agentSummary, 0, len(ids))
 	for _, id := range ids {
+		// Defence in depth: tenant-scoped callers only ever see their own tenant.
+		if caller.Scope == ScopeTenant && caller.TenantID != id {
+			continue
+		}
 		a, err := s.opts.Home.LoadAgent(id)
 		if err != nil {
 			out = append(out, agentSummary{ID: string(id), Error: "configuration could not be loaded"})

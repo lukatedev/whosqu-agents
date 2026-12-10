@@ -21,6 +21,9 @@ import (
 
 const (
 	RoleStudio = "studio"
+	// RoleLead is a strictly global, read-only operator-level role: it always
+	// has ScopeUnscoped and can never be bound to a tenant. A tenant-bound
+	// caller must use RoleClient (or a tenant-scoped RoleStudio token).
 	RoleLead   = "lead"
 	RoleClient = "client"
 
@@ -84,7 +87,7 @@ func CreateScopedToken(ctx context.Context, db *sql.DB, name, role, tenantID str
 		tidVal = tenantID
 	case RoleLead:
 		if tenantID != "" {
-			return TokenRecord{}, "", errors.New("admin: lead token must be unscoped")
+			return TokenRecord{}, "", errors.New("admin: the lead role is global and cannot be scoped to a tenant; use the client role for a tenant-scoped token")
 		}
 		scope = ScopeUnscoped
 		tidVal = nil
