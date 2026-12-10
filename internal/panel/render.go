@@ -1,9 +1,11 @@
 package panel
 
 import (
+	"encoding/base64"
 	"html/template"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
@@ -25,7 +27,7 @@ type brandTheme struct {
 	Brand           string
 	Accent          string
 	SecondaryAccent string
-	LogoSVG         template.HTML
+	LogoURL         template.URL
 }
 
 type dashboardData struct {
@@ -100,7 +102,7 @@ const sharedPartials = `
 <aside class="sidebar" aria-label="Sidebar navigation">
   <div style="display:flex;align-items:center;gap:8px">
     <a class="brand-link" href="/panel">
-      <span class="brand-mark">{{.LogoSVG}}</span>
+      <span class="brand-mark"><img src="{{.LogoURL}}" alt=""></span>
       <span>{{.Brand}}</span>
     </a>
     <button type="button" class="icon-btn sidebar-close" data-nav-close aria-label="Close navigation">
@@ -148,7 +150,7 @@ const sharedPartials = `
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
   </button>
   <a class="brand-link" href="/panel" style="padding:0">
-    <span class="brand-mark">{{.LogoSVG}}</span>
+    <span class="brand-mark"><img src="{{.LogoURL}}" alt=""></span>
     <span>{{.Brand}}</span>
   </a>
   <button type="button" class="icon-btn" data-theme-toggle aria-pressed="false" aria-label="Toggle theme">
@@ -204,7 +206,7 @@ var (
   </button>
   <main id="main" class="login-card">
     <div class="login-brand">
-      <span class="brand-mark">{{.LogoSVG}}</span>
+      <span class="brand-mark"><img src="{{.LogoURL}}" alt=""></span>
       <span>{{.Brand}}</span>
     </div>
     <h1 class="page-title" style="font-size:1.5rem">Sign in</h1>
@@ -761,8 +763,8 @@ func (s *Server) theme() brandTheme {
 		Brand:           s.branding.BrandName(),
 		Accent:          s.accent(),
 		SecondaryAccent: "#fbbf24",
-		LogoSVG:         template.HTML(fallbackLogoSVG),
 	}
+	logo := fallbackLogoSVG
 	if rb, ok := s.branding.(ext.RichBrandingProvider); ok {
 		rt := rb.RichPanelTheme()
 		if rt.AccentColor != "" {
@@ -771,10 +773,14 @@ func (s *Server) theme() brandTheme {
 		if rt.SecondaryAccentColor != "" {
 			bt.SecondaryAccent = rt.SecondaryAccentColor
 		}
-		if rt.LogoSVG != "" {
-			bt.LogoSVG = template.HTML(rt.LogoSVG)
+		if len(rt.LogoSVG) <= 64<<10 {
+			if svg := strings.TrimSpace(rt.LogoSVG); strings.HasPrefix(svg, "<svg") {
+				logo = svg
+			}
 		}
 	}
+	// Encode SVG bytes into a fixed-scheme URL used only as an image source.
+	bt.LogoURL = template.URL("data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(logo)))
 	return bt
 }
 

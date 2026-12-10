@@ -192,6 +192,11 @@ body {
   overflow: hidden;
   flex-shrink: 0;
 }
+.brand-mark img {
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+}
 
 .nav-group { display: flex; flex-direction: column; gap: var(--sp-1); }
 .nav-label {

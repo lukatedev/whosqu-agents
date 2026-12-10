@@ -1,8 +1,11 @@
 package panel
 
 import (
+	"encoding/base64"
+	"html"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -10,16 +13,16 @@ import (
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 )
 
-type customRichBrand struct{}
+type customRichBrand struct{ logoSVG string }
 
 func (customRichBrand) BrandName() string           { return "acme-edition" }
 func (customRichBrand) DefaultNotice(string) string { return "notice" }
 func (customRichBrand) PanelTheme() ext.Theme       { return ext.Theme{AccentColor: "#0f766e"} }
-func (customRichBrand) RichPanelTheme() ext.RichTheme {
+func (b customRichBrand) RichPanelTheme() ext.RichTheme {
 	return ext.RichTheme{
 		AccentColor:          "#0f766e",
 		SecondaryAccentColor: "#f59e0b",
-		LogoSVG:              `<svg viewBox="0 0 10 10" data-custom-logo="yes"><rect width="10" height="10"/></svg>`,
+		LogoSVG:              b.logoSVG,
 	}
 }
 
@@ -70,7 +73,7 @@ func TestPanel_CSPAssetsAndNoExternalURLs(t *testing.T) {
 			t.Fatalf("GET %s: got %d, want 200", tc.path, w.Code)
 		}
 		csp := w.Header().Get("Content-Security-Policy")
-		for _, directive := range []string{"default-src 'none'", "script-src 'self'", "form-action 'self'", "frame-ancestors 'none'", "base-uri 'none'"} {
+		for _, directive := range []string{"default-src 'none'", "script-src 'self'", "img-src 'self' data:", "form-action 'self'", "frame-ancestors 'none'", "base-uri 'none'"} {
 			if !strings.Contains(csp, directive) {
 				t.Fatalf("GET %s: CSP %q missing %q", tc.path, csp, directive)
 			}
@@ -217,8 +220,9 @@ func TestPanel_DashboardMetricsAndAgentsList(t *testing.T) {
 }
 
 func TestPanel_CustomRichBranding(t *testing.T) {
+	const logo = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" data-custom-logo="yes"><rect width="10" height="10"/></svg>`
 	p, err := New(Options{
-		Branding: customRichBrand{},
+		Branding: customRichBrand{logoSVG: "  " + logo + "\n"},
 		AdminHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 		}),
@@ -233,9 +237,70 @@ func TestPanel_CustomRichBranding(t *testing.T) {
 		t.Fatalf("got %d, want 200", w.Code)
 	}
 	body := w.Body.String()
-	for _, want := range []string{"acme-edition", "--accent:#0f766e", "--accent-secondary:#f59e0b", `data-custom-logo="yes"`} {
+	for _, want := range []string{"acme-edition", "--accent:#0f766e", "--accent-secondary:#f59e0b"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("login body missing %q", want)
 		}
 	}
+	if got := countLogoImages(body, logo); got != 1 {
+		t.Fatalf("found %d custom logo images, want 1", got)
+	}
+}
+
+func TestPanel_LogoSVGIsIsolatedInImage(t *testing.T) {
+	const logo = `<svg xmlns="http://www.w3.org/2000/svg" onload="logoEvent()"><script>logoScript()</script></svg>`
+	p := &Server{branding: customRichBrand{logoSVG: logo}}
+	for _, tc := range []struct {
+		name   string
+		render func(http.ResponseWriter)
+		count  int
+	}{
+		{"login", func(w http.ResponseWriter) { p.renderLogin(w, "") }, 1},
+		{"dashboard", func(w http.ResponseWriter) { p.renderDashboard(w, dashboardData{}) }, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tc.render(w)
+			body := w.Body.String()
+			for _, raw := range []string{"<script>", "onload=", "logoScript()", "logoEvent()"} {
+				if strings.Contains(body, raw) {
+					t.Errorf("logo content appeared directly in the document: %q", raw)
+				}
+			}
+			if got := countLogoImages(body, logo); got != tc.count {
+				t.Errorf("found %d logo images, want %d", got, tc.count)
+			}
+		})
+	}
+}
+
+func TestPanel_DropsInvalidLogoSVG(t *testing.T) {
+	for name, logo := range map[string]string{
+		"non-SVG":      ` <div>invalid custom logo</div>`,
+		"over 64 KiB":  "<svg>" + strings.Repeat(" ", (64<<10)-len("<svg></svg>")+1) + "</svg>",
+		"padded input": strings.Repeat(" ", 64<<10) + "<svg></svg>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := &Server{branding: customRichBrand{logoSVG: logo}}
+			w := httptest.NewRecorder()
+			p.renderLogin(w, "")
+			body := w.Body.String()
+			if countLogoImages(body, fallbackLogoSVG) != 1 || strings.Contains(body, strings.TrimSpace(logo)) {
+				t.Fatal("expected the fallback image in place of invalid SVG")
+			}
+		})
+	}
+}
+
+var logoImageTag = regexp.MustCompile(`<img src="([^"]+)" alt="">`)
+
+func countLogoImages(body, svg string) int {
+	want := "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg))
+	count := 0
+	for _, match := range logoImageTag.FindAllStringSubmatch(body, -1) {
+		if html.UnescapeString(match[1]) == want {
+			count++
+		}
+	}
+	return count
 }
