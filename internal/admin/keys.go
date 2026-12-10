@@ -4,22 +4,16 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/gateway"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
 func providerSecretRef(provider string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "gemini":
-		return "GEMINI_API_KEY", true
-	case "anthropic":
-		return "ANTHROPIC_API_KEY", true
-	case "openai":
-		return "OPENAI_API_KEY", true
-	case "opencode-go":
-		return "OPENCODE_GO_API_KEY", true
-	default:
+	if !config.ValidID(provider) {
 		return "", false
 	}
+	return gateway.ProviderSecretRef(provider)
 }
 
 func (s *Server) handleListKeys(r *http.Request) (any, error) {

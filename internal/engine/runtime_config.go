@@ -395,12 +395,7 @@ func (c RuntimeConfig) MergedPrices() map[string]gateway.Price {
 		if !known {
 			price.Date = gateway.DefaultPriceDate
 			provider, _, _ := strings.Cut(model, "/")
-			switch provider {
-			case "gemini":
-				price.Search = 14_000
-			case "openai", "responses", "anthropic":
-				price.Search = 10_000
-			}
+			price.Search = gateway.DefaultSearchPrice(provider)
 		}
 		price.Input = int64(math.Round(p.Input * 1_000_000))
 		price.CachedInput = int64(math.Round(p.Cached * 1_000_000))
