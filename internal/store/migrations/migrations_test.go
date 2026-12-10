@@ -192,3 +192,39 @@ func TestMigrations_ApplyFreshSQLiteAndEnforceFKRestrict(t *testing.T) {
 		t.Fatalf("insert audit_log hash chain: %v", err)
 	}
 }
+
+// TestAgentMigration002_ApprovalExecutionBackfillsLegacyRows proves the
+// execution column defaults to 0 and legacy execution tool names are flagged
+// only by the one-time backfill.
+func TestAgentMigration002_ApprovalExecutionBackfillsLegacyRows(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 2 || files[1].Name == "" {
+		t.Fatalf("want migration 002, got %d files", len(files))
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files[:1])
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	mustExec(`INSERT INTO conversations (id, channel, account, chat_id, profile_id, principal_id, created_at, last_activity_at) VALUES ('c1', 'fake', 'a', 'x', 'owner', 'p', 1, 1)`)
+	mustExec(`INSERT INTO turns (id, conversation_id, state, started_at) VALUES ('t1', 'c1', 'running', 1)`)
+	for i, tool := range []string{"pc_exec", "claude_code_task", "claude_message", "send_file"} {
+		mustExec(`INSERT INTO approvals (id, turn_id, call_id, profile_id, principal_id, tool, args_json, args_hash, requested_by, expires_at, created_at) VALUES (?, 't1', ?, 'owner', 'p', ?, '{}', 'h', 'p', 9, 1)`, tool, string(rune('a'+i)), tool)
+	}
+	applyAll(t, db, files[1:2])
+	for tool, want := range map[string]int{"pc_exec": 1, "claude_code_task": 1, "claude_message": 1, "send_file": 0} {
+		var got int
+		if err := db.QueryRow(`SELECT execution FROM approvals WHERE id = ?`, tool).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s execution = %d (%v), want %d", tool, got, err, want)
+		}
+	}
+	if _, err := db.Exec(`UPDATE approvals SET execution = 2 WHERE id = 'send_file'`); err == nil {
+		t.Fatal("execution accepts values outside 0/1")
+	}
+}

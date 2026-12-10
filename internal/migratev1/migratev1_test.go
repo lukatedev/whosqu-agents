@@ -66,7 +66,7 @@ INSERT INTO memories (id, owner_profile, contact_id, content, title, provenance,
          ('mem2', 'public', NULL, 'open at nine', 'hours', 'owner', 1, 1, 1);
 INSERT INTO turns (id, conversation_id, state, started_at) VALUES ('t1', 'conv1', 'waiting_approval', 1);
 INSERT INTO approvals (id, turn_id, call_id, tool, args_json, args_hash, requested_by, expires_at, created_at)
-  VALUES ('ap1', 't1', 'call1', 'send_file', '{}', 'h', 'c-owner', 9, 1);
+  VALUES ('ap1', 't1', 'call1', 'send_file', '{}', 'h', 'c-owner', 9, 1), ('ap2', 't1', 'call2', 'pc_exec', '{}', 'h', 'c-owner', 9, 1);
 INSERT INTO audit_log (at, profile_id, principal_id, stage, decision) VALUES (1, 'public', 'c-guest', 'pre_tool', 'allow'), (2, 'public', 'c-guest', 'model', 'deny');
 INSERT INTO plan_counters (day, kind, count) VALUES ('2026-01-01', 'ai_requests', 7);
 INSERT INTO agent_state (key, value) VALUES ('k', 'v');
@@ -117,12 +117,12 @@ func TestMigrateV1_UpgradesLegacyAgentDBv10AndEngineDBv4(t *testing.T) {
 		t.Fatalf("report: %v", rep.Rows)
 	}
 	db := openNew(t, dst)
-	if v := count(t, db, "PRAGMA user_version"); v != 1 {
+	if v := count(t, db, "PRAGMA user_version"); v != 2 {
 		t.Fatalf("user_version = %d", v)
 	}
 	// Rows preserved; guest mapped to customer (contacts and provenance).
 	if count(t, db, "SELECT count(*) FROM contacts") != 3 || count(t, db, "SELECT count(*) FROM messages") != 1 ||
-		count(t, db, "SELECT count(*) FROM approvals") != 1 || count(t, db, "SELECT count(*) FROM plan_counters WHERE count = 7") != 1 {
+		count(t, db, "SELECT count(*) FROM approvals") != 2 || count(t, db, "SELECT count(*) FROM approvals WHERE execution = 1 AND tool = 'pc_exec'") != 1 || count(t, db, "SELECT count(*) FROM approvals WHERE execution = 0 AND tool = 'send_file'") != 1 || count(t, db, "SELECT count(*) FROM plan_counters WHERE count = 7") != 1 {
 		t.Fatal("rows not preserved")
 	}
 	if count(t, db, "SELECT count(*) FROM contacts WHERE trust = 'customer' AND id = 'c-guest'") != 1 ||

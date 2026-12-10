@@ -96,6 +96,10 @@ type ToolDef struct {
 	AllowInSubagent               bool
 	AllowInJob                    bool
 	NeedsCallerPhone              bool // opt-in PII gate for MCP caller meta
+	// Execution marks a host-execution tool (shell, coding agent, host messaging).
+	// Its approvals use the owner TTL and are decided only by a live owner in a
+	// direct chat, never through the admin API. Zero value is false (ordinary tool).
+	Execution bool
 }
 
 // Clone returns a deep copy of d so callers cannot mutate shared Schema buffers.

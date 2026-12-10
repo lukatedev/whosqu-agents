@@ -40,17 +40,6 @@ var (
 	ErrArgsTooLong = errors.New("hitl: arguments exceed the approval display limit")
 )
 
-// IsExecutionTool reports whether name is a host-execution tool requiring live
-// owner verification.
-func IsExecutionTool(name string) bool {
-	switch name {
-	case "pc_exec", "claude_code_task", "claude_message":
-		return true
-	default:
-		return false
-	}
-}
-
 // ArgsHash identifies a tool name and its arguments canonically, independent of
 // JSON key order and whitespace.
 func ArgsHash(call core.ToolCall) (string, error) {
@@ -203,7 +192,7 @@ func (d *DB) Create(ctx context.Context, r Request) (Approval, error) {
 	if ttl <= 0 || ttl > MaxTTL {
 		ttl = MaxTTL
 	}
-	if IsExecutionTool(r.Call.Name) {
+	if r.Execution {
 		ttl = OwnerTTL
 	}
 	args := string(r.Call.Args)
@@ -221,11 +210,11 @@ func (d *DB) Create(ctx context.Context, r Request) (Approval, error) {
 
 	now := d.now()
 	if _, err := d.db.ExecContext(ctx, `INSERT INTO approvals
-		(id, turn_id, call_id, profile_id, principal_id, tool, args_json, args_hash, args_summary_redacted, requested_by, expires_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id, call_id) DO NOTHING`,
+		(id, turn_id, call_id, profile_id, principal_id, tool, args_json, args_hash, args_summary_redacted, requested_by, expires_at, created_at, execution)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id, call_id) DO NOTHING`,
 		rand.Text(), string(r.Identity.Turn), r.Call.ID, string(r.Identity.Profile), string(r.Identity.Principal),
 		r.Call.Name, args, hash, summary, string(r.Identity.Principal),
-		now.Add(ttl).UnixMilli(), now.UnixMilli()); err != nil {
+		now.Add(ttl).UnixMilli(), now.UnixMilli(), r.Execution); err != nil {
 		return Approval{}, fmt.Errorf("hitl: create: %w", err)
 	}
 	var id string
@@ -255,12 +244,12 @@ func (d *DB) get(ctx context.Context, id string) (Approval, error) {
 	r := &a.Request
 	err := d.db.QueryRowContext(ctx, `SELECT a.turn_id, a.call_id, a.profile_id, a.principal_id, a.tool,
 		a.args_json, a.args_hash, a.args_summary_redacted, a.state, a.decided_by, a.decided_at,
-		a.expires_at, a.created_at, t.conversation_id
+		a.expires_at, a.created_at, t.conversation_id, a.execution
 		FROM approvals a JOIN turns t ON t.id = a.turn_id
 		WHERE a.id = ?`, id).Scan(
 		&r.Identity.Turn, &r.Call.ID, &r.Identity.Profile, &r.Identity.Principal, &r.Call.Name,
 		&args, &a.ArgsHash, &a.ArgsSummaryRedacted, &a.State, &decidedBy, &decidedAt,
-		&expires, &created, &r.Identity.Conversation,
+		&expires, &created, &r.Identity.Conversation, &r.Execution,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Approval{}, ErrNotFound
@@ -294,7 +283,7 @@ func (d *DB) Decide(ctx context.Context, id string, approver core.PrincipalID, o
 	if err != nil {
 		return Approval{}, err
 	}
-	if IsExecutionTool(a.Request.Call.Name) {
+	if a.Request.Execution {
 		return Approval{}, ErrNotApprover
 	}
 	ok, err := d.isApprover(ctx, a.Request.Identity.Profile, approver)
@@ -327,7 +316,7 @@ func (d *DB) DecideOwner(ctx context.Context, id string, owner core.PrincipalID,
 	if err != nil {
 		return Approval{}, err
 	}
-	if owner != a.Request.Identity.Principal || !IsExecutionTool(a.Request.Call.Name) {
+	if owner != a.Request.Identity.Principal || !a.Request.Execution {
 		return Approval{}, ErrNotApprover
 	}
 	return d.decide(ctx, id, owner, approve)

@@ -258,6 +258,7 @@ func (s *server) wrap(t *sdk.Tool) (*tool, error) {
 		Effect:           effect,
 		MinTrust:         core.TrustUntrusted,
 		NeedsCallerPhone: slices.Contains(s.cfg.NeedsCallerPhone, t.Name),
+		Execution:        slices.Contains(s.cfg.ExecutionTools, t.Name),
 	}}, nil
 }
 

@@ -43,6 +43,9 @@ type Server struct {
 	ReadTools []string `yaml:"read_tools"`
 	// WriteTools declares write-sensitive tools. Other non-read tools are external.
 	WriteTools []string `yaml:"write_tools"`
+	// ExecutionTools declares host-execution tools (core.ToolDef.Execution):
+	// their approvals are decided only by a live owner in a direct chat.
+	ExecutionTools []string `yaml:"execution_tools"`
 	// Caller adds the trusted _meta entry "whosqu/caller" (agent, profile,
 	// principal, trust) to each call. NeedsCallerPhone permits phone and dir.
 	NeedsCallerPhone []string      `yaml:"needs_caller_phone"`
@@ -133,5 +136,6 @@ func (s Server) clone() Server {
 	s.ReadTools = slices.Clone(s.ReadTools)
 	s.WriteTools = slices.Clone(s.WriteTools)
 	s.NeedsCallerPhone = slices.Clone(s.NeedsCallerPhone)
+	s.ExecutionTools = slices.Clone(s.ExecutionTools)
 	return s
 }

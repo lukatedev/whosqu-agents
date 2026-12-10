@@ -313,3 +313,15 @@ func TestToolDef_CloneIsolatesSchema(t *testing.T) {
 		t.Fatalf("mutating cloned ToolDef.Schema mutated original: %s", orig.Schema)
 	}
 }
+
+// TestToolDef_ExecutionFlagDefaultsFalseAndSurvivesClone pins the additive
+// Execution field: ordinary tools are not host-execution tools by default.
+func TestToolDef_ExecutionFlagDefaultsFalseAndSurvivesClone(t *testing.T) {
+	var zero core.ToolDef
+	if zero.Execution {
+		t.Fatal("zero ToolDef must not be an execution tool")
+	}
+	if !(core.ToolDef{Name: "x", Execution: true}).Clone().Execution {
+		t.Fatal("Clone dropped Execution")
+	}
+}

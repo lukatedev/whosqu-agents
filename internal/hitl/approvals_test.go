@@ -204,6 +204,11 @@ func TestHITL_ApprovalGateRequireAndDecideOwnerLiveCheck(t *testing.T) {
 		CallID:   "call-exec",
 		Args:     []byte(`{"cmd":"ls"}`),
 	}
+	// The loop opens the approval first, carrying Execution from the ToolDef.
+	def := core.ToolDef{Name: "pc_exec", Effect: core.EffectExternal, Execution: true}
+	if _, err := gate.Create(ctx, hitl.Request{Identity: ownerID, Call: core.ToolCall{ID: inv.CallID, Name: def.Name, Args: inv.Args}, Effect: def.Effect, Execution: def.Execution}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := gate.Require(ctx, inv, "pc_exec: ls"); !errors.Is(err, core.ErrApprovalRequired) {
 		t.Fatalf("first Require err = %v, want ErrApprovalRequired", err)
 	}
@@ -238,5 +243,53 @@ func TestHITL_ApprovalGateRequireAndDecideOwnerLiveCheck(t *testing.T) {
 	}
 	if !receipt.Valid() {
 		t.Fatal("expected valid ApprovalReceipt from ext.ApprovalGate.Require")
+	}
+}
+
+func TestHITL_ExecutionComesFromToolDefNotToolName(t *testing.T) {
+	ctx := context.Background()
+	db, conv, turnA, _ := setupHITLDB(t)
+	tenant := core.TenantID("tenant-beta")
+	gate, err := hitl.New(hitl.Config{
+		DB: db, Tenant: tenant,
+		IsApprover: func(context.Context, core.ProfileID, core.PrincipalID) (bool, error) { return true, nil },
+		IsOwner:    func(context.Context, core.PrincipalID) (bool, error) { return true, nil },
+		Now:        time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerProf := core.Profile{ID: "owner", TenantID: tenant, Kind: core.ProfileOwner}
+	id, err := core.NewIdentity(tenant, ownerProf, "owner-1", core.TrustOwner, core.OriginDirect, conv, turnA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A tool named like a legacy execution tool but not flagged is an ordinary tool.
+	plain, err := gate.Create(ctx, hitl.Request{Identity: id, Call: core.ToolCall{ID: "c1", Name: "pc_exec", Args: []byte(`{}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Request.Execution {
+		t.Fatal("Execution inferred from tool name")
+	}
+	if _, err := gate.DecideOwner(ctx, plain.ID, "owner-1", core.OriginDirect, true); !errors.Is(err, hitl.ErrNotApprover) {
+		t.Fatalf("DecideOwner on non-execution approval err = %v, want ErrNotApprover", err)
+	}
+	if _, err := gate.Decide(ctx, plain.ID, "approver-1", core.OriginDirect, true); err != nil {
+		t.Fatalf("Decide non-execution: %v", err)
+	}
+	// A flagged tool, whatever its name, is execution: owner TTL, persisted, owner-only.
+	exec, err := gate.Create(ctx, hitl.Request{Identity: id, Call: core.ToolCall{ID: "c2", Name: "custom_shell", Args: []byte(`{}`)}, Execution: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exec.Request.Execution || exec.Request.TTL != hitl.OwnerTTL {
+		t.Fatalf("execution approval = %+v, want Execution and OwnerTTL", exec.Request)
+	}
+	if _, err := gate.Decide(ctx, exec.ID, "approver-1", core.OriginDirect, true); !errors.Is(err, hitl.ErrNotApprover) {
+		t.Fatalf("Decide on execution approval err = %v, want ErrNotApprover", err)
+	}
+	if _, err := gate.DecideOwner(ctx, exec.ID, "owner-1", core.OriginDirect, true); err != nil {
+		t.Fatalf("DecideOwner execution: %v", err)
 	}
 }

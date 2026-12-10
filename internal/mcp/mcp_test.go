@@ -108,10 +108,10 @@ func assertACLandMetadata(t *testing.T, tools []core.Tool, sandboxed bool, calle
 			if got.Caller["phone"] != "15550000000" || got.Caller["dir"] != core.SenderDir(identity.Tenant, identity.Profile, identity.Principal) {
 				t.Fatalf("missing opt-in metadata: %v", got.Caller)
 			}
-			if !def.NeedsCallerPhone || def.Effect != core.EffectWriteSensitive {
+			if !def.NeedsCallerPhone || def.Effect != core.EffectWriteSensitive || !def.Execution {
 				t.Fatalf("misclassified write-sensitive tool: %+v", def)
 			}
-		} else if got.Caller["phone"] != nil || got.Caller["dir"] != nil || def.NeedsCallerPhone {
+		} else if got.Caller["phone"] != nil || got.Caller["dir"] != nil || def.NeedsCallerPhone || def.Execution {
 			t.Fatalf("unexpected caller PII: %v", got.Caller)
 		}
 	}
@@ -163,7 +163,7 @@ func TestMCP_PerToolACLStripsMetaAndLaunchesUnderBwrap(t *testing.T) {
 		}
 		config := Server{
 			Command: binary, Args: []string{"mcp-local-fake", hostNet}, SHA256: pin, Version: "1",
-			Caller: true, NeedsCallerPhone: []string{"phone"}, WriteTools: []string{"phone"},
+			Caller: true, NeedsCallerPhone: []string{"phone"}, WriteTools: []string{"phone"}, ExecutionTools: []string{"phone"},
 			ReadTools: []string{"echo"}, SecretEnv: map[string]string{"FAKE_SECRET": "test_ref"},
 		}
 		resolver := extfake.NewTenantSecretResolver()

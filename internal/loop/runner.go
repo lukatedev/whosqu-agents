@@ -570,7 +570,7 @@ func (r *runner) call(ctx context.Context, t Turn, c core.ToolCall, tainted bool
 		if r.cfg.Approvals == nil {
 			return settle(StateDenied, "this action needs human approval, which is not available")
 		}
-		decision, approvalID, receipt, err := r.cfg.Approvals.Check(ctx, hitl.Request{Identity: t.Identity, Call: c, Effect: def.Effect})
+		decision, approvalID, receipt, err := r.cfg.Approvals.Check(ctx, hitl.Request{Identity: t.Identity, Call: c, Effect: def.Effect, Execution: def.Execution})
 		if errors.Is(err, hitl.ErrArgsTooLong) {
 			return settle(StateDenied, err.Error())
 		}

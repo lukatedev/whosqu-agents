@@ -14,6 +14,7 @@ type Request struct {
 	Identity        core.Identity
 	Call            core.ToolCall
 	Effect          core.Effect   // zero defaults to EffectExternal
+	Execution       bool          // from core.ToolDef.Execution; host-execution approvals are decided only by the live owner
 	SummaryRedacted string        // optional caller-supplied redacted summary; always re-redacted
 	TTL             time.Duration // zero defaults to MaxTTL
 }

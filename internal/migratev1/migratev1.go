@@ -270,6 +270,12 @@ func convert(ctx context.Context, out *sql.DB, snap string, kind migrations.Kind
 		if err := normalizeMessagePartsTrust(ctx, tx); err != nil {
 			return rep, err
 		}
+		// Legacy approvals have no execution flag; the legacy host-execution tools keep
+		// their owner-only decision rule (names matter only in this one-time backfill).
+		if _, err := tx.ExecContext(ctx, `UPDATE main.approvals SET execution = 1
+			WHERE tool IN ('pc_exec', 'claude_code_task', 'claude_message')`); err != nil {
+			return rep, fmt.Errorf("migratev1: backfill approvals.execution: %w", err)
+		}
 	}
 	if err := redactAdminTargets(ctx, tx, kind); err != nil {
 		return rep, err

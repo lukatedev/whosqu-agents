@@ -137,3 +137,9 @@ func (d *DB) Pending(ctx context.Context) ([]Approval, error) {
 	}
 	return out, nil
 }
+
+// Get returns one approval of this tenant, including whether it targets a
+// host-execution tool.
+func (d *DB) Get(ctx context.Context, id string) (Approval, error) {
+	return d.get(ctx, id)
+}
