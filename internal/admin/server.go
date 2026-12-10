@@ -78,6 +78,8 @@ type Server struct {
 	mux        *http.ServeMux
 	routeRoles map[string]string // pattern -> declared roles ("studio-unscoped", "studio,client", etc.)
 
+	pairs *pairings
+
 	locksMu   sync.Mutex
 	agentLock map[core.TenantID]*sync.Mutex
 
@@ -136,6 +138,7 @@ func New(o Options) (*Server, error) {
 		routeRoles: map[string]string{},
 		agentLock:  map[core.TenantID]*sync.Mutex{},
 	}
+	s.pairs = newPairings(pairMaxSessions, pairTTL, s.auditPairing)
 	s.registerRoutes()
 	return s, nil
 }
@@ -455,6 +458,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /v1/agents/{agent}/channels", "studio", s.handleListChannels)
 	s.handle("PUT /v1/agents/{agent}/channels/{type}/{account}", "studio-unscoped", s.handlePutChannel)
 	s.handle("DELETE /v1/agents/{agent}/channels/{type}/{account}", "studio-unscoped", s.handleDeleteChannel)
+	s.handle("POST /v1/agents/{agent}/channels/wa-bridge/{account}/pair", "studio-unscoped", s.handleStartPairing)
+	s.handle("GET /v1/agents/{agent}/channels/wa-bridge/{account}/pair", "studio-unscoped", s.handleGetPairing)
 
 	// Operational controls & business profile
 	s.handle("POST /v1/agents/{agent}/pause", "studio,client", s.handlePauseAgent)

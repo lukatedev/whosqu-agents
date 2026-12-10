@@ -60,6 +60,8 @@ func TestF095RouteIsolation(t *testing.T) {
 		"GET /v1/agents/{agent}/channels":                              "studio",
 		"PUT /v1/agents/{agent}/channels/{type}/{account}":             "studio-unscoped",
 		"DELETE /v1/agents/{agent}/channels/{type}/{account}":          "studio-unscoped",
+		"POST /v1/agents/{agent}/channels/wa-bridge/{account}/pair":    "studio-unscoped",
+		"GET /v1/agents/{agent}/channels/wa-bridge/{account}/pair":     "studio-unscoped",
 		"POST /v1/agents/{agent}/pause":                                "studio,client",
 		"POST /v1/agents/{agent}/resume":                               "studio,client",
 		"GET /v1/agents/{agent}/business":                              "studio,client",
