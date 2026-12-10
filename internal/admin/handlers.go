@@ -356,6 +356,11 @@ func (s *Server) handleListApprovals(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p := principalFrom(r); p.Role == RoleClient {
+		for i := range list {
+			list[i] = redactApprovalForClient(list[i])
+		}
+	}
 	return map[string]any{"approvals": list}, nil
 }
 

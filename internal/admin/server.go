@@ -64,7 +64,10 @@ type Options struct {
 	Plans       ext.PlanCatalog
 	KeyVerifier KeyVerifier
 	Redact      func(string) string
-	Log         *slog.Logger
+	// ToolDef resolves a compiled tool definition for policy simulation. Optional: an
+	// unknown tool simulates with the fail-closed zero definition.
+	ToolDef func(tenant core.TenantID, name string) (core.ToolDef, bool)
+	Log     *slog.Logger
 }
 
 // Server serves the loopback Admin JSON API.
@@ -443,6 +446,9 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /v1/agents/{agent}/profiles", "studio", s.handleListProfiles)
 	s.handle("PUT /v1/agents/{agent}/profiles/{profile}", "studio-unscoped", s.handlePutProfile)
 	s.handle("DELETE /v1/agents/{agent}/profiles/{profile}", "studio-unscoped", s.handleDeleteProfile)
+	s.handle("GET /v1/agents/{agent}/profiles/{profile}/policy", "studio-unscoped", s.handleGetPolicy)
+	s.handle("PUT /v1/agents/{agent}/profiles/{profile}/policy", "studio-unscoped", s.handlePutPolicy)
+	s.handle("POST /v1/agents/{agent}/profiles/{profile}/policy/simulate", "studio-unscoped", s.handleSimulatePolicy)
 	s.handle("GET /v1/agents/{agent}/routes", "studio", s.handleListRoutes)
 	s.handle("POST /v1/agents/{agent}/routes", "studio-unscoped", s.handleAddRoute)
 	s.handle("DELETE /v1/agents/{agent}/routes/{number}", "studio-unscoped", s.handleDeleteRoute)
