@@ -16,17 +16,19 @@ release:
 	@mkdir -p dist/amd64 dist/arm64
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o dist/amd64/ ./cmd/...
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o dist/arm64/ ./cmd/...
+	cd cmd/whosqu-wa-bridge && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o ../../dist/amd64/whosqu-wa-bridge .
+	cd cmd/whosqu-wa-bridge && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o ../../dist/arm64/whosqu-wa-bridge .
 
 # Approved release packages (.pkg.tar.zst, .deb, .rpm), source tarball, and SHA256SUMS.txt.
 VERSION ?= 0.0.1
 NFPM    ?= github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
-packages:
-	@mkdir -p dist/amd64 dist/packages
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o dist/amd64/whosqu ./cmd/whosqu
-	cd cmd/whosqu-wa-bridge && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o ../../dist/amd64/whosqu-wa-bridge .
-	ARCH=amd64 VERSION=$(VERSION) $(GO) run $(NFPM) package -f packaging/nfpm.yaml -p archlinux -t dist/packages/
-	ARCH=amd64 VERSION=$(VERSION) $(GO) run $(NFPM) package -f packaging/nfpm.yaml -p deb -t dist/packages/
-	ARCH=amd64 VERSION=$(VERSION) $(GO) run $(NFPM) package -f packaging/nfpm.yaml -p rpm -t dist/packages/
+packages: release
+	@mkdir -p dist/packages
+	for arch in amd64 arm64; do \
+		for fmt in archlinux deb rpm; do \
+			ARCH=$$arch VERSION=$(VERSION) $(GO) run $(NFPM) package -f packaging/nfpm.yaml -p $$fmt -t dist/packages/ || exit 1; \
+		done; \
+	done
 	git archive --format=tar.gz --prefix=whosqu-agents-$(VERSION)/ -o dist/packages/whosqu-agents-$(VERSION)-src.tar.gz HEAD
 	cd dist/packages && sha256sum *.pkg.tar.zst *.deb *.rpm whosqu-agents-$(VERSION)-src.tar.gz > SHA256SUMS.txt
 
@@ -42,12 +44,14 @@ test-bridge:
 
 vet:
 	$(GO) vet ./... && $(GO) vet -tags e2e ./... && $(GO) vet -tags live ./... && $(GO) vet -tags eval ./... && $(GO) vet -tags bench ./...
+	cd cmd/whosqu-wa-bridge && $(GO) vet ./...
 
 fmt-check:
 	@out="$$(gofmt -l .)"; if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
 vuln:
 	$(GO) run $(GOVULNCHECK) ./...
+	cd cmd/whosqu-wa-bridge && $(GO) run $(GOVULNCHECK) ./...
 
 py-lint:
 	@if [ -d brain ]; then cd brain && uv run ruff check . && uv run ruff format --check .; else echo "py-lint: brain/ absent, skipped"; fi
