@@ -38,6 +38,7 @@ func TestF095RouteIsolation(t *testing.T) {
 
 	expected := map[string]string{
 		"GET /v1/status":                                               "studio,lead,client",
+		"GET /v1/events":                                               "studio,lead,client",
 		"POST /v1/pause":                                               "studio-unscoped",
 		"POST /v1/resume":                                              "studio-unscoped",
 		"GET /v1/agents":                                               "studio,lead",

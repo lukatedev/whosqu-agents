@@ -19,6 +19,16 @@ const (
 	HandoffMessage  = "handoff.message"
 	HandoffReleased = "handoff.released"
 	MessageEcho     = "message.echo"
+
+	// Kinds streamed to admin clients (GET /v1/events). Each is published once
+	// per real transition and never carries content.
+	MessageInbound   = "message.inbound"
+	MessageOutbound  = "message.outbound"
+	ApprovalPending  = "approval.pending"
+	ApprovalResolved = "approval.resolved"
+	AgentStatus      = "agent.status"
+	BudgetWarning    = "budget.warning"
+	PolicyDenied     = "policy.denied"
 )
 
 // Event is an in-process notification. It is not durable and carries no content:
@@ -32,6 +42,7 @@ type Event struct {
 	Account      string // channel account
 	Conversation string // conversation or chat id
 	Reason       string // short machine code, for example "disconnected"
+	Ref          string // opaque id of the subject, for example an approval id
 }
 
 // Events is the in-process publisher of one tenant. The zero value is usable.

@@ -43,6 +43,9 @@ type Ledger struct {
 	zone  *time.Location
 	cfg   Config
 	warn  atomic.Int32
+	// notify is called when a reservation leaves the day's spend at or above a
+	// threshold. It must be quick and non-blocking.
+	notify atomic.Pointer[func(day string, percent int)]
 }
 
 func New(store ext.Store, tenant core.Tenant, cfg Config) (*Ledger, error) {
@@ -67,6 +70,49 @@ func (l *Ledger) SetWarnPercent(percent int) {
 }
 
 func (l *Ledger) WarnPercent() int { return int(l.warn.Load()) }
+
+// SetNotifier registers f for daily-threshold crossings: the warn percent and
+// 100. It reports every reservation that finds the spend at or above a
+// threshold, so the caller deduplicates per day.
+func (l *Ledger) SetNotifier(f func(day string, percent int)) {
+	if f == nil {
+		l.notify.Store(nil)
+		return
+	}
+	l.notify.Store(&f)
+}
+
+func pctOf(value, limit int64) int {
+	if limit <= 0 || value <= 0 {
+		return 0
+	}
+	return int(min(value*100/limit, 1000))
+}
+
+// notifyDaily reports the thresholds the day's spend has reached. Failures to
+// measure are ignored: a warning must never fail a reservation.
+func (l *Ledger) notifyDaily(ctx context.Context, db *sql.DB, day string) {
+	f := l.notify.Load()
+	limit := l.cfg.Daily
+	if f == nil || limit == (Amount{}) {
+		return
+	}
+	var tokens, cost int64
+	err := db.QueryRowContext(ctx, `SELECT coalesce(sum(tokens),0), coalesce(sum(cost),0) FROM (
+			SELECT input_tokens + output_tokens + thinking_tokens AS tokens, cost_micro_usd AS cost FROM usage WHERE day = ?
+			UNION ALL
+			SELECT tokens, cost_micro_usd FROM budget_reservations WHERE state = 'open' AND day = ?)`, day, day).Scan(&tokens, &cost)
+	if err != nil {
+		return
+	}
+	pct := max(pctOf(tokens, limit.Tokens), pctOf(cost, limit.MicroUSD))
+	if w := l.WarnPercent(); w > 0 && w < 100 && pct >= w {
+		(*f)(day, w)
+	}
+	if pct >= 100 {
+		(*f)(day, 100)
+	}
+}
 
 func (a Amount) valid() bool { return a.Tokens >= 0 && a.MicroUSD >= 0 }
 
@@ -138,6 +184,11 @@ func (l *Ledger) Reserve(ctx context.Context, id core.Identity, model, purpose, 
 		reserve = max(reserve, restriction.OwnerReservePercent)
 	}
 	if err := l.check(ctx, tx, r.day, r.day, daily, kind, reserve); err != nil {
+		if errors.Is(err, ErrLimit) {
+			if f := l.notify.Load(); f != nil {
+				(*f)(r.day, 100)
+			}
+		}
 		return nil, err
 	}
 	if err := l.check(ctx, tx, r.day[:7]+"-01", r.day, l.cfg.Monthly, kind, reserve); err != nil {
@@ -151,6 +202,7 @@ func (l *Ledger) Reserve(ctx context.Context, id core.Identity, model, purpose, 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	l.notifyDaily(ctx, db, r.day)
 	return r, nil
 }
 

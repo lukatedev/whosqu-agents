@@ -416,6 +416,8 @@ func (i *Instance) Run(ctx context.Context) (err error) {
 
 	runErr := i.engine.Run(ctx)
 	cancel()
+	// Open event streams would hold Shutdown until its timeout.
+	i.adminSrv.CloseStreams()
 	var shutdownErrs []error
 	shutdownCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()

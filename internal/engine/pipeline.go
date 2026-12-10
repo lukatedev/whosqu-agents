@@ -135,8 +135,12 @@ func (rt *runtime) receive(ctx context.Context, msg core.InboundMessage) error {
 			return drop(id, "agent is paused and backlog is full")
 		}
 	}
-	if _, err := rt.inbox.Put(ctx, msg); err != nil {
+	dup, err := rt.inbox.Put(ctx, msg)
+	if err != nil {
 		return err
+	}
+	if !dup {
+		rt.publishEvent(bus.MessageInbound, id, msg.Channel, msg.Account, "", "", "")
 	}
 	wake(rt.wakeIn)
 	return nil
@@ -370,6 +374,7 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 					}
 					return true, err
 				}
+				rt.publishApprovalResolved(id, msg.Channel, msg.Account, aid, approve)
 				wake(rt.wakeIn)
 			}
 		}
@@ -401,6 +406,7 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 			dec = core.Allow
 		}
 		rt.recordAudit(ctx, id, "approval", dec, "approval decided")
+		rt.publishApprovalResolved(id, msg.Channel, msg.Account, app.ID, app.State == "approved")
 		_ = rt.send(ctx, id, core.OutboundMessage{
 			TenantID:       rt.tenant,
 			IdempotencyKey: "approval-decision:" + app.ID,
@@ -521,6 +527,7 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 		if err := rt.setTurnState(ctx, turnID, session.WaitingApproval, susp.ApprovalID); err != nil {
 			return true, err
 		}
+		rt.publishEvent(bus.ApprovalPending, id, msg.Channel, msg.Account, "", "", susp.ApprovalID)
 		rt.notifyApprovalPending(ctx, id, msg, susp.ApprovalID)
 		return false, nil
 	}
@@ -765,7 +772,9 @@ func (rt *runtime) deliverOutboxItem(ctx context.Context, it outbox.Item, deadli
 	}
 	if err := rt.outbox.Sent(finalizeCtx, it.ID, platformID); err != nil {
 		rt.log.Error("outbox sent state write failed", "outbox_id", it.ID, "error", rt.e.redact(err))
+		return
 	}
+	rt.publishEvent(bus.MessageOutbound, core.Identity{Tenant: rt.tenant}, it.Message.Channel, it.Message.Account, "", "", "")
 }
 
 func minTime(a, b time.Time) time.Time {

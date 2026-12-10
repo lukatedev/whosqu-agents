@@ -414,6 +414,7 @@ func (s *Server) handleDecideApproval(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
+	s.publishApprovalResolved(tid, aid, app.State == "approved")
 	return app, nil
 }
 

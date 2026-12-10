@@ -40,10 +40,14 @@ func (e *Engine) SetGlobalPause(ctx context.Context, paused bool) error {
 	if paused {
 		val = "1"
 	}
+	was, _ := e.GlobalPaused(ctx)
 	_, err := e.store.Engine().ExecContext(ctx, `INSERT INTO engine_state (key, value) VALUES (?, ?)
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value`, stateGlobalPause, val)
 	if err == nil {
 		for _, id := range e.ListTenants() {
+			if was != paused {
+				e.publishAgentStatus(id, paused)
+			}
 			if s := e.agent(id); s != nil {
 				e.notifySlot(s, true)
 			}
@@ -162,6 +166,9 @@ func (e *Engine) SetTenantPause(ctx context.Context, id core.TenantID, actorRole
 		}
 	}
 	_, _ = e.store.Engine().ExecContext(ctx, `UPDATE tenants SET paused = ? WHERE id = ?`, b2i(eff), string(id))
+	if eff != ps.Effective() {
+		e.publishAgentStatus(id, eff)
+	}
 	e.NotifyTenantWork(id)
 	return nil
 }

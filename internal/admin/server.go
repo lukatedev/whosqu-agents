@@ -18,8 +18,10 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/brainclient"
+	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
+	"github.com/lukatedev/whosqu-agents/internal/events"
 	"github.com/lukatedev/whosqu-agents/internal/rag"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/internal/store"
@@ -68,6 +70,9 @@ type Options struct {
 	// unknown tool simulates with the fail-closed zero definition.
 	ToolDef func(tenant core.TenantID, name string) (core.ToolDef, bool)
 	Log     *slog.Logger
+	// Events feeds GET /v1/events. Optional: when nil the server builds a hub on
+	// the engine's event bus if the engine has one, else the route answers 503.
+	Events *events.Hub
 }
 
 // Server serves the loopback Admin JSON API.
@@ -79,6 +84,9 @@ type Server struct {
 	routeRoles map[string]string // pattern -> declared roles ("studio-unscoped", "studio,client", etc.)
 
 	pairs *pairings
+
+	hub             *events.Hub
+	eventsHeartbeat time.Duration // zero means defaultHeartbeat
 
 	locksMu   sync.Mutex
 	agentLock map[core.TenantID]*sync.Mutex
@@ -137,6 +145,12 @@ func New(o Options) (*Server, error) {
 		mux:        http.NewServeMux(),
 		routeRoles: map[string]string{},
 		agentLock:  map[core.TenantID]*sync.Mutex{},
+	}
+	s.hub = o.Events
+	if s.hub == nil {
+		if src, ok := o.Engine.(interface{ Events() *bus.Events }); ok && src.Events() != nil {
+			s.hub = events.NewHub(src.Events(), events.Options{})
+		}
 	}
 	s.pairs = newPairings(pairMaxSessions, pairTTL, s.auditPairing)
 	s.registerRoutes()
@@ -221,7 +235,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //   - Any route containing "{agent}" enforces that a tenant-scoped token
 //     (client OR scoped studio) requesting any foreign tenant receives 404
 //     with the exact same body as a missing agent.
-//   - Any engine-wide route (no "{agent}", except "GET /v1/status") denies
+//   - Any engine-wide route (no "{agent}", except "GET /v1/status" and
+//     "GET /v1/events", which filter by the token's tenant) denies
 //     tenant-scoped tokens with 403.
 func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, error)) {
 	s.routeRoles[pattern] = roles
@@ -231,56 +246,9 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 		strings.HasSuffix(pattern, "/logs")
 
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		var (
-			p   Principal
-			ok  bool
-			err error
-		)
-		if tokID, trusted := sessionTokenID(r); trusted {
-			p, ok, err = AuthenticateByID(r.Context(), s.engineDB, tokID)
-		} else {
-			p, ok, err = Authenticate(r.Context(), s.engineDB, bearerToken(r))
-		}
-		if err != nil {
-			s.logFailure(pattern, Principal{}, err)
-			s.auditDecision(r.Context(), Principal{}, pattern, "auth", http.StatusInternalServerError)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failure"})
-			return
-		}
+		p, ok := s.authorize(w, r, pattern, roles, hasAgentParam)
 		if !ok {
-			s.auditAuthFailure(r.Context(), pattern)
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
-		}
-
-		// Tenant scope check for {agent} routes runs BEFORE studio-unscoped 403 so
-		// scoped tokens always receive indistinguishable 404 for foreign tenants!
-		if hasAgentParam {
-			agentID := r.PathValue("agent")
-			if p.Scope == ScopeTenant && string(p.TenantID) != agentID {
-				s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusNotFound)
-				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
-				return
-			}
-		}
-
-		if !rolePermitted(roles, p, hasAgentParam, pattern) {
-			s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusForbidden)
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-			return
-		}
-
-		if hasAgentParam {
-			agentID := r.PathValue("agent")
-			if !config.ValidID(agentID) {
-				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
-				return
-			}
-			if roles == "studio-unscoped" && !p.IsUnscopedStudio() {
-				s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusForbidden)
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-				return
-			}
 		}
 
 		limit := int64(maxBodyBytes)
@@ -311,6 +279,63 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 	})
 }
 
+// authorize is the single authentication, scope and role path shared by JSON and
+// stream routes. On failure it has already written the response.
+func (s *Server) authorize(w http.ResponseWriter, r *http.Request, pattern, roles string, hasAgentParam bool) (Principal, bool) {
+	var (
+		p   Principal
+		ok  bool
+		err error
+	)
+	if tokID, trusted := sessionTokenID(r); trusted {
+		p, ok, err = AuthenticateByID(r.Context(), s.engineDB, tokID)
+	} else {
+		p, ok, err = Authenticate(r.Context(), s.engineDB, bearerToken(r))
+	}
+	if err != nil {
+		s.logFailure(pattern, Principal{}, err)
+		s.auditDecision(r.Context(), Principal{}, pattern, "auth", http.StatusInternalServerError)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failure"})
+		return Principal{}, false
+	}
+	if !ok {
+		s.auditAuthFailure(r.Context(), pattern)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return Principal{}, false
+	}
+
+	// Tenant scope check for {agent} routes runs BEFORE studio-unscoped 403 so
+	// scoped tokens always receive indistinguishable 404 for foreign tenants!
+	if hasAgentParam {
+		agentID := r.PathValue("agent")
+		if p.Scope == ScopeTenant && string(p.TenantID) != agentID {
+			s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusNotFound)
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return Principal{}, false
+		}
+	}
+
+	if !rolePermitted(roles, p, hasAgentParam, pattern) {
+		s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusForbidden)
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return Principal{}, false
+	}
+
+	if hasAgentParam {
+		agentID := r.PathValue("agent")
+		if !config.ValidID(agentID) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return Principal{}, false
+		}
+		if roles == "studio-unscoped" && !p.IsUnscopedStudio() {
+			s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusForbidden)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return Principal{}, false
+		}
+	}
+	return p, true
+}
+
 func rolePermitted(roles string, p Principal, hasAgentParam bool, pattern string) bool {
 	if roles == "studio-unscoped" {
 		return p.IsUnscopedStudio()
@@ -321,7 +346,7 @@ func rolePermitted(roles string, p Principal, hasAgentParam bool, pattern string
 	}
 	// Engine-wide routes (without {agent}) are forbidden to tenant-scoped tokens,
 	// except GET /v1/status which returns a tenant-filtered summary.
-	if !hasAgentParam && p.Scope == ScopeTenant && pattern != "GET /v1/status" {
+	if !hasAgentParam && p.Scope == ScopeTenant && pattern != "GET /v1/status" && pattern != eventsPattern {
 		return false
 	}
 	return true
@@ -432,6 +457,7 @@ func classifyError(err error) (int, string) {
 func (s *Server) registerRoutes() {
 	// Engine status & global controls
 	s.handle("GET /v1/status", "studio,lead,client", s.handleStatus)
+	s.handleStream(eventsPattern, "studio,lead,client", s.handleEvents)
 	s.handle("POST /v1/pause", "studio-unscoped", s.handleGlobalPause)
 	s.handle("POST /v1/resume", "studio-unscoped", s.handleGlobalResume)
 

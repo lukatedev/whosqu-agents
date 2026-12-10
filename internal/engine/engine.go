@@ -193,6 +193,8 @@ type Engine struct {
 	subjects    *assemble.SubjectRegistry
 	handleKey   []byte
 	events      bus.Events
+	// budgetWarned deduplicates budget.warning per tenant, day and threshold.
+	budgetWarned budgetWarnings
 
 	lifecycle sync.Mutex
 	mapsMu    sync.RWMutex

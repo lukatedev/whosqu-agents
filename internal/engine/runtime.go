@@ -525,6 +525,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		}
 	}
 	rt.registry = reg
+	budgetLedger.SetNotifier(rt.budgetNotifier)
 
 	// Loop runner with replyguard + priceguard.
 	loopRunner, err := loop.New(loop.Config{
@@ -532,7 +533,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		Gateway:          gw,
 		Tools:            reg,
 		Hooks:            hookChain,
-		Audit:            auditLog,
+		Audit:            policyAudit{Logger: auditLog, rt: rt},
 		Journal:          loop.NewJournal(db),
 		Approvals:        hitlDB,
 		ReplyGuard:       assemble.BuildReplyGuard(e.opts.Home, tid, rtCfg.PriceGuard.Sources),
