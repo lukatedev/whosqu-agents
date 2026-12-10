@@ -13,7 +13,9 @@ import (
 	"time"
 
 	wm "go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 // rpcClient is a minimal core: it speaks the newline-delimited JSON protocol.
@@ -32,6 +34,11 @@ func dialBridge(t *testing.T, sock string) *rpcClient {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newRPCClient(t, nc)
+}
+
+func newRPCClient(t *testing.T, nc net.Conn) *rpcClient {
+	t.Helper()
 	c := &rpcClient{t: t, nc: nc, calls: map[int64]chan Message{}, events: make(chan Message, 32)}
 	go func() {
 		sc := bufio.NewScanner(nc)
@@ -290,5 +297,181 @@ func TestWABridge_UnixSocketInboundOutboundPairAndForgetPerAccount(t *testing.T)
 	ok(t, <-done)
 	if _, err := os.Stat(filepath.Join(state, "wa-session-fresh.db")); err != nil {
 		t.Fatal("pairing did not create its own session database", err)
+	}
+}
+
+func attachedFake(t *testing.T, allow ...string) (*fakeClient, *rpcClient) {
+	t.Helper()
+	f := newFake()
+	a, _ := buildAcct(t, f)
+	ctx, cancel := context.WithCancel(t.Context())
+	s := newServer(ctx, a.dir)
+	s.open = func(string) *acct { return a }
+	serverConn, coreConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handle(serverConn)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		s.wg.Wait()
+	})
+	core := newRPCClient(t, coreConn)
+	ok(t, core.call("attach", AttachParams{Account: "main", RiskAcceptance: Acceptance, Allow: allow}))
+	select {
+	case <-f.ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not connected")
+	}
+	return f, core
+}
+
+func TestEcho_FromLinkedDeviceEmitsEcho(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		chat types.JID
+		body *waE2E.Message
+		edit bool
+		echo bool
+	}{
+		{"direct", jid("200", types.DefaultUserServer), text("linked"), false, true},
+		{"group", jid("200", types.GroupServer), text("linked"), false, false},
+		{"edit", jid("200", types.DefaultUserServer), text("linked"), true, false},
+		{"protocol", jid("200", types.DefaultUserServer), &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{}}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, core := attachedFake(t)
+			self, lid := f.Self()
+			e := message(tc.chat, lid, self, tc.name, tc.body)
+			e.Info.IsFromMe, e.IsEdit = true, tc.edit
+			if !f.emit(e) {
+				t.Fatal("echo handling must complete without an ack")
+			}
+			// Follow with a valid echo to detect any unexpected event in order.
+			if !tc.echo {
+				e = message(jid("200", types.DefaultUserServer), lid, self, tc.name+"-marker", text("linked"))
+				e.Info.IsFromMe = true
+				f.emit(e)
+			}
+			wire := core.event("echo")
+			var got Inbound
+			if err := json.Unmarshal(wire.Params, &got); err != nil {
+				t.Fatal(err)
+			}
+			if wire.ID != 0 || got.PlatformID != e.Info.Chat.String()+"|"+e.Info.ID ||
+				got.SenderID != self.ToNonAD().String() || got.Account != "main" ||
+				got.Channel != kind || got.ChatID != e.Info.Chat.String() || got.Text != "linked" {
+				t.Fatalf("unexpected echo: %+v", got)
+			}
+		})
+	}
+}
+
+func TestEcho_OwnSendNotEchoed(t *testing.T) {
+	chat := jid("200", types.DefaultUserServer)
+	f, core := attachedFake(t, chat.String())
+	self, _ := f.Self()
+	f.mu.Lock()
+	f.onSend = func(sent sentMessage) {
+		e := message(chat, self, types.EmptyJID, sent.id, sent.msg)
+		e.Info.IsFromMe = true
+		f.emit(e)
+	}
+	f.mu.Unlock()
+	for _, key := range []string{"stable", ""} {
+		res := core.call("send", SendParams{Account: "main", ChatID: chat.String(), Text: "sent", IdempotencyKey: key})
+		ok(t, res)
+		f.mu.Lock()
+		sent := f.sent[len(f.sent)-1]
+		f.mu.Unlock()
+		var result SendResult
+		if err := json.Unmarshal(res.Result, &result); err != nil {
+			t.Fatal(err)
+		}
+		if sent.id == "" || result.PlatformID != chat.String()+"|"+sent.id {
+			t.Fatalf("send used an untracked message ID: %+v", result)
+		}
+		e := message(chat, self, types.EmptyJID, sent.id, sent.msg)
+		e.Info.IsFromMe = true
+		if !f.emit(e) {
+			t.Fatal("own send was not consumed")
+		}
+	}
+	e := message(chat, self, types.EmptyJID, "linked", text("marker"))
+	e.Info.IsFromMe = true
+	f.emit(e)
+	var got Inbound
+	if err := json.Unmarshal(core.event("echo").Params, &got); err != nil || got.Text != "marker" {
+		t.Fatalf("own send leaked as echo: %+v, %v", got, err)
+	}
+}
+
+func expectDegraded(t *testing.T, core *rpcClient, reason string) {
+	t.Helper()
+	var got map[string]string
+	if err := json.Unmarshal(core.event("state").Params, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got["account"] != "main" || got["state"] != "degraded" || got["reason"] != reason {
+		t.Fatalf("unexpected state event: %+v", got)
+	}
+}
+
+func TestCoexistence_UndecryptableBurstOpensBreaker(t *testing.T) {
+	f, core := attachedFake(t)
+	for i, user := range []string{"200", "200", "201", "200", "200", "201", "201"} {
+		chat := jid(user, types.DefaultUserServer)
+		if !f.emit(&events.UndecryptableMessage{Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+		}}) {
+			t.Errorf("failure %d was not acknowledged", i)
+		}
+	}
+	expectDegraded(t, core, "undecryptable_burst")
+	f.emit(&events.LoggedOut{})
+	expectDegraded(t, core, "logged_out")
+}
+
+func TestCoexistence_HostedLIDDegrades(t *testing.T) {
+	f, core := attachedFake(t)
+	direct := jid("200", types.DefaultUserServer)
+	hosted := jid("900", "hosted.lid")
+	for i, e := range []*events.Message{
+		message(hosted, direct, types.EmptyJID, "chat", text("stale")),
+		message(direct, hosted, types.EmptyJID, "sender", text("stale")),
+		message(direct, direct, hosted, "alias", text("stale")),
+	} {
+		if !f.emit(e) {
+			t.Fatal("stale decrypted message was not consumed")
+		}
+		if i == 0 {
+			expectDegraded(t, core, "hosted_lid_session")
+		}
+	}
+	if !f.emit(&events.UndecryptableMessage{Info: types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: direct, Sender: hosted},
+	}}) {
+		t.Fatal("stale undecryptable message was not consumed")
+	}
+	// The next event proves that no hosted message or duplicate state reached the core.
+	f.emit(&events.LoggedOut{})
+	expectDegraded(t, core, "logged_out")
+}
+
+func TestCoexistence_LoggedOutDegrades(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event *events.LoggedOut
+	}{
+		{"companion unlink", &events.LoggedOut{}},
+		{"on connect", &events.LoggedOut{OnConnect: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, core := attachedFake(t)
+			f.emit(tc.event)
+			expectDegraded(t, core, "logged_out")
+		})
 	}
 }

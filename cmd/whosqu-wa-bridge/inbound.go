@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"slices"
+	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -12,14 +13,28 @@ import (
 )
 
 // inbound translates a message and returns the chat ids it allows replying to. It
-// reports false for the ones the agent never sees: own messages, broadcasts,
+// reports false for the ones the agent never sees: bridge sends, broadcasts,
 // newsletters, edits, protocol messages and group messages not addressed to it.
 func (c *acct) inbound(cli client, e *events.Message) (Inbound, []string, bool) {
 	info := e.Info
-	if info.IsFromMe || e.IsEdit || e.Message == nil || !personal(info.Chat.Server) || info.Sender.User == "" {
+	if e.IsEdit || e.Message == nil || !personal(info.Chat.Server) || info.Sender.User == "" {
 		return Inbound{}, nil, false
 	}
 	chat, sender := info.Chat.ToNonAD(), info.Sender.ToNonAD()
+	if info.IsFromMe {
+		if info.IsGroup || chat.Server == types.GroupServer || e.Message.GetProtocolMessage() != nil ||
+			c.sentByBridge(info.ID, time.Now()) {
+			return Inbound{}, nil, false
+		}
+		self, lid := cli.Self()
+		if self.IsEmpty() {
+			self = lid
+		}
+		if self.IsEmpty() {
+			return Inbound{}, nil, false
+		}
+		sender = self.ToNonAD()
+	}
 	text, atts, quoted := content(e.Message)
 	msg := Inbound{
 		PlatformID: chat.String() + "|" + string(info.ID), Channel: kind, Account: c.account,
@@ -38,7 +53,7 @@ func (c *acct) inbound(cli client, e *events.Message) (Inbound, []string, bool) 
 		if !c.isGroupAll() && !addressed(cli, quoted) {
 			return Inbound{}, nil, false
 		}
-	} else if len(msg.SenderAliases) > 0 {
+	} else if !info.IsFromMe && len(msg.SenderAliases) > 0 {
 		chats = append(chats, alt.String()) // the same direct chat
 	}
 	if id := quoted.GetStanzaID(); id != "" {

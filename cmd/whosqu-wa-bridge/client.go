@@ -99,6 +99,8 @@ func (r *real) Disconnect() { r.c.Disconnect() }
 
 func (r *real) Connected() bool { return r.c.IsConnected() && r.c.IsLoggedIn() }
 
+func (r *real) GenerateMessageID() types.MessageID { return r.c.GenerateMessageID() }
+
 func (r *real) Send(ctx context.Context, to types.JID, msg *waE2E.Message, id types.MessageID) error {
 	_, err := r.c.SendMessage(ctx, to, msg, wm.SendRequestExtra{ID: id, Timeout: 25 * time.Second})
 	return err

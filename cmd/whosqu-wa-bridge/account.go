@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -49,12 +50,13 @@ type client interface {
 	// Self returns the phone number and LID identities of the account.
 	Self() (jid, lid types.JID)
 	// Handle registers the event handler. Returning false leaves a message
-	// unacknowledged, so that WhatsApp delivers it again.
+	// unacknowledged. For undecryptable messages it also suppresses retries.
 	Handle(func(any) bool)
 	QR(ctx context.Context) (<-chan wm.QRChannelItem, error)
 	Connect(ctx context.Context) error
 	Disconnect()
 	Connected() bool
+	GenerateMessageID() types.MessageID
 	Send(ctx context.Context, to types.JID, msg *waE2E.Message, id types.MessageID) error
 	Typing(ctx context.Context, to types.JID, composing bool) error
 	Download(ctx context.Context, msg wm.DownloadableMessage, file wm.File) error
@@ -95,6 +97,18 @@ type acct struct {
 
 	sendMu   sync.Mutex
 	lastSend time.Time
+
+	deliveryMu sync.Mutex
+	sentIDs    map[types.MessageID]*list.Element
+	sentOrder  list.List
+
+	coexistenceMu   sync.Mutex
+	breakers        map[types.JID]decryptBreaker
+	sweepAt         time.Time
+	lastDegraded    map[string]time.Time
+	recoveryPending bool
+	awaitingDecrypt bool
+	suppressed      atomic.Uint64
 
 	cfgMu   sync.RWMutex
 	running bool // the connection loop runs
@@ -264,6 +278,7 @@ func (c *acct) run(ctx context.Context) (time.Duration, error) {
 		case *events.KeepAliveRestored:
 			slog.Info("bridge: WhatsApp keepalive recovered", "account", c.account)
 		case *events.LoggedOut:
+			c.degraded("logged_out", time.Now())
 			finish("logged out", c.fatal)
 		case *events.StreamReplaced:
 			finish("replaced by another client", c.fatal)
@@ -274,8 +289,28 @@ func (c *acct) run(ctx context.Context) (time.Duration, error) {
 		case *events.ConnectFailure:
 			slog.Warn("bridge: connection refused", "account", c.account, "reason", e.Reason.String())
 			finish("connection refused ("+e.Reason.NumberString()+")", connectFailureHold(e.Reason, c.fatal))
+		case *events.UndecryptableMessage:
+			if !c.dropHostedLID(e.Info.MessageSource) &&
+				!c.allowDecryptRetry(e.Info.Chat.ToNonAD(), time.Now()) {
+				// Acknowledge and drop. whatsmeow has no separate retry receipt
+				// control. Dropped messages are lost to the bridge, and the
+				// degraded state asks the owner to check the phone.
+				count := c.suppressed.Add(1)
+				slog.Warn("bridge: suppressed undecryptable messages", "account", c.account, "count", count)
+			}
+			return true
 		case *events.Message:
+			if c.dropHostedLID(e.Info.MessageSource) {
+				return true
+			}
+			c.decrypted(e.Info.Chat.ToNonAD(), time.Now())
 			msg, chats, ok := c.inbound(cli, e)
+			if e.Info.IsFromMe {
+				if ok {
+					c.push("echo", msg)
+				}
+				return true
+			}
 			if e.Message.GetPollUpdateMessage() != nil {
 				msg.Vote = readPollVote(ctx, cli, e, msg.ChatID, c.account)
 				ok = msg.Vote != nil
@@ -345,6 +380,8 @@ func (c *acct) pair(ctx context.Context, onQR func(code string)) error {
 			case loggedIn <- struct{}{}:
 			default:
 			}
+		case *events.LoggedOut:
+			c.degraded("logged_out", time.Now())
 		case *events.Message:
 			return false // left for the running account
 		}
@@ -456,6 +493,8 @@ func (c *acct) sendPiece(ctx context.Context, p SendParams) (string, error) {
 	if p.IdempotencyKey != "" {
 		key := pieceKey(p.IdempotencyKey, p.Piece)
 		id = wm.WebMessageIDPrefix + strings.ToUpper(hex.EncodeToString(key[:9]))
+	} else {
+		id = cli.GenerateMessageID()
 	}
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
@@ -467,6 +506,8 @@ func (c *acct) sendPiece(ctx context.Context, p SendParams) (string, error) {
 		}
 	}
 	c.lastSend = time.Now()
+	// A sync copy can arrive before Send returns, even if its response is lost.
+	c.trackSend(id, c.lastSend)
 	if err := cli.Send(ctx, to, out, id); err != nil {
 		return "", fmt.Errorf("bridge: send: %w", err)
 	}

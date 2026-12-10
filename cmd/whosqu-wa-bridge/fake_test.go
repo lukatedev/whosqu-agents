@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -38,6 +39,8 @@ type fakeClient struct {
 	connected bool
 	connects  int
 	sent      []sentMessage
+	nextID    int
+	onSend    func(sentMessage)
 	typing    []bool
 	ready     chan struct{}
 }
@@ -70,10 +73,22 @@ func (f *fakeClient) Connected() bool {
 	defer f.mu.Unlock()
 	return f.connected
 }
-func (f *fakeClient) Send(_ context.Context, to types.JID, m *waE2E.Message, id types.MessageID) error {
+func (f *fakeClient) GenerateMessageID() types.MessageID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.sent = append(f.sent, sentMessage{to.String(), m.GetConversation(), id, m})
+	f.nextID++
+	return fmt.Sprintf("generated-%d", f.nextID)
+}
+
+func (f *fakeClient) Send(_ context.Context, to types.JID, m *waE2E.Message, id types.MessageID) error {
+	sent := sentMessage{to.String(), m.GetConversation(), id, m}
+	f.mu.Lock()
+	f.sent = append(f.sent, sent)
+	onSend := f.onSend
+	f.mu.Unlock()
+	if onSend != nil {
+		onSend(sent)
+	}
 	return nil
 }
 func (f *fakeClient) Upload(_ context.Context, data []byte, _ wm.MediaType) (wm.UploadResponse, error) {

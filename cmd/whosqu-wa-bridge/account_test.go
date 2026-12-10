@@ -310,3 +310,26 @@ func TestRealStoreIsUnlinked(t *testing.T) {
 	}
 	_ = context.Background
 }
+
+func TestCoexistence_BreakerUsesRollingWindowAndRecovers(t *testing.T) {
+	c, _ := buildAcct(t, newFake())
+	chat := jid("200", types.DefaultUserServer)
+	start := time.Unix(1, 0)
+	for _, tc := range []struct {
+		minute time.Duration
+		retry  bool
+	}{
+		{0, true},
+		{9, true},
+		{11, true}, // The first failure has aged out.
+		{12, false},
+		{41, false},
+		{42, true}, // The hold has expired.
+		{43, true},
+		{44, false},
+	} {
+		if got := c.allowDecryptRetry(chat, start.Add(tc.minute*time.Minute)); got != tc.retry {
+			t.Errorf("at minute %d: allow library retry = %v, want %v", tc.minute, got, tc.retry)
+		}
+	}
+}

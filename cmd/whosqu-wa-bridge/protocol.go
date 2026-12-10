@@ -8,7 +8,8 @@ import (
 // The bridge speaks newline-delimited JSON over a 0600 Unix socket. A request
 // carries an id and gets exactly one response with the same id. The bridge also
 // pushes events (no id) to the connection that attached an account: "inbound"
-// (needs an "ack" call), "qr" (while a "pair" call runs) and "state".
+// (needs an "ack" call), "echo" (params are an Inbound, no ack required),
+// "qr" (while a "pair" call runs) and "state".
 //
 // The structs mirror pkg/core of the main module field for field (no JSON tags
 // where core has none); the bridge is a separate module and does not import it.
@@ -143,6 +144,13 @@ type InboundEvent struct {
 	Account string  `json:"account"`
 	Seq     int64   `json:"seq"`
 	Message Inbound `json:"message"`
+}
+
+// StateEvent reports an account state to the attached connection.
+type StateEvent struct {
+	Account string `json:"account"`
+	State   string `json:"state"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 // QREvent is the "qr" event during pairing.
