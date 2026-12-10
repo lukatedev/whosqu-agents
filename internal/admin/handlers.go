@@ -341,11 +341,12 @@ func (s *Server) handleListApprovals(r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer rel()
+	// Listing is read-only: the admin API holds no approver rights here.
 	h, err := hitl.New(hitl.Config{
 		DB:     db,
 		Tenant: tid,
 		IsApprover: func(context.Context, core.ProfileID, core.PrincipalID) (bool, error) {
-			return true, nil
+			return false, nil
 		},
 	})
 	if err != nil {
@@ -361,6 +362,13 @@ func (s *Server) handleListApprovals(r *http.Request) (any, error) {
 func (s *Server) handleDecideApproval(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
 	aid := r.PathValue("approval")
+	p := principalFrom(r)
+	// Admin tokens carry no bound chat principal, so there is no router approver
+	// to check. Only operator-level (unscoped studio) tokens may decide; tenant
+	// tokens are read-only here.
+	if !p.IsUnscopedStudio() {
+		return nil, errStatus(http.StatusForbidden, "only an unscoped studio token may decide approvals")
+	}
 	var body struct {
 		Approve bool `json:"approve"`
 	}
@@ -376,16 +384,23 @@ func (s *Server) handleDecideApproval(r *http.Request) (any, error) {
 		DB:     db,
 		Tenant: tid,
 		IsApprover: func(context.Context, core.ProfileID, core.PrincipalID) (bool, error) {
-			return true, nil
+			return true, nil // the unscoped-studio check above is the authorization
 		},
-		IsOwner: func(context.Context, core.PrincipalID) (bool, error) {
-			return true, nil
-		},
+		// No IsOwner: execution approvals are never decided through the admin API.
 	})
 	if err != nil {
 		return nil, err
 	}
-	p := principalFrom(r)
+	pending, err := h.Get(r.Context(), aid)
+	if errors.Is(err, hitl.ErrNotFound) {
+		return nil, errStatus(http.StatusNotFound, err.Error())
+	}
+	if err != nil {
+		return nil, err
+	}
+	if pending.Request.Execution {
+		return nil, errStatus(http.StatusForbidden, "execution approvals can only be decided by the owner in a direct chat")
+	}
 	app, err := h.Decide(r.Context(), aid, core.PrincipalID("admin:"+p.TokenID), core.OriginDirect, body.Approve)
 	// A decision can commit before a readback error, and an expired approval
 	// can be updated while Decide returns ErrExpired. Wake after either result.

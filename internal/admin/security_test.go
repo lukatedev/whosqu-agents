@@ -314,3 +314,121 @@ func TestLey1581_CompleteErasureAndNoCrossPlatformCollision(t *testing.T) {
 		t.Errorf("Contact 2 inbound file should remain intact: %v", err)
 	}
 }
+
+func seedApproval(t *testing.T, eng *engine.Engine, tid core.TenantID, id, tool string, execution bool) {
+	t.Helper()
+	ctx := t.Context()
+	db, rel, err := eng.Store().Tenant(ctx, tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	now := time.Now().UnixMilli()
+	conv, turn := "conv-"+id, "turn-"+id
+	if _, err := db.ExecContext(ctx, `INSERT INTO conversations (id, channel, account, chat_id, profile_id, principal_id, created_at, last_activity_at)
+		VALUES (?, 'fake', 'main', ?, 'customer', 'p1', ?, ?)`, conv, id, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO turns (id, conversation_id, state, started_at) VALUES (?, ?, 'waiting_approval', ?)`, turn, conv, now); err != nil {
+		t.Fatal(err)
+	}
+	exec := 0
+	if execution {
+		exec = 1
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO approvals (id, turn_id, call_id, profile_id, principal_id, tool, args_json, args_hash, requested_by, expires_at, created_at, execution)
+		VALUES (?, ?, 'call', 'customer', 'p1', ?, '{}', 'h', 'p1', ?, ?, ?)`, id, turn, tool, now+3600_000, now, exec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func approvalState(t *testing.T, eng *engine.Engine, tid core.TenantID, id string) string {
+	t.Helper()
+	db, rel, err := eng.Store().Tenant(t.Context(), tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	var st string
+	if err := db.QueryRowContext(t.Context(), `SELECT state FROM approvals WHERE id = ?`, id).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestAdminApprovals_OnlyUnscopedStudioDecidesAndNobodyDecidesExecution(t *testing.T) {
+	_, eng, srv := setupTwoTenantEngine(t)
+	ctx := t.Context()
+	seedApproval(t, eng, "tenant-a", "ap-plain", "send_file", false)
+	seedApproval(t, eng, "tenant-a", "ap-plain2", "send_file", false)
+	seedApproval(t, eng, "tenant-a", "ap-exec", "custom_shell", true)
+	seedApproval(t, eng, "tenant-b", "ap-foreign", "send_file", false)
+
+	_, clientTok, err := CreateScopedToken(ctx, eng.Store().Engine(), "client-a", RoleClient, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, scopedTok, err := CreateScopedToken(ctx, eng.Store().Engine(), "scoped-a", RoleStudio, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rootTok, err := CreateToken(ctx, eng.Store().Engine(), "root", RoleStudio)
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(tok, method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://localhost"+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w
+	}
+	decide := func(tok, tenant, id string) *httptest.ResponseRecorder {
+		return do(tok, http.MethodPost, "/v1/agents/"+tenant+"/approvals/"+id, `{"approve":true}`)
+	}
+
+	t.Run("client_cannot_decide", func(t *testing.T) {
+		if w := decide(clientTok, "tenant-a", "ap-plain"); w.Code != http.StatusForbidden {
+			t.Fatalf("client decide: %d %s, want 403", w.Code, w.Body.String())
+		}
+		if w := decide(scopedTok, "tenant-a", "ap-plain"); w.Code != http.StatusForbidden {
+			t.Fatalf("scoped studio decide: %d %s, want 403", w.Code, w.Body.String())
+		}
+		if st := approvalState(t, eng, "tenant-a", "ap-plain"); st != "pending" {
+			t.Fatalf("state = %s, want pending", st)
+		}
+	})
+	t.Run("client_cannot_decide_execution", func(t *testing.T) {
+		if w := decide(clientTok, "tenant-a", "ap-exec"); w.Code != http.StatusForbidden {
+			t.Fatalf("client decide exec: %d %s, want 403", w.Code, w.Body.String())
+		}
+	})
+	t.Run("nobody_decides_execution_via_admin", func(t *testing.T) {
+		w := decide(rootTok, "tenant-a", "ap-exec")
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "owner") {
+			t.Fatalf("root decide exec: %d %s, want 403 mentioning owner", w.Code, w.Body.String())
+		}
+		if st := approvalState(t, eng, "tenant-a", "ap-exec"); st != "pending" {
+			t.Fatalf("execution approval state = %s, want pending", st)
+		}
+	})
+	t.Run("unscoped_studio_decides_non_execution", func(t *testing.T) {
+		if w := decide(rootTok, "tenant-a", "ap-plain2"); w.Code != http.StatusOK {
+			t.Fatalf("root decide plain: %d %s, want 200", w.Code, w.Body.String())
+		}
+		if st := approvalState(t, eng, "tenant-a", "ap-plain2"); st != "approved" {
+			t.Fatalf("state = %s, want approved", st)
+		}
+	})
+	t.Run("list_confined_to_tenant", func(t *testing.T) {
+		for _, tok := range []string{clientTok, scopedTok} {
+			w := do(tok, http.MethodGet, "/v1/agents/tenant-a/approvals", "")
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ap-plain") || strings.Contains(w.Body.String(), "ap-foreign") {
+				t.Fatalf("own list: %d %s", w.Code, w.Body.String())
+			}
+			if w := do(tok, http.MethodGet, "/v1/agents/tenant-b/approvals", ""); w.Code != http.StatusNotFound {
+				t.Fatalf("foreign list: %d, want 404", w.Code)
+			}
+		}
+	})
+}

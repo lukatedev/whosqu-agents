@@ -71,7 +71,7 @@ func TestF095RouteIsolation(t *testing.T) {
 		"POST /v1/support-requests/{request}/done":                     "studio-unscoped",
 		"POST /v1/agents/{agent}/cloudapi/templates":                   "studio",
 		"GET /v1/agents/{agent}/cloudapi/templates/{key}":              "studio",
-		"GET /v1/agents/{agent}/approvals":                             "studio",
+		"GET /v1/agents/{agent}/approvals":                             "studio,client",
 		"POST /v1/agents/{agent}/approvals/{approval}":                 "studio",
 		"GET /v1/agents/{agent}/kb":                                    "studio",
 		"POST /v1/agents/{agent}/kb/ingest":                            "studio",

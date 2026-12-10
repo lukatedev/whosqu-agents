@@ -465,7 +465,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /v1/agents/{agent}/cloudapi/templates/{key}", "studio", s.handleTemplateStatus)
 
 	// Approvals
-	s.handle("GET /v1/agents/{agent}/approvals", "studio", s.handleListApprovals)
+	s.handle("GET /v1/agents/{agent}/approvals", "studio,client", s.handleListApprovals)
 	s.handle("POST /v1/agents/{agent}/approvals/{approval}", "studio", s.handleDecideApproval)
 
 	// Knowledge base (AI-assisted upload keeps failed-eval docs as draft)
