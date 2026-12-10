@@ -625,6 +625,8 @@ func (r *runner) call(ctx context.Context, t Turn, c core.ToolCall, tainted bool
 	if res.IsError {
 		state = StateFailed
 	}
+	// Credentials in a tool result never reach the model or the journal; e-mails and phones stay.
+	res.Content = audit.RedactSecrets(res.Content)
 	if len(res.Content) > maxResultBytes {
 		n := maxResultBytes
 		for n > 0 && !utf8.RuneStart(res.Content[n]) {

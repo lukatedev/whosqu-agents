@@ -87,14 +87,14 @@ func TestPolicySpec_AuditRecordsEveryEvaluation(t *testing.T) {
 	if !strings.HasSuffix(log.ev[0].Reason, "args_hash="+hash) {
 		t.Errorf("args_hash is not the hitl canonical hash: %q", log.ev[0].Reason)
 	}
-	// An invalid policy.yaml denies every tool and is audited too; no file means no evaluation.
+	// An invalid policy.yaml denies every tool and is audited too; no file means the default spec.
 	h.Profiles["owner"] = ProfileSpec{Err: "bad"}
 	if v := run(core.ToolDef{Name: "read_file", Effect: core.EffectRead}, `{}`, false); v.Decision != core.Deny || len(log.ev) != 4 ||
 		!strings.HasPrefix(log.ev[3].Reason, policy.ReasonInvalidSpec) {
 		t.Fatalf("invalid spec: %v %d", v, len(log.ev))
 	}
 	h.Profiles["owner"] = ProfileSpec{}
-	if v := run(core.ToolDef{Name: "read_file", Effect: core.EffectRead}, `{}`, false); v.Decision != core.Allow || len(log.ev) != 4 {
-		t.Fatalf("absent spec must be a no-op: %v", v)
+	if v := run(core.ToolDef{Name: "read_file", Effect: core.EffectRead}, `{}`, false); v.Decision != core.Allow || len(log.ev) != 5 {
+		t.Fatalf("absent spec must allow and still audit: %v %d", v, len(log.ev))
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lukatedev/whosqu-agents/internal/policy/shellguard"
 	"github.com/lukatedev/whosqu-agents/internal/tools/safehttp"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
@@ -24,8 +25,9 @@ type Env struct {
 // EffectExternal or EffectWriteSensitive tool is at least DecisionAskHuman. Precedence is
 // deny > ask_human > allow. A nil spec is the permissive default of today's behaviour.
 //
-// TODO(part 2): enforce rule.Exec (argv allowlist, exec.* codes) and rule.Quotas
-// (quota.turn, quota.hour, quota.cost); their schema is parsed and validated already.
+// A rule with exec runs the string argument exec.arg through shellguard.Check and denies with
+// its exec.* code. A core.ToolDef.Execution tool whose rule has no exec section is at least
+// DecisionAskHuman. Evaluate is pure: rule.Quotas is enforced by the caller (it needs state).
 func Evaluate(ctx context.Context, spec *Spec, env Env, ident core.Identity, prof core.Profile, def core.ToolDef, call core.ToolCall, tainted bool) (Decision, string) {
 	if err := ctx.Err(); err != nil {
 		return DecisionDeny, ReasonBadArgs
@@ -59,6 +61,9 @@ func Evaluate(ctx context.Context, spec *Spec, env Env, ident core.Identity, pro
 			return d, r
 		}
 	}
+	if def.Execution && (!ok || rule.Exec == nil) && decision == DecisionAllow {
+		decision, reason = DecisionAskHuman, ReasonExecNoRule
+	}
 	if tainted || ident.EffectiveTrust() == core.TrustUntrusted {
 		if def.Effect.RequiresApprovalWhenTainted() && decision == DecisionAllow {
 			decision, reason = DecisionAskHuman, ReasonTaint
@@ -68,7 +73,7 @@ func Evaluate(ctx context.Context, spec *Spec, env Env, ident core.Identity, pro
 }
 
 func checkArgs(rule ToolRule, env Env, call core.ToolCall) (Decision, string) {
-	if rule.Paths == nil && rule.Egress == nil {
+	if rule.Paths == nil && rule.Egress == nil && rule.Exec == nil {
 		return DecisionAllow, ""
 	}
 	var args map[string]json.RawMessage
@@ -102,6 +107,23 @@ func checkArgs(rule ToolRule, env Env, call core.ToolCall) (Decision, string) {
 					return DecisionDeny, reason
 				}
 			}
+		}
+	}
+	if rule.Exec != nil {
+		var command string
+		raw, present := args[rule.Exec.Arg]
+		if !present || json.Unmarshal(raw, &command) != nil {
+			return DecisionDeny, ReasonBadArgs
+		}
+		rules := make(shellguard.Rules, len(rule.Exec.Allow))
+		for bin, fl := range rule.Exec.Allow {
+			rules[bin] = shellguard.Rule{DenyFlags: fl.DenyFlags}
+		}
+		if _, code, err := shellguard.Check(command, rules); err != nil {
+			if !strings.HasPrefix(code, ReasonExecPrefix) {
+				code = ReasonBadArgs
+			}
+			return DecisionDeny, code
 		}
 	}
 	return DecisionAllow, ""

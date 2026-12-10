@@ -28,6 +28,13 @@ type PolicySpecHook struct {
 	TenantDir string
 	Profiles  map[core.ProfileID]ProfileSpec
 	Audit     audit.Logger
+	// Quotas persists call counts; required when any rule sets max_calls_per_turn or
+	// max_calls_per_hour (missing store denies with quota.unavailable).
+	Quotas *QuotaStore
+	// TurnCost returns the settled spend of a turn in micro-USD. Nil or ok=false means the cost
+	// is unknown: a rule with max_cost_micro_usd_per_turn then denies with quota.cost (fail
+	// closed). The gateway ledger keeps no per-turn cost today, so the engine leaves it nil.
+	TurnCost func(ctx context.Context, turn core.TurnID) (micro int64, ok bool)
 }
 
 var _ ext.Hook = (*PolicySpecHook)(nil)
@@ -47,8 +54,9 @@ func (h *PolicySpecHook) Check(ctx context.Context, ev ext.Event) (ext.Verdict, 
 	if !ok {
 		return deny("policy spec: unknown profile")
 	}
-	if ps.Err == "" && ps.Spec == nil {
-		return ext.Verdict{Decision: core.Allow}, nil // no policy.yaml: nothing to evaluate
+	spec := ps.Spec
+	if ps.Err == "" && spec == nil {
+		spec = policy.DefaultSpec() // no policy.yaml: still evaluated and audited
 	}
 	var (
 		dec    policy.Decision
@@ -58,7 +66,12 @@ func (h *PolicySpecHook) Check(ctx context.Context, ev ext.Event) (ext.Verdict, 
 		dec, reason = policy.DecisionDeny, policy.ReasonInvalidSpec
 	} else {
 		tainted := ev.Tainted || ev.Identity.EffectiveTrust() == core.TrustUntrusted
-		dec, reason = policy.Evaluate(ctx, ps.Spec, policy.Env{TenantDir: h.TenantDir}, ev.Identity, ev.Profile, *ev.ToolDef, *ev.ToolCall, tainted)
+		dec, reason = policy.Evaluate(ctx, spec, policy.Env{TenantDir: h.TenantDir}, ev.Identity, ev.Profile, *ev.ToolDef, *ev.ToolCall, tainted)
+	}
+	if ps.Err == "" && dec != policy.DecisionDeny {
+		if r := h.checkQuotas(ctx, spec, ev); r != "" {
+			dec, reason = policy.DecisionDeny, r
+		}
 	}
 	hash, herr := hitl.ArgsHash(*ev.ToolCall)
 	if herr != nil {
@@ -85,4 +98,34 @@ func (h *PolicySpecHook) Check(ctx context.Context, ev ext.Event) (ext.Verdict, 
 		return deny("policy spec: audit failed")
 	}
 	return ext.Verdict{Decision: cd, Reason: reason}, nil
+}
+
+// checkQuotas enforces rule.Quotas (state lives here so policy.Evaluate stays pure). It returns
+// a quota.* reason to deny, or "" when the call is within limits or the rule sets none.
+func (h *PolicySpecHook) checkQuotas(ctx context.Context, spec *policy.Spec, ev ext.Event) string {
+	rule, ok := spec.RuleFor(ev.ToolDef.Name)
+	if !ok || rule.Quotas == nil {
+		return ""
+	}
+	q := *rule.Quotas
+	if q.MaxCostMicroUSDPerTurn > 0 {
+		if h.TurnCost == nil || ev.Identity.Turn == "" {
+			return policy.ReasonQuotaCost
+		}
+		spent, known := h.TurnCost(ctx, ev.Identity.Turn)
+		if !known || spent >= q.MaxCostMicroUSDPerTurn {
+			return policy.ReasonQuotaCost
+		}
+	}
+	if q.MaxCallsPerTurn == 0 && q.MaxCallsPerHour == 0 {
+		return ""
+	}
+	if ev.Identity.Turn == "" || ev.ToolCall.ID == "" {
+		return policy.ReasonQuotaUnavailable
+	}
+	reason, err := h.Quotas.Admit(ctx, ev.Identity.Profile, ev.ToolDef.Name, ev.Identity.Turn, ev.ToolCall.ID, q)
+	if err != nil {
+		return policy.ReasonQuotaUnavailable
+	}
+	return reason
 }

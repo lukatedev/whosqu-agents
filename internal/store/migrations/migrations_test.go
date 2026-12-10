@@ -204,6 +204,29 @@ func TestMigrations_ApplyFreshSQLiteAndEnforceFKRestrict(t *testing.T) {
 	}
 }
 
+// TestAgentMigration003_PolicyToolCalls proves the quota table counts a (turn, call) once.
+func TestAgentMigration003_PolicyToolCalls(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 3 || files[2].Name != "003_policy_tool_calls.sql" {
+		t.Fatalf("want migration 003, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files)
+	ins := `INSERT INTO policy_tool_calls (profile_id, tool, turn_id, call_id, at_ms) VALUES ('owner', 'web_fetch', 't1', ?, 1)`
+	if _, err := db.Exec(ins, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ins, "c1"); err == nil {
+		t.Fatal("the same (turn, call) was counted twice")
+	}
+	if _, err := db.Exec(`INSERT INTO policy_tool_calls (profile_id, tool, turn_id, call_id) VALUES ('o', 't', 't', 'c')`); err == nil {
+		t.Fatal("at_ms is optional")
+	}
+}
+
 // TestAgentMigration002_ApprovalExecutionBackfillsLegacyRows proves the
 // execution column defaults to 0 and legacy execution tool names are flagged
 // only by the one-time backfill.

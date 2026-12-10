@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/channels"
 	"github.com/lukatedev/whosqu-agents/internal/hitl"
@@ -34,6 +35,7 @@ func (rt *runtime) send(ctx context.Context, id core.Identity, msg core.Outbound
 	if id.Tenant == "" {
 		id.Tenant = rt.tenant
 	}
+	msg = redactOutbound(msg)
 	var prof core.Profile
 	if pc, ok := rt.tCfg.Profiles[id.Profile]; ok {
 		prof = pc.Profile
@@ -56,6 +58,23 @@ func (rt *runtime) send(ctx context.Context, id core.Identity, msg core.Outbound
 	}
 	wake(rt.wakeOut)
 	return nil
+}
+
+// redactOutbound strips credentials (not e-mails or phone numbers) from the text a message
+// carries before hooks see it and before it is enqueued. Ext hooks cannot rewrite content, so
+// this is the single deterministic choke point for every outbound message.
+func redactOutbound(msg core.OutboundMessage) core.OutboundMessage {
+	msg.Text = audit.RedactSecrets(msg.Text)
+	if msg.Poll != nil {
+		poll := *msg.Poll
+		poll.Question = audit.RedactSecrets(poll.Question)
+		poll.Options = slices.Clone(poll.Options)
+		for i, o := range poll.Options {
+			poll.Options[i] = audit.RedactSecrets(o)
+		}
+		msg.Poll = &poll
+	}
+	return msg
 }
 
 // receive validates, routes, rate-limits, checks PreInbound hooks, and stores

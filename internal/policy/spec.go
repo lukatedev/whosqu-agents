@@ -69,8 +69,12 @@ const (
 	ReasonQuotaHour      = "quota.hour"
 	ReasonQuotaCost      = "quota.cost"
 	ReasonTaint          = "taint.requires_hitl"
-	// ReasonExecPrefix prefixes the exec.* codes enforced in part 2.
+	// ReasonExecPrefix prefixes the exec.* codes of internal/policy/shellguard.
 	ReasonExecPrefix = "exec."
+	// ReasonExecNoRule asks a human for a host-execution tool whose rule has no exec section.
+	ReasonExecNoRule = "exec.no_rule"
+	// ReasonQuotaUnavailable fails closed when quota state or turn cost cannot be read.
+	ReasonQuotaUnavailable = "quota.unavailable"
 )
 
 // Spec is agents/<tenant>/profiles/<profile>/policy.yaml. It can only restrict: it is applied to
@@ -104,7 +108,7 @@ type EgressRule struct {
 	AllowPorts []int    `yaml:"allow_ports"`
 }
 
-// ExecRule describes the argv allowlist of a command argument. Enforcement is part 2.
+// ExecRule describes the argv allowlist of a command argument (enforced by shellguard.Check).
 type ExecRule struct {
 	Arg   string              `yaml:"arg"`
 	Allow map[string]ExecFlag `yaml:"allow"`
@@ -115,7 +119,8 @@ type ExecFlag struct {
 	DenyFlags []string `yaml:"deny_flags"`
 }
 
-// QuotaRule caps tool usage. Zero means unlimited. Enforcement is part 2.
+// QuotaRule caps tool usage. Zero means unlimited. Evaluate is pure
+// and ignores quotas; assemble.PolicySpecHook enforces them.
 type QuotaRule struct {
 	MaxCallsPerTurn        int   `yaml:"max_calls_per_turn"`
 	MaxCallsPerHour        int   `yaml:"max_calls_per_hour"`
@@ -264,6 +269,10 @@ func cleanRoot(root string) (string, bool) {
 	}
 	return strings.Join(parts, "/"), true
 }
+
+// DefaultSpec is the spec of a profile without policy.yaml: allow for allowlisted tools,
+// plus the built-in floors of Evaluate (taint HITL, execution tools need a human).
+func DefaultSpec() *Spec { return &Spec{Version: SpecVersion, DefaultDecision: "allow"} }
 
 // DefaultDecisionValue returns the parsed default decision (allow when unset).
 func (s *Spec) DefaultDecisionValue() Decision {
