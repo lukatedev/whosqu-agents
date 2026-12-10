@@ -1001,6 +1001,7 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 		return err
 	}
 	if started {
+		e.rt.publishHandoff(bus.HandoffStarted, id, channel, "", id.Conversation, string(handoff.Escalation))
 		contactInfo := e.contactSummary(ctx, principalID, channel, chatID)
 		alertText := fmt.Sprintf("Escalamiento en %s (%s): %s — %s\n%s", e.rt.tenant, id.Profile, reason, summary, contactInfo)
 		if e.rt.rtCfg.Handoff.Enabled {

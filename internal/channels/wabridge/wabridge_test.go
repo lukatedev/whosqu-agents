@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -325,6 +326,72 @@ func TestInboundAckReconnectAndReporter(t *testing.T) {
 // Sends are split into pieces with durable progress; a failure mid-way resumes
 // without repeating delivered pieces, even in a new channel (restart); files
 // are read through the guard and never reach the bridge as paths.
+type sideRec struct {
+	mu       sync.Mutex
+	echoes   []core.InboundMessage
+	degraded []string
+	audits   []string
+}
+
+func (s *sideRec) Echo(_ context.Context, m core.InboundMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.echoes = append(s.echoes, m)
+	return nil
+}
+func (s *sideRec) Degraded(_ context.Context, ch, acct, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.degraded = append(s.degraded, ch+":"+acct+":"+reason)
+}
+
+func TestEcho_BridgeEchoAndDegradedStateAreReported(t *testing.T) {
+	b := newBridge(t, 0o600)
+	e := newEnv(t, b.path)
+	rec := &sideRec{}
+	e.deps.Observer = rec
+	e.deps.Audit = func(_ context.Context, stage, decision, reason string) {
+		rec.mu.Lock()
+		rec.audits = append(rec.audits, stage+"/"+decision+"/"+reason)
+		rec.mu.Unlock()
+	}
+	c, _ := New(t.Context(), e.cfg, e.deps)
+	stop := runChannel(t, c, func(context.Context, core.InboundMessage) error {
+		t.Error("an echo must not reach the inbound handler")
+		return nil
+	})
+	defer stop()
+	waitFor(t, b.attached)
+	waitSession(t, c)
+	b.push("echo", core.InboundMessage{Account: "main", PlatformID: "e1", ChatID: "573001112233@s.whatsapp.net", Text: "hola"})
+	b.push("state", stateEvent{Account: "main", State: "degraded", Reason: "undecryptable_burst"})
+	b.push("state", stateEvent{Account: "main", State: "degraded", Reason: "undecryptable_burst"})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rec.mu.Lock()
+		n, d := len(rec.echoes), len(rec.degraded)
+		rec.mu.Unlock()
+		if n == 1 && d == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("echoes=%d degraded=%d", n, d)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if m := rec.echoes[0]; m.Channel != Kind || m.Account != "main" || m.PlatformID != "e1" {
+		t.Fatalf("echo=%+v", m)
+	}
+	if rec.degraded[0] != "wa-bridge:main:undecryptable_burst" {
+		t.Fatalf("degraded=%v", rec.degraded)
+	}
+	if len(rec.audits) != 1 || strings.Contains(rec.audits[0], "hola") {
+		t.Fatalf("audits=%v", rec.audits)
+	}
+}
+
 func TestSendResumesAndGuardsAttachments(t *testing.T) {
 	b := newBridge(t, 0o600)
 	e := newEnv(t, b.path)
@@ -475,5 +542,81 @@ func mustExec(t *testing.T, db *sql.DB, q string) {
 	t.Helper()
 	if _, err := db.Exec(q); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEcho_BridgeEventWithoutAccountRejected(t *testing.T) {
+	b := newBridge(t, 0o600)
+	e := newEnv(t, b.path)
+	rec := &sideRec{}
+	e.deps.Observer = rec
+	c, _ := New(t.Context(), e.cfg, e.deps)
+	stop := runChannel(t, c, func(context.Context, core.InboundMessage) error { return nil })
+	defer stop()
+	waitFor(t, b.attached)
+	waitSession(t, c)
+	b.push("echo", core.InboundMessage{PlatformID: "noacct", ChatID: "573001112233@s.whatsapp.net", Text: "x"})
+	b.push("echo", core.InboundMessage{Account: "other", PlatformID: "other", ChatID: "573001112233@s.whatsapp.net", Text: "x"})
+	b.push("state", stateEvent{State: "degraded", Reason: "logged_out"})
+	b.push("echo", core.InboundMessage{Account: "main", PlatformID: "good", ChatID: "573001112233@s.whatsapp.net", Text: "x"})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rec.mu.Lock()
+		n := len(rec.echoes)
+		rec.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the valid echo never arrived")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.echoes) != 1 || rec.echoes[0].PlatformID != "good" || len(rec.degraded) != 0 {
+		t.Fatalf("echoes=%+v degraded=%v", rec.echoes, rec.degraded)
+	}
+}
+
+func TestEcho_BridgeDegradedReasonAllowlisted(t *testing.T) {
+	b := newBridge(t, 0o600)
+	e := newEnv(t, b.path)
+	rec := &sideRec{}
+	e.deps.Observer = rec
+	e.deps.Audit = func(_ context.Context, stage, decision, reason string) {
+		rec.mu.Lock()
+		rec.audits = append(rec.audits, stage+"/"+decision+"/"+reason)
+		rec.mu.Unlock()
+	}
+	c, _ := New(t.Context(), e.cfg, e.deps)
+	stop := runChannel(t, c, func(context.Context, core.InboundMessage) error { return nil })
+	defer stop()
+	waitFor(t, b.attached)
+	waitSession(t, c)
+	b.push("state", stateEvent{Account: "main", State: "degraded", Reason: "573001112233 secret-token"})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rec.mu.Lock()
+		n := len(rec.degraded)
+		rec.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("degraded never reported")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.degraded[0] != "wa-bridge:main:unknown" {
+		t.Fatalf("degraded=%v", rec.degraded)
+	}
+	for _, a := range rec.audits {
+		if strings.Contains(a, "secret") || strings.Contains(a, "5730") {
+			t.Fatalf("audit leaked the reason: %v", rec.audits)
+		}
 	}
 }

@@ -43,6 +43,10 @@ func (rt *runtime) send(ctx context.Context, id core.Identity, msg core.Outbound
 	if err := rt.checkRecipientOptOut(ctx, id, msg); err != nil {
 		return err
 	}
+	msg, err := rt.routeAgentOutbound(ctx, id, msg)
+	if err != nil {
+		return err
+	}
 	verdict := rt.hooks.Run(ctx, ext.Event{
 		Stage:    ext.StagePreOutbound,
 		Identity: id,

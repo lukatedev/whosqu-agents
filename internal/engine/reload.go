@@ -87,6 +87,7 @@ func (e *Engine) buildTenantChannels(ctx context.Context, tid core.TenantID, rtC
 			chats,
 			e.opts.Log.With("tenant", string(tid), "channel", spec.Type),
 		)
+		deps.Observer = tenantObserver{e: e, tenant: tid}
 		optInVersion := ""
 		if rtCfg.Consent.Enabled {
 			optInVersion = rtCfg.Consent.Version

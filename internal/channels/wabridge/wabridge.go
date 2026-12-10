@@ -51,8 +51,24 @@ type Channel struct {
 	retry    channels.Backoff
 	callWait time.Duration
 
+	deps     channels.Deps
+	side     chan sideEvent
+	degraded string // last reported degraded reason; empty when healthy
+
 	mu   sync.Mutex
 	sess *session
+}
+
+// sideEvent is a pushed bridge event that is not an inbound message.
+type sideEvent struct {
+	echo  *core.InboundMessage
+	state *stateEvent
+}
+
+type stateEvent struct {
+	Account string `json:"account"`
+	State   string `json:"state"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 var (
@@ -100,6 +116,7 @@ func New(_ context.Context, cfg ext.ChannelConfig, deps channels.Deps) (*Channel
 	}
 	c := &Channel{tenant: cfg.Tenant, account: cfg.Account, socket: o["socket"], group: o["group_trigger"], accept: o["risk_acceptance"],
 		allow: slices.Clone(deps.Allow), guard: deps.Outbound, callWait: 3 * time.Minute,
+		deps: deps, side: make(chan sideEvent, 64),
 		retry: channels.Backoff{Min: time.Second, Max: 30 * time.Second}}
 	lg := deps.Logger()
 	c.resume = channels.Resumer{Tenant: cfg.Tenant, Progress: deps.Progress, Log: lg}
@@ -181,15 +198,25 @@ func (c *Channel) Run(ctx context.Context, handle ext.Handler) error {
 func (c *Channel) serve(ctx context.Context, handle ext.Handler) error {
 	inbound := make(chan inboundEvent, 64)
 	s, err := dial(ctx, c.socket, func(m message) {
-		if m.Event != "inbound" {
-			return
-		}
-		var e inboundEvent
-		if json.Unmarshal(m.Params, &e) == nil && e.Account == c.account {
-			select {
-			case inbound <- e:
-			default: // full: left unacknowledged, WhatsApp redelivers
-				c.log("wabridge: inbound queue full", "account", c.account)
+		switch m.Event {
+		case "inbound":
+			var e inboundEvent
+			if json.Unmarshal(m.Params, &e) == nil && e.Account == c.account {
+				select {
+				case inbound <- e:
+				default: // full: left unacknowledged, WhatsApp redelivers
+					c.log("wabridge: inbound queue full", "account", c.account)
+				}
+			}
+		case "echo":
+			var msg core.InboundMessage
+			if json.Unmarshal(m.Params, &msg) == nil && msg.Account == c.account {
+				c.queueSide(sideEvent{echo: &msg})
+			}
+		case "state":
+			var st stateEvent
+			if json.Unmarshal(m.Params, &st) == nil && st.Account == c.account {
+				c.queueSide(sideEvent{state: &st})
 			}
 		}
 	}, c.log)
@@ -224,8 +251,52 @@ func (c *Channel) receive(ctx context.Context, s *session, handle ext.Handler, i
 			}
 		case e := <-inbound:
 			c.deliver(ctx, s, handle, e)
+		case e := <-c.side:
+			c.handleSide(ctx, e)
 		}
 	}
+}
+
+func (c *Channel) queueSide(e sideEvent) {
+	select {
+	case c.side <- e:
+	default: // an echo is best effort; a state change is repeated by the bridge
+		c.log("wabridge: event queue full", "account", c.account)
+	}
+}
+
+// handleSide reports an echo or a degraded state to the engine. The echo is
+// never acknowledged: the bridge does not wait for one.
+func (c *Channel) handleSide(ctx context.Context, e sideEvent) {
+	switch {
+	case e.echo != nil:
+		m := *e.echo
+		m.Channel, m.Account = c.Name(), c.account
+		if err := c.deps.ReportEcho(ctx, m); err != nil {
+			c.log("wabridge: the engine did not take an echo", "account", c.account, "error", err)
+		}
+	case e.state != nil:
+		if e.state.State != "degraded" {
+			c.degraded = ""
+			return
+		}
+		reason := degradedReason(e.state.Reason)
+		if reason == c.degraded {
+			return
+		}
+		c.degraded = reason
+		c.deps.ReportDegraded(ctx, c.Name(), c.account, reason)
+	}
+}
+
+// degradedReason limits a bridge-provided reason to the known codes: it reaches
+// the audit log and the event bus, so free text from the socket is never kept.
+func degradedReason(r string) string {
+	switch r {
+	case "undecryptable_burst", "hosted_lid_session", "logged_out", "recovered":
+		return r
+	}
+	return "unknown"
 }
 
 func (c *Channel) retryReset() { c.retry.Reset() }

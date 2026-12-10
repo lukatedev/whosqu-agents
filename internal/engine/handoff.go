@@ -246,8 +246,12 @@ func (rt *runtime) handoffFlow(ctx context.Context, id core.Identity, it bus.Ite
 		}); err != nil {
 			return false, err
 		}
-		if _, err := rt.handoff.Start(ctx, id, conv, handoff.Request, ""); err != nil {
+		started, err := rt.handoff.Start(ctx, id, conv, handoff.Request, "")
+		if err != nil {
 			return false, err
+		}
+		if started {
+			rt.publishHandoff(bus.HandoffStarted, id, msg.Channel, msg.Account, conv, string(handoff.Request))
 		}
 	}
 	// Record the user message as its own completed turn without calling the

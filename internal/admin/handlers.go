@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/audit"
+	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
@@ -483,6 +484,22 @@ func (s *Server) handleConversationMessages(r *http.Request) (any, error) {
 	return map[string]any{"messages": out}, rows.Err()
 }
 
+// handoffRouter is implemented by the engine: where human replies leave in the
+// tenant's WhatsApp topology.
+type handoffRouter interface {
+	HandoffRoute(core.TenantID) handoff.Route
+}
+
+// publishHandoff announces a handoff transition on the engine's event bus when
+// the engine has one. Events carry no content.
+func (s *Server) publishHandoff(kind string, id core.Identity, conv core.ConversationID, reason string) {
+	src, ok := s.opts.Engine.(interface{ Events() *bus.Events })
+	if !ok || src.Events() == nil {
+		return
+	}
+	src.Events().Publish(bus.Event{Kind: kind, Identity: id, Conversation: string(conv), Reason: reason})
+}
+
 func (s *Server) handleListHandoffs(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
 	db, rel, err := s.openTenantDB(r.Context(), tid)
@@ -527,6 +544,9 @@ func (s *Server) handleStartHandoff(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if started {
+		s.publishHandoff(bus.HandoffStarted, id, convID, "admin")
+	}
 	return map[string]bool{"started": started}, nil
 }
 
@@ -553,12 +573,16 @@ func (s *Server) handleReplyHandoff(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if re, ok := s.opts.Engine.(handoffRouter); ok {
+		hd.SetRoute(re.HandoffRoute(tid))
+	}
 	p := principalFrom(r)
 	id := core.Identity{Tenant: tid, Profile: "admin", ProfileKind: core.ProfileOwner, Principal: core.PrincipalID("admin:" + p.TokenID), Trust: core.TrustOwner, Origin: core.OriginAdmin}
 	if err := hd.Reply(r.Context(), id, convID, body.Text, body.Key, "admin reply"); err != nil {
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
 	s.opts.Engine.NotifyTenantWork(tid)
+	s.publishHandoff(bus.HandoffMessage, id, convID, "")
 	return map[string]bool{"sent": true}, nil
 }
 
@@ -583,6 +607,7 @@ func (s *Server) handleReleaseHandoff(r *http.Request) (any, error) {
 	if err := hd.Release(r.Context(), id, convID, "admin release"); err != nil {
 		return nil, err
 	}
+	s.publishHandoff(bus.HandoffReleased, id, convID, "admin")
 	return map[string]bool{"released": true}, nil
 }
 

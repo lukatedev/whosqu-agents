@@ -22,6 +22,7 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/audit"
+	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/handoff"
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
@@ -191,6 +192,7 @@ type Engine struct {
 	recovery    sync.WaitGroup
 	subjects    *assemble.SubjectRegistry
 	handleKey   []byte
+	events      bus.Events
 
 	lifecycle sync.Mutex
 	mapsMu    sync.RWMutex
@@ -349,6 +351,10 @@ func (e *Engine) tenantOutboundDirs(tid core.TenantID) ([]string, []core.Profile
 
 // Store returns the underlying store.LRU.
 func (e *Engine) Store() *store.LRU { return e.store }
+
+// Events is the in-process publisher of channel, echo and handoff events
+// (internal/bus). Events carry identifiers and short codes, never content.
+func (e *Engine) Events() *bus.Events { return &e.events }
 
 // Home returns the engine's config.Home.
 func (e *Engine) Home() config.Home { return e.opts.Home }

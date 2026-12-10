@@ -46,7 +46,10 @@ type Deps struct {
 	// Allow lists the chats the operator lets the agent write to before they
 	// wrote first. Reply-only adapters treat only these as exceptions.
 	Allow []string
-	Log   *slog.Logger
+	// Observer receives echoes and degraded-state reports from in-tree
+	// adapters; nil drops them.
+	Observer Observer
+	Log      *slog.Logger
 }
 
 // NewFactory builds an ext.ChannelFactory of the given kind from a constructor

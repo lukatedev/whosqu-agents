@@ -231,6 +231,7 @@ type RuntimeConfig struct {
 	Subagent       subagent.Limits                 `yaml:"subagent,omitempty" json:"subagent,omitempty"`
 	SearXNGURL     string                          `yaml:"searxng_url,omitempty" json:"searxng_url,omitempty"`
 	SearchFallback *bool                           `yaml:"search_fallback,omitempty" json:"search_fallback,omitempty"`
+	WhatsApp       *WhatsAppSpec                   `yaml:"whatsapp,omitempty" json:"whatsapp,omitempty"`
 }
 
 // LoadRuntime reads and strictly validates agents/<id>/runtime.yaml through the
@@ -381,6 +382,9 @@ func (c *RuntimeConfig) Validate() error {
 	}
 	if c.Alerts != nil && len(c.Alerts.Destinations) == 0 {
 		c.Alerts = nil
+	}
+	if err := c.validateWhatsApp(); err != nil {
+		return err
 	}
 	return nil
 }

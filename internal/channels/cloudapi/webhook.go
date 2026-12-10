@@ -107,13 +107,28 @@ func (c *Channel) handleEvent(w http.ResponseWriter, r *http.Request) {
 	defer cancelDeliver()
 	for _, entry := range payload.Entry {
 		for _, change := range entry.Changes {
-			if change.Field != "messages" {
+			if change.Field != "messages" && change.Field != fieldMessageEchoes {
 				continue
 			}
 			val := change.Value
 			// A payload without a phone_number_id, or for another number, is never ours (A12).
 			if val.Metadata.PhoneNumberID == "" || val.Metadata.PhoneNumberID != c.phoneNumberID {
 				c.noteUnknownPhone(val.Metadata.PhoneNumberID)
+				continue
+			}
+			if change.Field == fieldMessageEchoes {
+				for _, e := range val.MessageEchoes {
+					echo, ok := c.toEcho(e, val.Metadata.DisplayPhoneNumber)
+					if !ok {
+						c.log.Warn("cloudapi: echo skipped: it has no id or recipient, or is not from the business number", "account", c.account)
+						continue
+					}
+					if err := c.deps.ReportEcho(deliverCtx, echo); err != nil {
+						c.log.Warn("cloudapi: echo not taken by the engine; Meta will redeliver", "account", c.account, "message_id", echo.PlatformID, "error", err)
+						http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+						return
+					}
+				}
 				continue
 			}
 			for _, status := range val.Statuses {
@@ -264,6 +279,51 @@ func (c *Channel) toInbound(m webhookMessage, contacts map[string]webhookContact
 	}, allIDs, bsuids
 }
 
+// fieldMessageEchoes is the webhook field Meta uses for messages the business
+// typed in the WhatsApp Business app (Coexistence).
+const fieldMessageEchoes = "smb_message_echoes"
+
+// toEcho maps a message_echoes entry: the chat is the customer (to), the sender
+// is the business number (from).
+func (c *Channel) toEcho(m webhookMessage, business string) (core.InboundMessage, bool) {
+	if m.ID == "" || m.To == "" {
+		return core.InboundMessage{}, false
+	}
+	// An echo is by definition sent from the business number: when that number
+	// is known and the sender differs, it is not ours.
+	if b, f := phoneDigits(business), phoneDigits(m.From); b != "" && f != "" && b != f {
+		return core.InboundMessage{}, false
+	}
+	var sentAt time.Time
+	if sec, err := strconv.ParseInt(m.Timestamp, 10, 64); err == nil && sec > 0 {
+		sentAt = time.Unix(sec, 0).UTC()
+	}
+	if sentAt.IsZero() || sentAt.After(c.now().Add(clockSkew)) {
+		sentAt = c.now()
+	}
+	text, atts := extractContent(m)
+	return core.InboundMessage{
+		PlatformID:  m.ID,
+		Channel:     c.Name(),
+		Account:     c.account,
+		ChatID:      m.To,
+		SenderID:    m.From,
+		Text:        text,
+		Attachments: atts,
+		SentAt:      sentAt,
+	}, true
+}
+
+func phoneDigits(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func extractContent(m webhookMessage) (string, []core.Attachment) {
 	switch m.Type {
 	case "text":
@@ -308,11 +368,14 @@ type webhookPayload struct {
 			Field string `json:"field"`
 			Value struct {
 				Metadata struct {
-					PhoneNumberID string `json:"phone_number_id"`
+					PhoneNumberID      string `json:"phone_number_id"`
+					DisplayPhoneNumber string `json:"display_phone_number"`
 				} `json:"metadata"`
 				Contacts []webhookContact `json:"contacts"`
 				Messages []webhookMessage `json:"messages"`
 				Statuses []webhookStatus  `json:"statuses"`
+				// MessageEchoes is set for the smb_message_echoes field.
+				MessageEchoes []webhookMessage `json:"message_echoes"`
 			} `json:"value"`
 		} `json:"changes"`
 	} `json:"entry"`
@@ -343,6 +406,7 @@ type webhookContact struct {
 type webhookMessage struct {
 	From       string `json:"from"`
 	FromUserID string `json:"from_user_id"`
+	To         string `json:"to"`
 	ID         string `json:"id"`
 	Timestamp  string `json:"timestamp"`
 	Type       string `json:"type"`

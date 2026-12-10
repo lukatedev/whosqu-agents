@@ -52,13 +52,27 @@ type Handoff struct {
 	Received     int                 `json:"received"`
 }
 
+// Querier is the read access a Route gets inside the reply transaction.
+type Querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// Route rewrites where a human reply leaves, for example to the takeover
+// channel of a hybrid WhatsApp topology. It runs inside the reply transaction
+// after the opt-out checks. Returning an error refuses the reply.
+type Route func(ctx context.Context, q Querier, msg core.OutboundMessage, principal core.PrincipalID) (core.OutboundMessage, error)
+
 // DB is the handoff state of one tenant.
 type DB struct {
 	db     *sql.DB
 	tenant core.TenantID
 	audit  audit.Logger
 	now    func() time.Time
+	route  Route
 }
+
+// SetRoute installs the reply route; nil keeps replies on the conversation's channel.
+func (d *DB) SetRoute(r Route) { d.route = r }
 
 // New returns the handoffs store of tenant over db using a mandatory audit logger.
 func New(db *sql.DB, tenant core.TenantID, logger audit.Logger) (*DB, error) {
@@ -219,15 +233,14 @@ func (d *DB) Reply(ctx context.Context, by core.Identity, conv core.Conversation
 		return ErrOptedOut
 	}
 
-	now := d.now().UnixMilli()
-	var turn string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM turns WHERE conversation_id = ? AND error = ? AND started_at >= ?
-		ORDER BY started_at DESC, rowid DESC LIMIT 1`, string(conv), TurnNote, started).Scan(&turn)
-	if errors.Is(err, sql.ErrNoRows) {
-		turn = rand.Text()
-		_, err = tx.ExecContext(ctx, `INSERT INTO turns (id, conversation_id, state, error, started_at, finished_at)
-			VALUES (?, ?, 'done', ?, ?, ?)`, turn, string(conv), TurnNote, now, now)
+	if d.route != nil {
+		if msg, err = d.route(ctx, tx, msg, core.PrincipalID(principalID)); err != nil {
+			return fmt.Errorf("handoff: reply: %w", err)
+		}
 	}
+
+	now := d.now().UnixMilli()
+	turn, err := handoffTurn(ctx, tx, conv, started, now)
 	if err != nil {
 		return fmt.Errorf("handoff: reply: %w", err)
 	}
@@ -262,6 +275,64 @@ func (d *DB) Reply(ctx context.Context, by core.Identity, conv core.Conversation
 		slog.Error("handoff: reply queued but audit record failed", "conversation", string(conv))
 	}
 	return nil
+}
+
+// handoffTurn returns the turn that holds the human messages of the current
+// handoff, creating it on first use.
+func handoffTurn(ctx context.Context, tx *sql.Tx, conv core.ConversationID, started, now int64) (string, error) {
+	var turn string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM turns WHERE conversation_id = ? AND error = ? AND started_at >= ?
+		ORDER BY started_at DESC, rowid DESC LIMIT 1`, string(conv), TurnNote, started).Scan(&turn)
+	if errors.Is(err, sql.ErrNoRows) {
+		turn = rand.Text()
+		_, err = tx.ExecContext(ctx, `INSERT INTO turns (id, conversation_id, state, error, started_at, finished_at)
+			VALUES (?, ?, 'done', ?, ?, ?)`, turn, string(conv), TurnNote, now, now)
+	}
+	return turn, err
+}
+
+// RecordHumanMessage writes a message a person typed outside the engine (an
+// echo from the business phone) into the transcript as a human-operator
+// message, without sending anything. key makes it idempotent (the platform
+// message id). It reports false when the conversation has no active handoff or
+// the message was already recorded.
+func (d *DB) RecordHumanMessage(ctx context.Context, conv core.ConversationID, key, text string) (bool, error) {
+	if key == "" || text == "" {
+		return false, errors.New("handoff: key and text are required")
+	}
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("handoff: record: %w", err)
+	}
+	defer tx.Rollback()
+	var started int64
+	err = tx.QueryRowContext(ctx, "SELECT started_at FROM handoffs WHERE conversation_id = ?", string(conv)).Scan(&started)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("handoff: record: %w", err)
+	}
+	now := d.now().UnixMilli()
+	turn, err := handoffTurn(ctx, tx, conv, started, now)
+	if err != nil {
+		return false, fmt.Errorf("handoff: record: %w", err)
+	}
+	answer := core.Message{Role: core.RoleAssistant, Parts: []core.Part{{Text: text, Trust: core.TrustOwner}}}
+	parts, err := json.Marshal(answer.Parts)
+	if err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO messages (id, conversation_id, turn_id, role, parts_json, tokens, created_at)
+		VALUES (?, ?, ?, 'assistant', ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+		"echo:"+string(conv)+":"+key, string(conv), turn, string(parts), contextmgr.EstimateTokens(answer), now)
+	if err != nil {
+		return false, fmt.Errorf("handoff: record: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // Release returns the conversation to the bot.
