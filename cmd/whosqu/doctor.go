@@ -244,6 +244,11 @@ func RunDoctor(ctx context.Context, home config.Home, security bool) DoctorRepor
 			rep.add("fail", "config", "tenant %s agent.yaml invalid: %v", tid, aerr)
 			continue
 		}
+		for _, p := range ag.Profiles {
+			if _, perr := home.LoadPolicy(tid, p.ID); perr != nil {
+				rep.add("fail", "policy", "tenant %s profile %s policy.yaml invalid (profile denies all tools): %v", tid, p.ID, perr)
+			}
+		}
 		// Plan check (mandatory in security mode!).
 		if strings.TrimSpace(ag.Tenant.Plan) == "" {
 			lvl := "warn"

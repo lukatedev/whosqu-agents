@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lukatedev/whosqu-agents/internal/policy"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
@@ -21,6 +22,11 @@ import (
 type ProfileConfig struct {
 	Profile      core.Profile
 	Instructions Instructions
+	// Policy is the validated profiles/<p>/policy.yaml, nil when the file is absent or invalid.
+	Policy *policy.Spec
+	// PolicyErr is set when policy.yaml exists but is invalid. The profile must then deny every
+	// tool (fail closed); the error is also joined into the Reload error.
+	PolicyErr string
 }
 
 // TenantConfig is the validated configuration of one tenant.
@@ -124,6 +130,13 @@ func (l *Loader) Reload(ctx context.Context) (*Snapshot, error) {
 			continue
 		}
 		tc, err := l.loadTenant(id)
+		if err == nil {
+			for _, pid := range sortedProfileIDs(tc) {
+				if msg := tc.Profiles[pid].PolicyErr; msg != "" {
+					errs = append(errs, fmt.Errorf("tenant %s: profile %s: %s (profile denies all tools)", id, pid, msg))
+				}
+			}
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tenant %s: %w", id, err))
 			if prev, ok := old.Tenants[id]; ok {
@@ -151,9 +164,23 @@ func (l *Loader) loadTenant(id core.TenantID) (TenantConfig, error) {
 		if err != nil {
 			return TenantConfig{}, fmt.Errorf("profile %s: %w", p.ID, err)
 		}
-		tc.Profiles[p.ID] = ProfileConfig{Profile: p, Instructions: in}
+		pc := ProfileConfig{Profile: p, Instructions: in}
+		pc.Policy, err = l.home.LoadPolicy(id, p.ID)
+		if err != nil {
+			pc.Policy, pc.PolicyErr = nil, err.Error()
+		}
+		tc.Profiles[p.ID] = pc
 	}
 	return tc, nil
+}
+
+func sortedProfileIDs(tc TenantConfig) []core.ProfileID {
+	ids := make([]core.ProfileID, 0, len(tc.Profiles))
+	for id := range tc.Profiles {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // Watch registers the SIGHUP handler synchronously and then reloads in a goroutine until

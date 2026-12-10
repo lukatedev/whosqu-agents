@@ -183,7 +183,12 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		return nil, fmt.Errorf("engine: policy %s: %w", tid, err)
 	}
 	hookList := make([]ext.Hook, 0, 2+len(e.opts.Hooks))
-	hookList = append(hookList, pol, &assemble.PublicToolEffectHook{})
+	specProfiles := make(map[core.ProfileID]assemble.ProfileSpec, len(tCfg.Profiles))
+	for pid, pc := range tCfg.Profiles {
+		specProfiles[pid] = assemble.ProfileSpec{Spec: pc.Policy, Err: pc.PolicyErr}
+	}
+	hookList = append(hookList, pol, &assemble.PublicToolEffectHook{},
+		&assemble.PolicySpecHook{Tenant: tid, TenantDir: dir, Profiles: specProfiles, Audit: auditLog})
 	hookList = append(hookList, e.opts.Hooks...)
 	hookChain := hooks.NewChain(hooks.DefaultTimeout, hookList...)
 

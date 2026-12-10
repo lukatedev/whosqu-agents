@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lukatedev/whosqu-agents/internal/policy"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
@@ -242,6 +243,26 @@ func (h Home) readGlobal(rel string) ([]byte, error) {
 	}
 	defer root.Close()
 	return readInRoot(root, clean)
+}
+
+// LoadPolicy reads and validates profiles/<profile>/policy.yaml through the tenant root. An
+// absent file returns (nil, nil): the defaults of today's behaviour. Any other failure is an
+// error and the caller must treat the profile as deny-all.
+func (h Home) LoadPolicy(t core.TenantID, p core.ProfileID) (*policy.Spec, error) {
+	if _, err := h.ProfileDir(t, p); err != nil {
+		return nil, err
+	}
+	b, err := h.ReadTenantFile(t, filepath.Join("profiles", string(p), "policy.yaml"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckText(string(b)); err != nil {
+		return nil, fmt.Errorf("policy.yaml: %w", err)
+	}
+	return policy.ParseSpec(b)
 }
 
 // Instructions are the operator files that open the system prompt, in order.
