@@ -106,12 +106,15 @@ func TestShellGuard_AllowsPlainAllowlistedCommand(t *testing.T) {
 
 func TestShellGuard_BwrapArgvHardened(t *testing.T) {
 	work := t.TempDir()
-	for _, allowNet := range []bool{false, true} {
+	if argv, err := BwrapArgv([]string{"ls"}, work, true); argv != nil || err == nil {
+		t.Fatalf("allowNet must fail closed, got %q, %v", argv, err)
+	}
+	for _, allowNet := range []bool{false} {
 		argv, err := BwrapArgv([]string{"ls", "-l"}, work, allowNet)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if argv[0] != "/usr/bin/bwrap" || slices.Contains(argv, "--share-net") != allowNet {
+		if argv[0] != "/usr/bin/bwrap" || slices.Contains(argv, "--share-net") {
 			t.Fatalf("unexpected launcher or network settings: %q", argv)
 		}
 		joined := "\x00" + strings.Join(argv, "\x00") + "\x00"

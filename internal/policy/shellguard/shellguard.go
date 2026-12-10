@@ -28,7 +28,7 @@ var alwaysDeny = strings.Fields(
 )
 
 var builtInDenyFlags = map[string][]string{
-	"find":  {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"},
+	"find":  {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fprint0", "-fls"},
 	"tar":   {"--to-command", "--checkpoint-action", "--use-compress-program", "-I", "--info-script", "--new-volume-script", "-F"},
 	"git":   {"-c", "--config-env", "--upload-pack", "--receive-pack", "--exec", "--exec-path", "-C"},
 	"rsync": {"-e", "--rsh", "--rsync-path"},
@@ -71,14 +71,64 @@ func Check(command string, rules Rules) (argv []string, code string, err error) 
 	if !allowed || !bareName(name) || slices.Contains(alwaysDeny, name) {
 		return nil, "exec.argv0", errors.New("executable is not allowed")
 	}
-	for _, arg := range argv[1:] {
+	denied := append(slices.Clone(builtInDenyFlags[name]), rule.DenyFlags...)
+	if name == "tar" && len(argv) > 1 && !strings.HasPrefix(argv[1], "-") {
+		// Old-style bundle without a dash: tar cIf PROG a.tar f.
+		if matchesFlag("-"+argv[1], "-"+argv[1], denied) {
+			return nil, "exec.flag", errors.New("argument is not allowed")
+		}
+	}
+	for i, arg := range argv[1:] {
 		flag, _, _ := strings.Cut(arg, "=")
-		if matchesFlag(arg, flag, builtInDenyFlags[name]) || matchesFlag(arg, flag, rule.DenyFlags) ||
-			(name == "git" && (strings.EqualFold(flag, "core.sshCommand") || strings.EqualFold(flag, "core.pager"))) {
+		if matchesFlag(arg, flag, denied) || abbreviatesLongFlag(flag, denied) ||
+			(name == "git" && gitCodeExec(arg, argv[1:], i)) {
 			return nil, "exec.flag", errors.New("argument is not allowed")
 		}
 	}
 	return argv, "", nil
+}
+
+// abbreviatesLongFlag reports a GNU getopt_long style unique-prefix spelling of a denied long flag.
+func abbreviatesLongFlag(flag string, denied []string) bool {
+	if len(flag) < 3 || !strings.HasPrefix(flag, "--") {
+		return false
+	}
+	for _, deny := range denied {
+		if strings.HasPrefix(deny, "--") && strings.HasPrefix(deny, flag) {
+			return true
+		}
+	}
+	return false
+}
+
+var gitConfigKeys = []string{
+	"core.sshcommand", "core.pager", "core.fsmonitor", "core.editor", "core.hookspath", "core.askpass",
+	"core.gitproxy", "alias.", "diff.external", "filter.", "credential.helper", "protocol.ext",
+	"uploadpack.", "receivepack.", "sequence.editor", "gpg.program",
+}
+
+// gitCodeExec reports git arguments that can run programs: config-writing or hook-running
+// subcommands and config keys that name a command.
+func gitCodeExec(arg string, args []string, i int) bool {
+	lower := strings.ToLower(arg)
+	for _, key := range gitConfigKeys {
+		if strings.Contains(lower, key) {
+			return true
+		}
+	}
+	if lower == "foreach" {
+		return true
+	}
+	if lower == "config" || lower == "submodule" {
+		// Global options are denied, so the first non-option argument is the subcommand.
+		for _, prev := range args[:i] {
+			if !strings.HasPrefix(prev, "-") {
+				return false
+			}
+		}
+		return lower == "config"
+	}
+	return false
 }
 
 func bareName(name string) bool {

@@ -82,6 +82,9 @@ func checkArgs(rule ToolRule, env Env, call core.ToolCall) (Decision, string) {
 			return DecisionDeny, ReasonBadArgs
 		}
 	}
+	if keyCaseVariant(args, rule) {
+		return DecisionDeny, ReasonBadArgs
+	}
 	if rule.Paths != nil {
 		for _, name := range rule.Paths.Args {
 			vals, err := stringArgs(args, name)
@@ -129,12 +132,39 @@ func checkArgs(rule ToolRule, env Env, call core.ToolCall) (Decision, string) {
 	return DecisionAllow, ""
 }
 
+// keyCaseVariant reports a top-level key that equals a governed argument name only under case
+// folding: Go's JSON decoding in tools is case-insensitive, so such a key would reach the tool
+// while this policy looked at the exact key and saw nothing.
+func keyCaseVariant(args map[string]json.RawMessage, rule ToolRule) bool {
+	var names []string
+	if rule.Paths != nil {
+		names = append(names, rule.Paths.Args...)
+	}
+	if rule.Egress != nil {
+		names = append(names, rule.Egress.Args...)
+	}
+	if rule.Exec != nil {
+		names = append(names, rule.Exec.Arg)
+	}
+	for key := range args {
+		for _, name := range names {
+			if key != name && strings.EqualFold(key, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // stringArgs returns the string (or array of strings) value of an argument; an absent argument
 // yields nothing, any other type is an error.
 func stringArgs(args map[string]json.RawMessage, name string) ([]string, error) {
 	raw, ok := args[name]
 	if !ok {
 		return nil, nil
+	}
+	if string(raw) == "null" {
+		return nil, errors.New("argument is null")
 	}
 	var one string
 	if err := json.Unmarshal(raw, &one); err == nil {

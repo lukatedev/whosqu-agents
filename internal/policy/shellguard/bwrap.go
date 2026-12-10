@@ -7,6 +7,10 @@ import (
 	"strings"
 )
 
+// BwrapArgv builds a Bubblewrap invocation with all namespaces unshared, including the network.
+// allowNet fails closed: --share-net would join the host network namespace and reach loopback
+// services such as the admin API, so network egress waits for an egress proxy (not in v0.0.2).
+//
 // BwrapArgv builds a Bubblewrap invocation for argv validated by Check.
 // The caller must keep workDir and its parents stable until Bubblewrap mounts it.
 func BwrapArgv(argv []string, workDir string, allowNet bool) ([]string, error) {
@@ -18,6 +22,9 @@ func BwrapArgv(argv []string, workDir string, allowNet bool) ([]string, error) {
 			return nil, errors.New("sandbox argument contains a NUL byte")
 		}
 	}
+	if allowNet {
+		return nil, errors.New("exec network egress needs the egress proxy; not supported in v0.0.2")
+	}
 	if err := validateWorkDir(workDir); err != nil {
 		return nil, err
 	}
@@ -25,9 +32,6 @@ func BwrapArgv(argv []string, workDir string, allowNet bool) ([]string, error) {
 	// sandbox.Command binds caller paths at their original locations and
 	// fixes the working directory at /tmp. This launcher maps workDir to /work.
 	args := []string{"/usr/bin/bwrap", "--unshare-all"}
-	if allowNet {
-		args = append(args, "--share-net")
-	}
 	args = append(args, "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
 		"--setenv", "PATH", "/usr/bin:/bin", "--ro-bind", "/usr", "/usr")
 	for _, path := range []string{"/bin", "/lib", "/lib64", "/etc/ld.so.cache"} {
