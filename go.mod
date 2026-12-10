@@ -15,6 +15,7 @@ require (
 	golang.org/x/time v0.16.0
 	modernc.org/libc v1.80.1
 	modernc.org/sqlite v1.63.0
+	mvdan.cc/sh/v3 v3.15.0
 )
 
 require (

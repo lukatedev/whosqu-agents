@@ -21,6 +21,7 @@ Verified against the module cache with Go 1.27.4, `CGO_ENABLED=0`, linux/amd64 a
 | `go.yaml.in/yaml/v3` | v3.0.6 | MIT and Apache-2.0 | Configuration and YAML templates |
 | `golang.org/x/net` | v0.62.0 (raised by minimum version selection) | BSD-3-Clause | HTML tokenizer and charset detection for `web_fetch` |
 | `golang.org/x/sys` | v0.50.0 (already required indirectly; now imported directly) | BSD-3-Clause | `unix.Openat` with `O_NOFOLLOW` for the knowledge-base directory walk in `internal/rag` |
+| `mvdan.cc/sh/v3` | v3.15.0 | BSD-3-Clause | AST shell parsing for PolicySpec exec rules |
 
 Other linked indirect modules carry Apache-2.0, MIT, BSD or ISC-style licences (checked from each LICENSE file).
 
