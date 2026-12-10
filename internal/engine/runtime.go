@@ -182,13 +182,18 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("engine: policy %s: %w", tid, err)
 	}
+	turnSpend := budget.NewTurnSpend()
 	hookList := make([]ext.Hook, 0, 2+len(e.opts.Hooks))
 	specProfiles := make(map[core.ProfileID]assemble.ProfileSpec, len(tCfg.Profiles))
 	for pid, pc := range tCfg.Profiles {
 		specProfiles[pid] = assemble.ProfileSpec{Spec: pc.Policy, Err: pc.PolicyErr}
 	}
 	hookList = append(hookList, pol, &assemble.PublicToolEffectHook{},
-		&assemble.PolicySpecHook{Tenant: tid, TenantDir: dir, Profiles: specProfiles, Audit: auditLog})
+		&assemble.PolicySpecHook{Tenant: tid, TenantDir: dir, Profiles: specProfiles, Audit: auditLog,
+			Quotas: &assemble.QuotaStore{DB: db},
+			TurnCost: func(_ context.Context, turn core.TurnID) (int64, bool) {
+				return turnSpend.Get(tid, turn)
+			}})
 	hookList = append(hookList, e.opts.Hooks...)
 	hookChain := hooks.NewChain(hooks.DefaultTimeout, hookList...)
 
@@ -247,6 +252,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 			Fair:                   e.fair,
 			Logger:                 e.opts.Log.With("tenant", string(tid)),
 			AllowLoopbackEndpoints: e.opts.AllowLoopbackProviders,
+			TurnSpend:              turnSpend,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("engine: gateway %s: %w", tid, err)

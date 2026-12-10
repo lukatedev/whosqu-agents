@@ -41,6 +41,9 @@ type Config struct {
 	// AllowLoopbackEndpoints lets built-in providers dial loopback addresses
 	// (for example a local Ollama). By default every dial is SSRF-guarded.
 	AllowLoopbackEndpoints bool
+	// TurnSpend, when set, receives the settled cost of every model call that carries a turn,
+	// so policy quotas can read per-turn spend.
+	TurnSpend *budget.TurnSpend
 }
 
 type profileKey struct {
@@ -63,13 +66,14 @@ type Service struct {
 	client         *http.Client
 	mu             sync.Mutex
 	groundingUntil map[profileKey]time.Time
+	turnSpend      *budget.TurnSpend
 }
 
 func New(cfg Config) (*Service, error) {
 	s := &Service{tenants: make(map[core.TenantID]TenantConfig), profiles: make(map[profileKey]core.Profile),
 		providers: make(map[core.TenantID]map[string]ProviderSpec), prices: maps.Clone(cfg.Prices), local: maps.Clone(cfg.LocalEmbedders),
 		secrets: cfg.Secrets, factories: make(map[string]ext.ProviderFactory), hooks: make(map[ext.HookStage][]ext.Hook),
-		fair: cfg.Fair, cooldown: cfg.GroundingCooldown, groundingUntil: make(map[profileKey]time.Time),
+		turnSpend: cfg.TurnSpend, fair: cfg.Fair, cooldown: cfg.GroundingCooldown, groundingUntil: make(map[profileKey]time.Time),
 		log: cfg.Logger, client: &http.Client{Transport: httpx.Transport(cfg.AllowLoopbackEndpoints)}}
 	if s.log == nil {
 		s.log = slog.Default()
@@ -351,6 +355,11 @@ func (s *Service) account(ctx context.Context, id core.Identity, r *budget.Reser
 	searches int, callErr error) (released bool, err error) {
 	released, err = finish(ctx, r, usage, price, searches, callErr)
 	if err == nil {
+		if !released && s.turnSpend != nil && id.Turn != "" && (usage != (core.Usage{}) || searches > 0) {
+			if cost, cerr := price.cost(usage, searches); cerr == nil {
+				s.turnSpend.Add(id.Tenant, id.Turn, cost)
+			}
+		}
 		return released, nil
 	}
 	s.log.Error("budget settlement failed", "tenant", string(id.Tenant), "profile", string(id.Profile),

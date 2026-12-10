@@ -231,6 +231,23 @@ func TestAdminPolicy_SimulateHasNoSideEffects(t *testing.T) {
 	}
 }
 
+func TestAdminPolicy_SimulateReportsToolKnown(t *testing.T) {
+	e := newPolicyEnv(t)
+	e.srv.opts.ToolDef = func(_ core.TenantID, name string) (core.ToolDef, bool) {
+		if name == "ask_user" {
+			return core.ToolDef{Name: name, Effect: core.EffectWriteSensitive, MinTrust: core.TrustUntrusted}, true
+		}
+		return core.ToolDef{}, false
+	}
+	const url = "/v1/agents/tenant-a/profiles/customer/policy/simulate"
+	if w := e.do(e.root, http.MethodPost, url, `{"tool":"ask_user"}`); !strings.Contains(w.Body.String(), `"tool_known":true`) {
+		t.Fatalf("builtin: %s", w.Body.String())
+	}
+	if w := e.do(e.root, http.MethodPost, url, `{"tool":"nope"}`); !strings.Contains(w.Body.String(), `"tool_known":false`) {
+		t.Fatalf("unknown: %s", w.Body.String())
+	}
+}
+
 func TestAdminPolicy_NoCrossTenantOracle(t *testing.T) {
 	e := newPolicyEnv(t)
 	if w := e.do(e.root, http.MethodPut, "/v1/agents/tenant-b/profiles/customer/policy", validPolicy); w.Code != http.StatusOK {

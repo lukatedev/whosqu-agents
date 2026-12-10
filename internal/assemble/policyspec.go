@@ -33,7 +33,7 @@ type PolicySpecHook struct {
 	Quotas *QuotaStore
 	// TurnCost returns the settled spend of a turn in micro-USD. Nil or ok=false means the cost
 	// is unknown: a rule with max_cost_micro_usd_per_turn then denies with quota.cost (fail
-	// closed). The gateway ledger keeps no per-turn cost today, so the engine leaves it nil.
+	// closed). The engine reads the in-memory budget.TurnSpend fed by the gateway on settlement.
 	TurnCost func(ctx context.Context, turn core.TurnID) (micro int64, ok bool)
 }
 

@@ -31,6 +31,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/internal/session"
 	"github.com/lukatedev/whosqu-agents/internal/store"
+	"github.com/lukatedev/whosqu-agents/internal/tools"
 	"github.com/lukatedev/whosqu-agents/internal/tools/builtin"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
@@ -406,6 +407,26 @@ func (e *Engine) redact(err error) string {
 		return ""
 	}
 	return e.Redact(err.Error())
+}
+
+// ToolDef resolves a tool definition (builtin, MCP, extension) from the tenant's already-loaded
+// registry. It never activates a runtime: for an idle or unknown tenant it returns the zero
+// ToolDef and false, which policy simulation treats as fail closed.
+func (e *Engine) ToolDef(id core.TenantID, name string) (core.ToolDef, bool) {
+	s := e.agent(id)
+	if s == nil {
+		return core.ToolDef{}, false
+	}
+	s.mu.Lock()
+	var reg *tools.Registry
+	if s.rt != nil {
+		reg = s.rt.registry
+	}
+	s.mu.Unlock()
+	if reg == nil {
+		return core.ToolDef{}, false
+	}
+	return reg.Def(name)
 }
 
 func (e *Engine) acquireRuntime(ctx context.Context, id core.TenantID) (*runtime, func(), error) {

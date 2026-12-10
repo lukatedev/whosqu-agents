@@ -117,7 +117,7 @@ func TestMigrateV1_UpgradesLegacyAgentDBv10AndEngineDBv4(t *testing.T) {
 		t.Fatalf("report: %v", rep.Rows)
 	}
 	db := openNew(t, dst)
-	if v := count(t, db, "PRAGMA user_version"); v != 2 {
+	if v := count(t, db, "PRAGMA user_version"); v != 3 {
 		t.Fatalf("user_version = %d", v)
 	}
 	// Rows preserved; guest mapped to customer (contacts and provenance).

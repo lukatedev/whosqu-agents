@@ -95,6 +95,18 @@ func Allows(id core.Identity, p core.Profile, d core.ToolDef) bool {
 	}
 }
 
+// Def returns the registered definition of name without any identity scoping. It exists for
+// read-only inspection (policy simulation), never for authorising a call.
+func (r *Registry) Def(name string) (core.ToolDef, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.byName[name]
+	if !ok {
+		return core.ToolDef{}, false
+	}
+	return e.def.Clone(), true
+}
+
 func (r *Registry) Get(id core.Identity, p core.Profile, name string) (core.Tool, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

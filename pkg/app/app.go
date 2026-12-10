@@ -313,6 +313,7 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 		Plans:       plans,
 		KeyVerifier: admin.ProviderKeyVerifier(),
 		Redact:      eng.Redact,
+		ToolDef:     eng.ToolDef,
 		Log:         b.log,
 	})
 	if err != nil {

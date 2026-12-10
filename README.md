@@ -99,7 +99,7 @@ whosqu secret set-operator OPERATOR_GEMINI     # type or pipe the value
 whosqu secret list-operator                    # names only
 ```
 
-Alternatively point `WHOSQU_ENV_FILE` at a 0600 `KEY=VALUE` file (`GEMINI_API_KEY` or `GOOGLE_API_KEY`) as a read-only fallback. Details and lookup order: [`docs/operator-secrets.md`](docs/operator-secrets.md).
+Alternatively point `WHOSQU_ENV_FILE` at a 0600 `KEY=VALUE` file (`GEMINI_API_KEY` or `GOOGLE_API_KEY`) as a read-only fallback. Details and lookup order: [`docs/operator-secrets.md`](docs/operator-secrets.md). Per-profile tool restrictions (path jail, exec guard, egress, quotas) are documented in [`docs/policy-spec.md`](docs/policy-spec.md).
 
 ### First agent from a community template
 
