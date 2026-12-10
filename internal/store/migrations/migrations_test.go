@@ -99,8 +99,45 @@ func TestMigrations_ApplyFreshSQLiteAndEnforceFKRestrict(t *testing.T) {
 	if _, err := engineDB.Exec(`INSERT INTO panel_sessions (session_hash, token_id, role, scope, csrf_hash, created_at, last_seen, expires_at) VALUES (X'AB', 'tok-ok', 'root', 'tenant', X'BB', 1000, 1000, 2000)`); err == nil {
 		t.Fatalf("expected CHECK failure for panel_sessions role")
 	}
-	if len(engineFiles) != 2 || engineFiles[1].Name != "002_panel_sessions.sql" {
+	if len(engineFiles) != 3 || engineFiles[1].Name != "002_panel_sessions.sql" || engineFiles[2].Name != "003_devices.sql" {
 		t.Fatalf("engine migrations: %+v", engineFiles)
+	}
+
+	// devices (engine v3): same role/scope/tenant CHECK style as admin_tokens, FK cascade from tenants.
+	key := func(b byte) []byte { return append(make([]byte, 31), b) }
+	if _, err := engineDB.Exec(`INSERT INTO devices (id, name, role, scope, tenant_id, public_key, created_at) VALUES ('d-bad', 'x', 'client', 'unscoped', NULL, ?, 1)`, key(1)); err == nil {
+		t.Fatalf("expected CHECK failure for unscoped client device")
+	}
+	if _, err := engineDB.Exec(`INSERT INTO devices (id, name, role, scope, tenant_id, public_key, created_at) VALUES ('d-bad', 'x', 'studio', 'tenant', NULL, ?, 1)`, key(1)); err == nil {
+		t.Fatalf("expected CHECK failure for tenant-scoped device without tenant")
+	}
+	if _, err := engineDB.Exec(`INSERT INTO devices (id, name, role, scope, tenant_id, public_key, created_at) VALUES ('d-bad', 'x', 'studio', 'unscoped', 'acme', ?, 1)`, key(1)); err == nil {
+		t.Fatalf("expected CHECK failure for unscoped device with tenant")
+	}
+	if _, err := engineDB.Exec(`INSERT INTO devices (id, name, role, scope, tenant_id, public_key, created_at) VALUES ('d-bad', 'x', 'studio', 'unscoped', NULL, X'01', 1)`); err == nil {
+		t.Fatalf("expected CHECK failure for short public key")
+	}
+	if _, err := engineDB.Exec(`INSERT INTO devices (id, name, role, scope, tenant_id, public_key, created_at) VALUES ('d-ok', 'x', 'client', 'tenant', 'acme', ?, 1)`, key(1)); err != nil {
+		t.Fatalf("insert device: %v", err)
+	}
+	if _, err := engineDB.Exec(`INSERT INTO devices (id, name, role, scope, tenant_id, public_key, created_at) VALUES ('d-dup', 'x', 'studio', 'unscoped', NULL, ?, 1)`, key(1)); err == nil {
+		t.Fatalf("expected UNIQUE failure for duplicate public key")
+	}
+	if _, err := engineDB.Exec(`INSERT INTO device_tokens (hash, device_id, created_at, expires_at) VALUES (X'AA', 'd-ok', 1, 2)`); err != nil {
+		t.Fatalf("insert device token: %v", err)
+	}
+	if _, err := engineDB.Exec(`INSERT INTO device_push (device_id, kind, endpoint, salt, created_at) VALUES ('d-ok', 'carrier-pigeon', 'x', X'01', 1)`); err == nil {
+		t.Fatalf("expected CHECK failure for push kind")
+	}
+	if _, err := engineDB.Exec(`INSERT INTO device_push (device_id, kind, endpoint, salt, created_at) VALUES ('d-ok', 'ntfy', 'x', X'01', 1)`); err != nil {
+		t.Fatalf("insert device push: %v", err)
+	}
+	if _, err := engineDB.Exec(`DELETE FROM tenants WHERE id = 'acme'`); err != nil {
+		t.Fatalf("delete tenant: %v", err)
+	}
+	var left int
+	if err := engineDB.QueryRow(`SELECT (SELECT COUNT(*) FROM devices) + (SELECT COUNT(*) FROM device_tokens) + (SELECT COUNT(*) FROM device_push)`).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("tenant delete left %d device rows (%v)", left, err)
 	}
 
 	// 2. Apply agent.db v1 migrations and prove FK ON DELETE RESTRICT + v1 schema invariants.
