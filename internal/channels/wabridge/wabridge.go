@@ -296,15 +296,15 @@ func (c *Channel) Send(ctx context.Context, msg core.OutboundMessage) (string, e
 		params := sendParams{Account: c.account, ChatID: msg.ChatID, IdempotencyKey: msg.IdempotencyKey, Piece: i,
 			Approved: msg.IsApproved(), Text: p.text, Poll: p.poll}
 		if p.att != nil {
-			// The guard confines the file, checks content and handle token; the
-			// bridge never sees a local path.
+			// The guard checks content, per-kind size and handle token before
+			// returning a private copy. The bridge never sees a local path.
 			f, err := c.guard.OpenOutbound(*p.att)
 			if err != nil {
 				return "", err
 			}
-			data, err := io.ReadAll(io.LimitReader(f, channels.MaxOutboundAttachment+1))
+			data, err := io.ReadAll(f)
 			f.Close()
-			if err != nil || len(data) > channels.MaxOutboundAttachment {
+			if err != nil {
 				return "", errors.Join(channels.ErrPermanent, errors.New("wabridge: attachment cannot be read"))
 			}
 			a := *p.att

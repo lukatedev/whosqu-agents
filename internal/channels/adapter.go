@@ -22,7 +22,9 @@ import (
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 )
 
-// MaxAttachment is the size limit of an inbound attachment.
+// MaxAttachment caps all inbound attachments at 15 MiB to bound the data
+// downloaded and processed from external senders. Outbound sends use
+// WhatsApp's per-kind limits and our MaxOutboundAttachment ceiling instead.
 const MaxAttachment = 15 << 20
 
 // secretsOption is the reserved options key that maps a purpose to a secret reference.

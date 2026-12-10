@@ -20,9 +20,23 @@ import (
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
-// MaxOutboundAttachment is the hard size limit of a file an adapter sends. The
-// agent configuration may set a lower one.
+// MaxOutboundAttachment is the 50 MiB ceiling for outbound files. It keeps
+// document uploads below WhatsApp's 100 MB limit to bound upload resource use.
+// Images are capped at 5 MiB and audio and video at 16 MiB for WhatsApp.
+// MaxAttachment is the separate 15 MiB cap for inbound processing.
 const MaxOutboundAttachment = 50 << 20
+
+// outboundSizeLimit returns the upload cap for an allowlisted MIME type.
+func outboundSizeLimit(mime string) int64 {
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		return 5 << 20
+	case strings.HasPrefix(mime, "audio/"), strings.HasPrefix(mime, "video/"):
+		return 16 << 20
+	default:
+		return MaxOutboundAttachment
+	}
+}
 
 // OutboundMIME lists the types an agent may send: documents and images.
 var OutboundMIME = []string{"application/pdf", "image/png", "image/jpeg", "image/webp"}
@@ -173,6 +187,10 @@ func (g OutboundGuard) inspect(att core.Attachment, keep bool) (*os.File, string
 	if !sendable(att.MIME) {
 		return nil, "", 0, nil, errors.New("a path and an allowed type are required")
 	}
+	limit := outboundSizeLimit(att.MIME)
+	tooLarge := func() error {
+		return fmt.Errorf("%s exceeds the outbound limit of %d MiB", att.MIME, limit>>20)
+	}
 	rel, err := g.rel(att.Path)
 	if err != nil {
 		return nil, "", 0, nil, err
@@ -186,8 +204,11 @@ func (g OutboundGuard) inspect(att core.Attachment, keep bool) (*os.File, string
 	if err != nil {
 		return nil, "", 0, nil, failure("cannot be read", err)
 	}
-	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxOutboundAttachment {
-		return nil, "", 0, nil, errors.New("not a regular file, empty or too large")
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, "", 0, nil, errors.New("not a regular file or empty")
+	}
+	if info.Size() > limit {
+		return nil, "", 0, nil, tooLarge()
 	}
 	head := make([]byte, 512)
 	n, err := io.ReadFull(src, head)
@@ -217,13 +238,13 @@ func (g OutboundGuard) inspect(att core.Attachment, keep bool) (*os.File, string
 	if _, err := w.Write(head); err != nil {
 		return fail(failure("cannot be copied", err))
 	}
-	rest, err := io.Copy(w, io.LimitReader(src, MaxOutboundAttachment+1-int64(n)))
+	rest, err := io.Copy(w, io.LimitReader(src, limit+1-int64(n)))
 	if err != nil {
 		return fail(failure("cannot be read", err))
 	}
 	size := int64(n) + rest
-	if size == 0 || size > MaxOutboundAttachment {
-		return fail(errors.New("not a regular file, empty or too large"))
+	if size > limit {
+		return fail(tooLarge())
 	}
 	if dst != nil {
 		if _, err := dst.Seek(0, io.SeekStart); err != nil {

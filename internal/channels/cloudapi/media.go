@@ -119,8 +119,8 @@ func (c *Channel) isAllowedMediaURL(raw string) bool {
 }
 
 func (c *Channel) uploadMedia(ctx context.Context, att core.Attachment) (string, error) {
-	// OpenOutbound confines the path, refuses links, checks content against the
-	// MIME and verifies the signed handle token before any request is made.
+	// OpenOutbound confines the path and verifies MIME, per-kind size and the
+	// signed handle token before returning a private copy to upload.
 	f, err := c.deps.Outbound.OpenOutbound(att)
 	if err != nil {
 		return "", err
@@ -147,7 +147,7 @@ func (c *Channel) uploadMedia(ctx context.Context, att core.Attachment) (string,
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(part, io.LimitReader(f, channels.MaxOutboundAttachment)); err != nil {
+	if _, err := io.Copy(part, f); err != nil {
 		return "", err
 	}
 	if err := mw.Close(); err != nil {

@@ -5,10 +5,66 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
+
+func TestOutbound_RejectsImageOver5MiB(t *testing.T) {
+	testOutboundSizeLimit(t, "image/png", "\x89PNG\r\n\x1a\n", 5)
+}
+
+func TestOutbound_RejectsAudioOver16MiB(t *testing.T) {
+	testOutboundSizeLimit(t, "audio/mpeg", "ID3", 16)
+}
+
+func TestOutbound_RejectsVideoOver16MiB(t *testing.T) {
+	testOutboundSizeLimit(t, "video/mp4", "\x00\x00\x00\x18ftypmp42", 16)
+}
+
+func TestOutbound_RejectsDocumentOver50MiB(t *testing.T) {
+	testOutboundSizeLimit(t, "application/pdf", "%PDF-1.4", 50)
+}
+
+func testOutboundSizeLimit(t *testing.T, mime, head string, limitMiB int64) {
+	t.Helper()
+	g, root := guardFor(t)
+	p := filepath.Join(root, "attachment")
+	write(t, p, []byte(head))
+	att := core.Attachment{Path: p, MIME: mime}
+	limit := limitMiB << 20
+	if err := os.Truncate(p, limit); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	att.HandleToken, err = g.Sign(att)
+	if err != nil {
+		t.Fatalf("sign at limit: %v", err)
+	}
+	f, err := g.OpenOutbound(att)
+	if err != nil {
+		t.Fatalf("open at limit: %v", err)
+	}
+	f.Close()
+
+	if err := os.Truncate(p, limit+1); err != nil {
+		t.Fatal(err)
+	}
+	check := func(operation string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrPermanent) || !strings.Contains(err.Error(), "exceeds") || !strings.Contains(err.Error(), mime) {
+			t.Errorf("%s one byte over limit: want permanent size error for %s, got %v", operation, mime, err)
+		}
+	}
+	_, err = g.Sign(att)
+	check("sign", err)
+	f, err = g.OpenOutbound(att)
+	if f != nil {
+		f.Close()
+	}
+	check("open", err)
+}
 
 func guardFor(t *testing.T) (OutboundGuard, string) {
 	t.Helper()
