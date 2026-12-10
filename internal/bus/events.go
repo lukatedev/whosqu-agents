@@ -13,12 +13,25 @@ import (
 const (
 	TurnDone   = "turn_done"
 	TurnFailed = "turn_failed"
+
+	ChannelDegraded = "channel.degraded"
+	HandoffStarted  = "handoff.started"
+	HandoffMessage  = "handoff.message"
+	HandoffReleased = "handoff.released"
+	MessageEcho     = "message.echo"
 )
 
-// Event is an in-process notification. It is not durable and carries no content.
+// Event is an in-process notification. It is not durable and carries no content:
+// the routing fields below are identifiers and short codes, never message text,
+// names or attachments. Publishers must not put content in Reason.
 type Event struct {
 	Kind     string
 	Identity core.Identity
+	// Optional routing context; empty when not applicable.
+	Channel      string // channel type
+	Account      string // channel account
+	Conversation string // conversation or chat id
+	Reason       string // short machine code, for example "disconnected"
 }
 
 // Events is the in-process publisher of one tenant. The zero value is usable.

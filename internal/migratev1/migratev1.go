@@ -57,7 +57,7 @@ type Report struct {
 
 // newInV1 lists destination tables that did not exist in the legacy schemas, so a missing
 // source table is expected for them. Any other missing source table is an error.
-var newInV1 = map[string]bool{"outbox_progress": true, "host_budget_day": true, "panel_sessions": true, "policy_tool_calls": true}
+var newInV1 = map[string]bool{"outbox_progress": true, "host_budget_day": true, "panel_sessions": true, "policy_tool_calls": true, "inbound_dedup": true}
 
 // legacyDropped lists legacy tables that are deliberately not carried over. A legacy table
 // that is neither mapped nor listed here fails the upgrade instead of being dropped silently.

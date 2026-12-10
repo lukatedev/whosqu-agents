@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -33,6 +34,27 @@ const errMaxAttempts = "max claim attempts exceeded"
 type DB struct {
 	db  *sql.DB
 	now func() time.Time
+
+	pruneMu   sync.Mutex
+	lastPrune time.Time
+}
+
+// pruneEvery bounds how often the dedup retention delete runs.
+const pruneEvery = time.Minute
+
+// dedupKind reports whether the cross-channel dedup applies to a channel: only
+// the WhatsApp channels can carry the same message under different ids.
+func dedupKind(channel string) bool { return channel == "wa-bridge" || channel == "cloudapi" }
+
+// shouldPrune reports whether the retention delete is due, and marks it done.
+func (d *DB) shouldPrune(now time.Time) bool {
+	d.pruneMu.Lock()
+	defer d.pruneMu.Unlock()
+	if !d.lastPrune.IsZero() && now.Sub(d.lastPrune) < pruneEvery {
+		return false
+	}
+	d.lastPrune = now
+	return true
 }
 
 var _ Inbox = (*DB)(nil)
@@ -50,14 +72,58 @@ func (d *DB) Put(ctx context.Context, msg core.InboundMessage) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("bus: encode: %w", err)
 	}
-	res, err := d.db.ExecContext(ctx, `INSERT INTO inbox (id, channel, account, platform_id, payload_json, received_at)
-		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (channel, account, platform_id) DO NOTHING`,
-		rand.Text(), msg.Channel, msg.Account, msg.PlatformID, string(payload), d.now().UnixMilli())
+	now := d.now()
+	chat, hash := dedupChatID(msg), contentHash(msg)
+	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("bus: put: %w", err)
 	}
-	n, err := res.RowsAffected()
-	return n == 0, err
+	defer func() { _ = tx.Rollback() }()
+	crossDedup := msg.PlatformID != "" && dedupKind(msg.Channel)
+	var seen bool
+	// Same external id in the same normalized chat, through any channel.
+	if crossDedup {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM inbound_dedup
+			WHERE normalized_chat_id = ? AND external_message_id = ? AND channel IN ('wa-bridge', 'cloudapi'))`, chat, msg.PlatformID).Scan(&seen); err != nil {
+			return false, fmt.Errorf("bus: put: %w", err)
+		}
+	}
+	// Same content in the same chat within the window via another channel.
+	if crossDedup && !seen && hash != "" {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM inbound_dedup
+			WHERE normalized_chat_id = ? AND content_hash = ? AND seen_at >= ? AND channel <> ?
+				AND channel IN ('wa-bridge', 'cloudapi'))`,
+			chat, hash, now.Add(-ContentDedupWindow).UnixMilli(), msg.Channel).Scan(&seen); err != nil {
+			return false, fmt.Errorf("bus: put: %w", err)
+		}
+	}
+	if seen {
+		return true, nil
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO inbox (id, channel, account, platform_id, payload_json, received_at)
+		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (channel, account, platform_id) DO NOTHING`,
+		rand.Text(), msg.Channel, msg.Account, msg.PlatformID, string(payload), now.UnixMilli())
+	if err != nil {
+		return false, fmt.Errorf("bus: put: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return n == 0, err
+	}
+	if crossDedup {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbound_dedup (normalized_chat_id, external_message_id, channel, content_hash, seen_at)
+			VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, chat, msg.PlatformID, msg.Channel, hash, now.UnixMilli()); err != nil {
+			return false, fmt.Errorf("bus: put: %w", err)
+		}
+		if d.shouldPrune(now) {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM inbound_dedup WHERE seen_at < ?", now.Add(-dedupRetention).UnixMilli()); err != nil {
+				return false, fmt.Errorf("bus: put: %w", err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("bus: put: %w", err)
+	}
+	return false, nil
 }
 
 // Claim implements Inbox. One statement selects and leases, so concurrent

@@ -227,6 +227,29 @@ func TestAgentMigration003_PolicyToolCalls(t *testing.T) {
 	}
 }
 
+// TestAgentMigration004_InboundDedup proves the dedup key is (chat, external id).
+func TestAgentMigration004_InboundDedup(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 4 || files[3].Name != "004_inbound_dedup.sql" {
+		t.Fatalf("want migration 004, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files)
+	ins := `INSERT INTO inbound_dedup (normalized_chat_id, external_message_id, channel, content_hash, seen_at) VALUES (?, ?, 'c', '', 1)`
+	if _, err := db.Exec(ins, "57300", "m1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ins, "57300", "m1"); err == nil {
+		t.Fatal("same (chat, external id) stored twice")
+	}
+	if _, err := db.Exec(ins, "57301", "m1"); err != nil {
+		t.Fatalf("different chat must not collide: %v", err)
+	}
+}
+
 // TestAgentMigration002_ApprovalExecutionBackfillsLegacyRows proves the
 // execution column defaults to 0 and legacy execution tool names are flagged
 // only by the one-time backfill.
