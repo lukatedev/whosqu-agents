@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/brainclient"
 	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/devices"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
 	"github.com/lukatedev/whosqu-agents/internal/events"
 	"github.com/lukatedev/whosqu-agents/internal/rag"
@@ -73,6 +75,18 @@ type Options struct {
 	// Events feeds GET /v1/events. Optional: when nil the server builds a hub on
 	// the engine's event bus if the engine has one, else the route answers 503.
 	Events *events.Hub
+	// Devices is the paired-device registry. Optional: New builds one on the
+	// engine database when nil.
+	Devices *devices.Store
+	// PairLimiter bounds POST /v1/devices/pair (per source and globally, against
+	// code guessing). Optional: a default is used when nil.
+	PairLimiter *devices.AttemptLimiter
+	// TokenLimiter bounds POST /v1/devices/token per source only: no global cap,
+	// so a flood cannot block token refresh. Optional: a default is used when nil.
+	TokenLimiter *devices.AttemptLimiter
+	// PushMaster returns the 32-byte master key that derives webhook push
+	// secrets. Optional: without it webhook registration answers 503.
+	PushMaster func(context.Context) ([]byte, error)
 }
 
 // Server serves the loopback Admin JSON API.
@@ -81,7 +95,17 @@ type Server struct {
 	engineDB   *sql.DB
 	adminAudit *audit.AdminLog
 	mux        *http.ServeMux
-	routeRoles map[string]string // pattern -> declared roles ("studio-unscoped", "studio,client", etc.)
+	routeRoles map[string]string // pattern -> declared roles ("studio-unscoped", "studio,client", "public")
+	// routeScopes maps every authenticated route to the one device capability
+	// scope it needs; public routes have none.
+	routeScopes map[string]string
+
+	devices      *devices.Store
+	limiter      *devices.AttemptLimiter // pair
+	tokenLimiter *devices.AttemptLimiter
+
+	pubMu   sync.Mutex
+	lastPub time.Time
 
 	pairs *pairings
 
@@ -139,18 +163,33 @@ func New(o Options) (*Server, error) {
 		return nil, fmt.Errorf("admin: audit log: %w", err)
 	}
 	s := &Server{
-		opts:       o,
-		engineDB:   db,
-		adminAudit: al,
-		mux:        http.NewServeMux(),
-		routeRoles: map[string]string{},
-		agentLock:  map[core.TenantID]*sync.Mutex{},
+		opts:        o,
+		engineDB:    db,
+		adminAudit:  al,
+		mux:         http.NewServeMux(),
+		routeRoles:  map[string]string{},
+		routeScopes: map[string]string{},
+		agentLock:   map[core.TenantID]*sync.Mutex{},
 	}
 	s.hub = o.Events
 	if s.hub == nil {
 		if src, ok := o.Engine.(interface{ Events() *bus.Events }); ok && src.Events() != nil {
 			s.hub = events.NewHub(src.Events(), events.Options{})
 		}
+	}
+	s.devices = o.Devices
+	if s.devices == nil {
+		if s.devices, err = devices.New(db, devices.Options{}); err != nil {
+			return nil, fmt.Errorf("admin: devices: %w", err)
+		}
+	}
+	s.limiter = o.PairLimiter
+	if s.limiter == nil {
+		s.limiter = devices.NewAttemptLimiter(30, 300, time.Minute, 4096, nil)
+	}
+	s.tokenLimiter = o.TokenLimiter
+	if s.tokenLimiter == nil {
+		s.tokenLimiter = devices.NewAttemptLimiter(60, 0, time.Minute, 4096, nil)
 	}
 	s.pairs = newPairings(pairMaxSessions, pairTTL, s.auditPairing)
 	s.registerRoutes()
@@ -240,6 +279,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //     tenant-scoped tokens with 403.
 func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, error)) {
 	s.routeRoles[pattern] = roles
+	s.routeScopes[pattern] = requiredScope(pattern)
 	hasAgentParam := strings.Contains(pattern, "{agent}")
 	auditReads := strings.HasSuffix(pattern, "/contacts") ||
 		strings.HasSuffix(pattern, "/conversations") ||
@@ -287,10 +327,19 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, pattern, role
 		ok  bool
 		err error
 	)
-	if tokID, trusted := sessionTokenID(r); trusted {
+	rc, remote := remoteFrom(r)
+	raw := bearerToken(r)
+	tokID, trusted := sessionTokenID(r)
+	switch {
+	case trusted && !remote:
 		p, ok, err = AuthenticateByID(r.Context(), s.engineDB, tokID)
-	} else {
-		p, ok, err = Authenticate(r.Context(), s.engineDB, bearerToken(r))
+	case strings.HasPrefix(raw, devices.TokenPrefix):
+		p, ok, err = s.authenticateDevice(r.Context(), raw)
+	case remote && !rc.allowStatic:
+		// Same 401 as any bad token, and no lookup, so a remote caller cannot
+		// learn whether a static token is valid.
+	default:
+		p, ok, err = Authenticate(r.Context(), s.engineDB, raw)
 	}
 	if err != nil {
 		s.logFailure(pattern, Principal{}, err)
@@ -301,6 +350,14 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, pattern, role
 	if !ok {
 		s.auditAuthFailure(r.Context(), pattern)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return Principal{}, false
+	}
+
+	// Device scopes only narrow: the capability check comes first and is
+	// independent of tenants, so it reveals nothing about foreign ids.
+	if p.IsDevice() && !slices.Contains(p.Scopes, requiredScope(pattern)) {
+		s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusForbidden)
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return Principal{}, false
 	}
 
@@ -336,6 +393,17 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, pattern, role
 	return p, true
 }
 
+// tenantFilteredRoutes are the engine-wide routes that tenant-scoped callers may
+// use because the handler filters by the caller's tenant.
+var tenantFilteredRoutes = map[string]bool{
+	"GET /v1/status":               true,
+	eventsPattern:                  true,
+	"GET /v1/devices":              true,
+	"DELETE /v1/devices/{id}":      true,
+	"POST /v1/devices/{id}/push":   true,
+	"DELETE /v1/devices/{id}/push": true,
+}
+
 func rolePermitted(roles string, p Principal, hasAgentParam bool, pattern string) bool {
 	if roles == "studio-unscoped" {
 		return p.IsUnscopedStudio()
@@ -346,7 +414,7 @@ func rolePermitted(roles string, p Principal, hasAgentParam bool, pattern string
 	}
 	// Engine-wide routes (without {agent}) are forbidden to tenant-scoped tokens,
 	// except GET /v1/status which returns a tenant-filtered summary.
-	if !hasAgentParam && p.Scope == ScopeTenant && pattern != "GET /v1/status" && pattern != eventsPattern {
+	if !hasAgentParam && p.Scope == ScopeTenant && !tenantFilteredRoutes[pattern] {
 		return false
 	}
 	return true
@@ -458,6 +526,7 @@ func (s *Server) registerRoutes() {
 	// Engine status & global controls
 	s.handle("GET /v1/status", "studio,lead,client", s.handleStatus)
 	s.handleStream(eventsPattern, "studio,lead,client", s.handleEvents)
+	s.registerDeviceRoutes()
 	s.handle("POST /v1/pause", "studio-unscoped", s.handleGlobalPause)
 	s.handle("POST /v1/resume", "studio-unscoped", s.handleGlobalResume)
 

@@ -132,6 +132,10 @@ func (cfg RemoteConfig) Validate() error {
 	if cfg.TLS.RequireClientCert && cfg.TLS.ClientCAFile == "" {
 		return errors.New("tls.require_client_cert requires tls.client_ca_file")
 	}
+	// A CA without the switch would leave mTLS silently off.
+	if cfg.TLS.ClientCAFile != "" && !cfg.TLS.RequireClientCert {
+		return errors.New("tls.client_ca_file requires tls.require_client_cert: true")
+	}
 	return nil
 }
 

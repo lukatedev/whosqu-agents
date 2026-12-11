@@ -183,6 +183,7 @@ func TestListenRemoteTLSHandshakesEnforceVersionAndClientCA(t *testing.T) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.cert)
+	caFile := cfg.TLS.ClientCAFile
 
 	for _, tc := range []struct {
 		name          string
@@ -201,6 +202,11 @@ func TestListenRemoteTLSHandshakesEnforceVersionAndClientCA(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg.Listen = "127.0.0.1:8443"
 			cfg.TLS.RequireClientCert = tc.requireClient
+			// A CA without require_client_cert is a config error, not mTLS-off.
+			cfg.TLS.ClientCAFile = ""
+			if tc.requireClient {
+				cfg.TLS.ClientCAFile = caFile
+			}
 			clientCfg := &tls.Config{
 				RootCAs: roots, MaxVersion: tc.maxVersion, ServerName: "admin.example",
 				NextProtos: []string{tc.protocol}, Time: func() time.Time { return remoteCertTime },
@@ -305,5 +311,61 @@ func TestListenRemoteTLSRejectsUnsafePrivateKeyFiles(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		})
+	}
+}
+
+func TestListenRemoteTLS_CertAndClientCAFilesGetTheSameDescriptorChecks(t *testing.T) {
+	ca := issueRemoteTestCert(t, "trusted.example", nil, 0)
+	server := issueRemoteTestCert(t, "admin.example", &ca, x509.ExtKeyUsageServerAuth)
+	for _, target := range []string{"cert_file", "client_ca_file"} {
+		for _, kind := range []string{"symlink", "directory", "group writable", "world writable", "world readable ok"} {
+			t.Run(target+"/"+kind, func(t *testing.T) {
+				dir := t.TempDir()
+				cfg := config.RemoteConfig{
+					Enabled: true, Mode: "tls", Listen: "127.0.0.1:8443", AllowedHosts: []string{"admin.example"},
+					TLS: config.RemoteTLSConfig{
+						CertFile:          writeRemoteTestFile(t, filepath.Join(dir, "cert.pem"), server.certPEM),
+						KeyFile:           writeRemoteTestFile(t, filepath.Join(dir, "key.pem"), server.keyPEM),
+						ClientCAFile:      writeRemoteTestFile(t, filepath.Join(dir, "ca.pem"), ca.certPEM),
+						RequireClientCert: true,
+					},
+				}
+				path := &cfg.TLS.CertFile
+				if target == "client_ca_file" {
+					path = &cfg.TLS.ClientCAFile
+				}
+				switch kind {
+				case "symlink":
+					link := filepath.Join(dir, "link.pem")
+					if err := os.Symlink(*path, link); err != nil {
+						t.Fatal(err)
+					}
+					*path = link
+				case "directory":
+					*path = dir
+				case "group writable":
+					_ = os.Chmod(*path, 0o620)
+				case "world writable":
+					_ = os.Chmod(*path, 0o602)
+				case "world readable ok":
+					_ = os.Chmod(*path, 0o644)
+				}
+				l, err := ListenRemote(cfg)
+				if kind == "world readable ok" {
+					if err != nil {
+						t.Fatalf("public read must be allowed: %v", err)
+					}
+					l.Close()
+					return
+				}
+				if err == nil {
+					l.Close()
+					t.Fatal("accepted an unsafe file")
+				}
+				if !strings.Contains(err.Error(), "tls."+target) {
+					t.Fatalf("error does not name the file: %v", err)
+				}
+			})
+		}
 	}
 }

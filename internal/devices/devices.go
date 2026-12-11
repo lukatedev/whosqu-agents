@@ -16,6 +16,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -450,7 +451,7 @@ const authSelect = `SELECT d.id, d.role, d.scope, d.tenant_id, d.scopes, t.hash,
 	WHERE %s AND t.expires_at > ? AND d.revoked_at IS NULL
 	AND (d.tenant_id IS NULL OR EXISTS (SELECT 1 FROM tenants x WHERE x.id = d.tenant_id))`
 
-func (s *Store) authenticate(ctx context.Context, where string, arg any) (Principal, bool) {
+func (s *Store) authenticate(ctx context.Context, where string, arg any) (Principal, bool, error) {
 	var p Principal
 	var role, scope, scopes string
 	var tenant sql.NullString
@@ -458,27 +459,32 @@ func (s *Store) authenticate(ctx context.Context, where string, arg any) (Princi
 	var exp int64
 	err := s.db.QueryRowContext(ctx, strings.Replace(authSelect, "%s", where, 1), arg, ms(s.now())).
 		Scan(&p.DeviceID, &role, &scope, &tenant, &scopes, &hash, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Principal{}, false, nil
+	}
 	if err != nil {
-		return Principal{}, false
+		// A database failure is not a revoked device: callers must tell them apart.
+		return Principal{}, false, fmt.Errorf("devices: authenticate: %w", err)
 	}
 	p.Role, p.Scope, p.TenantID, p.Scopes = Role(role), Scope(scope), tenant.String, splitScopes(scopes)
 	p.TokenID, p.ExpiresAt = hex.EncodeToString(hash[:tokenIDBytes]), time.UnixMilli(exp)
-	return p, true
+	return p, true, nil
 }
 
-// Authenticate resolves a raw access token. Revoked, expired or unknown => not ok.
-func (s *Store) Authenticate(ctx context.Context, rawToken string) (Principal, bool) {
+// Authenticate resolves a raw access token. Revoked, expired or unknown => not
+// ok with a nil error; a database failure returns the error.
+func (s *Store) Authenticate(ctx context.Context, rawToken string) (Principal, bool, error) {
 	if !strings.HasPrefix(rawToken, TokenPrefix) || len(rawToken) > 128 {
-		return Principal{}, false
+		return Principal{}, false, nil
 	}
 	return s.authenticate(ctx, "t.hash = ?", hashOf(rawToken))
 }
 
 // AuthenticateByID re-checks a token by its non-secret id, for long-lived streams.
-func (s *Store) AuthenticateByID(ctx context.Context, tokenID string) (Principal, bool) {
+func (s *Store) AuthenticateByID(ctx context.Context, tokenID string) (Principal, bool, error) {
 	id, err := hex.DecodeString(tokenID)
 	if err != nil || len(id) != tokenIDBytes {
-		return Principal{}, false
+		return Principal{}, false, nil
 	}
 	return s.authenticate(ctx, "substr(t.hash, 1, 12) = ?", id)
 }

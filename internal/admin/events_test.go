@@ -31,11 +31,19 @@ type evEnv struct {
 	src  *bus.Events
 	hub  *events.Hub
 	url  string
+	hc   *http.Client      // nil means http.DefaultClient
 	toks map[string]string // name -> raw token
 	ids  map[string]string // name -> token id
 }
 
 func newEvEnv(t *testing.T, hubOpts events.Options, heartbeat time.Duration) *evEnv {
+	t.Helper()
+	return newEvEnvWith(t, hubOpts, heartbeat, nil)
+}
+
+// newEvEnvWith is newEvEnv with a hook that can adjust the server options
+// (for example inject a device store with a fake clock) once the database exists.
+func newEvEnvWith(t *testing.T, hubOpts events.Options, heartbeat time.Duration, tune func(*Options, *sql.DB)) *evEnv {
 	t.Helper()
 	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "engine.db"), migrations.KindEngine)
 	if err != nil {
@@ -48,7 +56,11 @@ func newEvEnv(t *testing.T, hubOpts events.Options, heartbeat time.Duration) *ev
 	}
 	src := &bus.Events{}
 	hub := events.NewHub(src, hubOpts)
-	s, err := New(Options{Home: home, EngineDB: db, Events: hub})
+	opts := Options{Home: home, EngineDB: db, Events: hub}
+	if tune != nil {
+		tune(&opts, db)
+	}
+	s, err := New(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +104,11 @@ func (e *evEnv) open(t *testing.T, base, tok, query, lastID string) *stream {
 	if lastID != "" {
 		req.Header.Set("Last-Event-ID", lastID)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	hc := e.hc
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

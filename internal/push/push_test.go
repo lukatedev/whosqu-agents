@@ -1,9 +1,11 @@
 package push
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -284,4 +286,80 @@ func TestRetryAfterIsCappedForSecondsAndDates(t *testing.T) {
 			t.Errorf("Retry-After %q gives %v, want %v", value, got, want)
 		}
 	}
+}
+
+func TestDispatcherReleasesClaimWhenDeliveryFinallyFailsAndLogsWithoutSecrets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var logs bytes.Buffer
+		calls := make(chan struct{}, 16)
+		fail := true
+		d := New(Options{
+			Log: slog.New(slog.NewTextHandler(&logs, nil)),
+			Targets: func(context.Context, Event) ([]Target, error) {
+				return []Target{{DeviceID: "dev1", Kind: "test", Endpoint: "https://secret.example/token"}}, nil
+			},
+			Registry: Registry{"test": notifierFunc(func(context.Context, Target, Event) error {
+				calls <- struct{}{}
+				if fail {
+					return &HTTPError{Status: 400}
+				}
+				return nil
+			})},
+		})
+		done := make(chan struct{})
+		go func() { d.Run(ctx); close(done) }()
+		d.Enqueue(Event{Kind: "handoff.message", Agent: "agent"})
+		synctest.Wait()
+		fail = false
+		d.Enqueue(Event{Kind: "handoff.message", Agent: "agent"}) // same window: must not be coalesced away
+		synctest.Wait()
+		cancel()
+		<-done
+		if len(calls) != 2 {
+			t.Fatalf("got %d deliveries, want 2 (failed claim released)", len(calls))
+		}
+		out := logs.String()
+		for _, want := range []string{"push delivery failed", "device=dev1", "kind=handoff.message", "agent=agent", "class=http_4xx"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("log missing %q: %s", want, out)
+			}
+		}
+		if strings.Contains(out, "secret.example") {
+			t.Errorf("log leaks the endpoint: %s", out)
+		}
+	})
+}
+
+func TestDispatcherLogsLookupFailureAndRateLimitsDropLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var logs bytes.Buffer
+		d := New(Options{
+			Queue: 1, Workers: 1, Log: slog.New(slog.NewTextHandler(&logs, nil)),
+			Targets: func(context.Context, Event) ([]Target, error) {
+				return nil, errors.New("db failure with https://secret.example/x")
+			},
+		})
+		for range 50 { // no worker yet: everything past the first is dropped
+			d.Enqueue(Event{Kind: "channel.degraded", Agent: "agent"})
+		}
+		if n := strings.Count(logs.String(), "push events dropped"); n != 1 {
+			t.Fatalf("drop log lines = %d, want 1 (rate limited)", n)
+		}
+		time.Sleep(dropLogEvery)
+		d.Enqueue(Event{Kind: "channel.degraded"})
+		if n := strings.Count(logs.String(), "push events dropped"); n != 2 {
+			t.Fatalf("drop log lines after the window = %d, want 2", n)
+		}
+		done := make(chan struct{})
+		go func() { d.Run(ctx); close(done) }()
+		synctest.Wait()
+		cancel()
+		<-done
+		out := logs.String()
+		if !strings.Contains(out, "push target lookup failed") || !strings.Contains(out, "class=other") || strings.Contains(out, "secret.example") {
+			t.Errorf("lookup failure log wrong: %s", out)
+		}
+	})
 }

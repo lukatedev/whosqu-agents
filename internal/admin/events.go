@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/devices"
 	"github.com/lukatedev/whosqu-agents/internal/events"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
@@ -42,6 +44,7 @@ var (
 // the JSON routes.
 func (s *Server) handleStream(pattern, roles string, fn func(http.ResponseWriter, *http.Request, Principal)) {
 	s.routeRoles[pattern] = roles
+	s.routeScopes[pattern] = requiredScope(pattern)
 	hasAgentParam := strings.Contains(pattern, "{agent}")
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		p, ok := s.authorize(w, r, pattern, roles, hasAgentParam)
@@ -60,16 +63,33 @@ func (s *Server) CloseStreams() {
 	}
 }
 
+func kindsForRole(role string) map[string]struct{} {
+	switch role {
+	case RoleLead:
+		return leadEventKinds
+	case RoleClient:
+		return clientEventKinds
+	}
+	return nil // studio sees every kind
+}
+
+// EventKindVisible reports whether a principal of role may see kind on the
+// event stream. Push uses it so a notification never reveals an event the
+// stream would hide.
+func EventKindVisible(role, kind string) bool {
+	kinds := kindsForRole(role)
+	if kinds == nil {
+		return role == RoleStudio
+	}
+	_, ok := kinds[kind]
+	return ok
+}
+
 // eventFilter derives the stream filter from the principal. The tenant of a
 // tenant-scoped token always comes from the token, never from the query.
 func eventFilter(p Principal, agent string) (events.Filter, int) {
-	f := events.Filter{Owner: p.TokenID}
-	switch p.Role {
-	case RoleLead:
-		f.Kinds = leadEventKinds
-	case RoleClient:
-		f.Kinds = clientEventKinds
-	}
+	// A device is capped by its id, so refreshing its token cannot add streams.
+	f := events.Filter{Owner: p.TokenID, Kinds: kindsForRole(p.Role)}
 	if p.Scope == ScopeTenant {
 		if p.TenantID == "" {
 			return f, http.StatusForbidden // fail closed: an empty tenant would mean "all"
@@ -194,6 +214,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, p Principa
 				reason = "write_error"
 				return
 			}
+			// A busy stream never idles into the heartbeat branch, so check the
+			// credential on the same cadence here.
+			if !time.Now().Before(nextBeat) {
+				if !s.tokenStillValid(r.Context(), p) {
+					reason = "revoked"
+					return
+				}
+				nextBeat = time.Now().Add(beat)
+			}
 		case r.Context().Err() != nil:
 			return
 		case errors.Is(err, events.ErrClosed):
@@ -219,6 +248,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, p Principa
 // tokenStillValid re-reads the token by id. Revocation, a lookup failure or a
 // changed role or scope all end the stream (fail closed).
 func (s *Server) tokenStillValid(ctx context.Context, p Principal) bool {
+	if p.IsDevice() {
+		cur, ok, err := s.devices.AuthenticateByID(ctx, p.DeviceTokenID)
+		return err == nil && ok && cur.DeviceID == p.DeviceID && string(cur.Role) == p.Role && string(cur.Scope) == p.Scope &&
+			cur.TenantID == string(p.TenantID) && slices.Contains(cur.Scopes, devices.ScopeEvents)
+	}
 	cur, ok, err := AuthenticateByID(ctx, s.engineDB, p.TokenID)
 	return err == nil && ok && cur.Role == p.Role && cur.Scope == p.Scope && cur.TenantID == p.TenantID
 }

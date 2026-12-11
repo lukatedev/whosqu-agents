@@ -203,6 +203,40 @@ func TestStreamEvents_GlobalPausePublishesPerTenantOnChangeOnly(t *testing.T) {
 	}
 }
 
+func TestStreamEvents_GlobalPauseSkipsTenantsAlreadyEffectivelyPaused(t *testing.T) {
+	e, tid, _, log := streamRuntime(t)
+	ctx := t.Context()
+	if err := e.SetTenantPause(ctx, tid, "studio", true); err != nil {
+		t.Fatal(err)
+	}
+	for _, paused := range []bool{true, false} {
+		if err := e.SetGlobalPause(ctx, paused); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Individually paused: the global switch changed nothing effective.
+	if got := log.of(bus.AgentStatus); len(got) != 1 || got[0].Reason != "paused" {
+		t.Fatalf("events = %+v, want only the studio pause", got)
+	}
+	if err := e.SetTenantPause(ctx, tid, "studio", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := log.of(bus.AgentStatus); len(got) != 2 || got[1].Reason != "resumed" {
+		t.Fatalf("events = %+v", got)
+	}
+}
+
+func TestStreamEvents_GlobalPauseReturnsReadError(t *testing.T) {
+	e, _, _, log := streamRuntime(t)
+	_ = e.store.Engine().Close()
+	if err := e.SetGlobalPause(t.Context(), true); err == nil {
+		t.Fatal("SetGlobalPause swallowed a database failure")
+	}
+	if got := log.of(bus.AgentStatus); len(got) != 0 {
+		t.Fatalf("published despite failure: %+v", got)
+	}
+}
+
 func TestStreamEvents_BudgetWarningOncePerTenantDayThreshold(t *testing.T) {
 	_, tid, rt, log := streamRuntime(t)
 	rt.budgetNotifier("2026-12-10", 80)

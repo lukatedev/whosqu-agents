@@ -297,7 +297,7 @@ func TestToken_ChallengeSignatureYieldsAuthenticatedPrincipal(t *testing.T) {
 	if !strings.HasPrefix(tok, "wsd_") {
 		t.Fatalf("token %q", tok[:4])
 	}
-	p, ok := e.s.Authenticate(t.Context(), tok)
+	p, ok, _ := e.s.Authenticate(t.Context(), tok)
 	if !ok || p.DeviceID != d.ID || p.Role != RoleClient || p.Scope != ScopeTenant || p.TenantID != "acme" ||
 		!p.HasScope("approvals") || p.HasScope("write") || p.TokenID != TokenID(tok) || !p.ExpiresAt.Equal(time.UnixMilli(e.now.Load()).Add(TokenTTL)) {
 		t.Fatalf("principal = %+v ok=%v", p, ok)
@@ -305,7 +305,7 @@ func TestToken_ChallengeSignatureYieldsAuthenticatedPrincipal(t *testing.T) {
 	if strings.Contains(p.TokenID, tok[4:]) {
 		t.Fatal("token id leaks the token")
 	}
-	q, ok := e.s.AuthenticateByID(t.Context(), p.TokenID)
+	q, ok, _ := e.s.AuthenticateByID(t.Context(), p.TokenID)
 	if !ok || q.DeviceID != d.ID || q.TokenID != p.TokenID {
 		t.Fatalf("by id = %+v ok=%v", q, ok)
 	}
@@ -423,7 +423,7 @@ func TestToken_UnknownRevokedAndDeletedTenantDevicesGetErrAuth(t *testing.T) {
 	if _, err := e.db.Exec(`DELETE FROM tenants WHERE id = 'acme'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := e.s.Authenticate(t.Context(), tok); ok {
+	if _, ok, _ := e.s.Authenticate(t.Context(), tok); ok {
 		t.Fatal("token of a deleted tenant still authenticates")
 	}
 	if _, err := e.s.Get(t.Context(), d.ID); !errors.Is(err, ErrNotFound) {
@@ -452,7 +452,7 @@ func TestAuthenticate_DeletedTenantWithoutCascadeStillDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = conn.ExecContext(t.Context(), `PRAGMA foreign_keys = ON`)
-	if _, ok := e.s.Authenticate(t.Context(), tok); ok {
+	if _, ok, _ := e.s.Authenticate(t.Context(), tok); ok {
 		t.Fatal("orphaned device authenticates")
 	}
 }
@@ -461,26 +461,26 @@ func TestAuthenticate_ExpiryRevokeAndGarbage(t *testing.T) {
 	e := newEnv(t)
 	d, priv := e.pairDevice(t, RoleStudio, "")
 	tok := e.login(t, d, priv)
-	p, _ := e.s.Authenticate(t.Context(), tok)
+	p, _, _ := e.s.Authenticate(t.Context(), tok)
 	for _, bad := range []string{"", "wsd_", "wsd_nope", strings.Repeat("x", 500), tok + "x"} {
-		if _, ok := e.s.Authenticate(t.Context(), bad); ok {
+		if _, ok, _ := e.s.Authenticate(t.Context(), bad); ok {
 			t.Errorf("garbage %q accepted", bad)
 		}
 	}
 	for _, bad := range []string{"", "zz", "00", strings.Repeat("0", 24)} {
-		if _, ok := e.s.AuthenticateByID(t.Context(), bad); ok {
+		if _, ok, _ := e.s.AuthenticateByID(t.Context(), bad); ok {
 			t.Errorf("garbage id %q accepted", bad)
 		}
 	}
 	e.advance(TokenTTL - time.Millisecond)
-	if _, ok := e.s.Authenticate(t.Context(), tok); !ok {
+	if _, ok, _ := e.s.Authenticate(t.Context(), tok); !ok {
 		t.Fatal("token expired early")
 	}
 	e.advance(time.Millisecond)
-	if _, ok := e.s.Authenticate(t.Context(), tok); ok {
+	if _, ok, _ := e.s.Authenticate(t.Context(), tok); ok {
 		t.Fatal("expired token accepted")
 	}
-	if _, ok := e.s.AuthenticateByID(t.Context(), p.TokenID); ok {
+	if _, ok, _ := e.s.AuthenticateByID(t.Context(), p.TokenID); ok {
 		t.Fatal("expired token id accepted")
 	}
 }
@@ -489,17 +489,17 @@ func TestRevoke_KillsTokensPushAndLogin(t *testing.T) {
 	e := newEnv(t)
 	d, priv := e.pairDevice(t, RoleClient, "acme")
 	tok := e.login(t, d, priv)
-	p, _ := e.s.Authenticate(t.Context(), tok)
+	p, _, _ := e.s.Authenticate(t.Context(), tok)
 	if _, err := e.s.SetPush(t.Context(), d.ID, PushNtfy, "https://ntfy.example/topic"); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.s.Revoke(t.Context(), d.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := e.s.Authenticate(t.Context(), tok); ok {
+	if _, ok, _ := e.s.Authenticate(t.Context(), tok); ok {
 		t.Fatal("revoked token accepted")
 	}
-	if _, ok := e.s.AuthenticateByID(t.Context(), p.TokenID); ok {
+	if _, ok, _ := e.s.AuthenticateByID(t.Context(), p.TokenID); ok {
 		t.Fatal("revoked token id accepted")
 	}
 	if _, err := e.s.GetPush(t.Context(), d.ID); !errors.Is(err, ErrNotFound) {
@@ -534,7 +534,7 @@ func TestToken_AtMostFiveLiveTokensOldestDropped(t *testing.T) {
 		toks = append(toks, e.login(t, d, priv))
 	}
 	for i, tok := range toks {
-		_, ok := e.s.Authenticate(t.Context(), tok)
+		_, ok, _ := e.s.Authenticate(t.Context(), tok)
 		if want := i >= 2; ok != want {
 			t.Errorf("token %d live=%v want %v", i, ok, want)
 		}
@@ -632,5 +632,22 @@ func TestErrors_NeverCarrySecrets(t *testing.T) {
 	_, _, err = e.s.Token(t.Context(), "dev_x", n, make([]byte, 64))
 	if err == nil || strings.Contains(err.Error(), n) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAuthenticate_DatabaseErrorIsReturnedNotTreatedAsRevoked(t *testing.T) {
+	e := newEnv(t)
+	d, priv := e.pairDevice(t, RoleClient, "acme")
+	tok := e.login(t, d, priv)
+	p, ok, err := e.s.Authenticate(t.Context(), tok)
+	if err != nil || !ok {
+		t.Fatalf("healthy lookup: ok=%v err=%v", ok, err)
+	}
+	_ = e.db.Close()
+	if _, ok, err := e.s.Authenticate(t.Context(), tok); ok || err == nil {
+		t.Fatalf("closed db: ok=%v err=%v, want an error", ok, err)
+	}
+	if _, ok, err := e.s.AuthenticateByID(t.Context(), p.TokenID); ok || err == nil {
+		t.Fatalf("closed db by id: ok=%v err=%v, want an error", ok, err)
 	}
 }

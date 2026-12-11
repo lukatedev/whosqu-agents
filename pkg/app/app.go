@@ -19,8 +19,10 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/admin"
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/devices"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
 	"github.com/lukatedev/whosqu-agents/internal/panel"
+	"github.com/lukatedev/whosqu-agents/internal/push"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/internal/store"
 	"github.com/lukatedev/whosqu-agents/internal/templates"
@@ -61,6 +63,7 @@ type Builder struct {
 	tolerateChannelErrors  bool
 	allowLoopbackProviders bool
 	gatewayOverride        ext.Gateway
+	pushRegistry           push.Registry
 	log                    *slog.Logger
 }
 
@@ -130,6 +133,9 @@ func WithAllowLoopbackProviders(v bool) Option {
 func WithGateway(g ext.Gateway) Option { return func(b *Builder) { b.gatewayOverride = g } }
 func WithLogger(l *slog.Logger) Option { return func(b *Builder) { b.log = l } }
 
+// WithPushRegistry replaces the push delivery adapters (tests inject fakes).
+func WithPushRegistry(r push.Registry) Option { return func(b *Builder) { b.pushRegistry = r } }
+
 // Instance is a fully wired whosqu-agents application ready to run or query.
 type Instance struct {
 	home      config.Home
@@ -144,6 +150,8 @@ type Instance struct {
 	plans     ext.PlanCatalog
 	adminAddr string
 	panelAddr string
+	remote    config.RemoteConfig
+	push      *push.Dispatcher
 	log       *slog.Logger
 }
 
@@ -166,6 +174,12 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 	}
 	if err := home.Init(); err != nil {
 		return nil, err
+	}
+	// An invalid engine.yaml stops startup: a half-applied remote listener
+	// config must never fall back to something looser.
+	engineCfg, err := home.LoadEngineYAML()
+	if err != nil {
+		return nil, fmt.Errorf("app: %w", err)
 	}
 	st, err := store.NewLRU(ctx, home, b.maxOpenTenantDBs)
 	if err != nil {
@@ -306,7 +320,19 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 		return nil, err
 	}
 
+	devStore, err := devices.New(st.Engine(), devices.Options{})
+	if err != nil {
+		_ = eng.Close()
+		_ = brainSup.Close()
+		return nil, err
+	}
+	master := &pushMaster{vaults: vaults}
+	dispatcher := newPushDispatcher(devStore, master, b.pushRegistry, b.log)
+	subscribePush(eng.Events(), dispatcher)
+
 	admSrv, err := admin.New(admin.Options{
+		Devices:     devStore,
+		PushMaster:  master.get,
 		Home:        home,
 		Engine:      eng,
 		Vaults:      vaults,
@@ -348,6 +374,8 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 		plans:     plans,
 		adminAddr: b.adminAddr,
 		panelAddr: b.panelAddr,
+		remote:    engineCfg.Admin.Remote,
+		push:      dispatcher,
 		log:       b.log,
 	}, nil
 }
@@ -402,7 +430,26 @@ func (i *Instance) Run(ctx context.Context) (err error) {
 		})
 	}
 
+	if i.remote.Enabled {
+		listener, err := admin.ListenRemote(i.remote)
+		if err != nil {
+			return fmt.Errorf("app: listen for remote admin: %w", err)
+		}
+		defer listener.Close()
+		endpoints = append(endpoints, endpoint{
+			name:     "remote",
+			listener: listener,
+			server: &http.Server{
+				Handler:           i.adminSrv.RemoteHandler(admin.HostAllowlist(i.remote.AllowedHosts), i.remote.AllowStaticTokens),
+				ReadHeaderTimeout: 5 * time.Second,
+				ReadTimeout:       30 * time.Second,
+				IdleTimeout:       60 * time.Second,
+			},
+		})
+	}
+
 	var wg sync.WaitGroup
+	wg.Go(func() { i.push.Run(ctx) })
 	errs := make(chan error, len(endpoints))
 	for _, ep := range endpoints {
 		wg.Go(func() {

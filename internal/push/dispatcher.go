@@ -14,6 +14,7 @@ import (
 const (
 	coalesceWindow = 10 * time.Second
 	maxRetries     = 3
+	dropLogEvery   = time.Minute
 )
 
 type Options struct {
@@ -29,6 +30,8 @@ type Dispatcher struct {
 	opts    Options
 	queue   chan Event
 	dropped atomic.Uint64
+	// dropLogged is the unix-nano time of the last dropped-events log line.
+	dropLogged atomic.Int64
 
 	mu        sync.Mutex
 	recent    map[deliveryKey]time.Time
@@ -70,8 +73,23 @@ func (d *Dispatcher) Enqueue(event Event) {
 	select {
 	case d.queue <- event:
 	default:
-		d.dropped.Add(1)
+		n := d.dropped.Add(1)
+		d.logDropped(n)
 	}
+}
+
+// logDropped reports the running drop count at most once per dropLogEvery, so
+// a saturated queue is visible without the log becoming the next flood.
+func (d *Dispatcher) logDropped(total uint64) {
+	if d.opts.Log == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := d.dropLogged.Load()
+	if now-last < int64(dropLogEvery) || !d.dropLogged.CompareAndSwap(last, now) {
+		return
+	}
+	d.opts.Log.Warn("push events dropped: queue full", "dropped_total", total)
 }
 
 func (d *Dispatcher) Dropped() uint64 { return d.dropped.Load() }
@@ -102,15 +120,19 @@ func (d *Dispatcher) dispatch(ctx context.Context, event Event) {
 	}
 	targets, err := d.opts.Targets(ctx, event)
 	if err != nil {
-		d.warn(ctx, "push target lookup failed")
+		d.logFailure(ctx, "push target lookup failed", "", event, err)
 		return
 	}
 	for _, target := range targets {
 		if ctx.Err() != nil {
 			return
 		}
-		if d.claim(deliveryKey{target.DeviceID, event.Kind, event.Agent}) {
-			d.deliver(ctx, target, event)
+		key := deliveryKey{target.DeviceID, event.Kind, event.Agent}
+		if d.claim(key) {
+			if !d.deliver(ctx, target, event) {
+				// A failed delivery must not suppress the next event for ten seconds.
+				d.release(key)
+			}
 		}
 	}
 }
@@ -134,32 +156,41 @@ func (d *Dispatcher) claim(key deliveryKey) bool {
 	return true
 }
 
-func (d *Dispatcher) deliver(ctx context.Context, target Target, event Event) {
+func (d *Dispatcher) release(key deliveryKey) {
+	d.mu.Lock()
+	delete(d.recent, key)
+	d.mu.Unlock()
+}
+
+// deliver reports false only when delivery finally failed (not on success,
+// shutdown or a retired device), so the caller can release the claim.
+func (d *Dispatcher) deliver(ctx context.Context, target Target, event Event) bool {
 	for attempt := 0; ctx.Err() == nil; attempt++ {
 		err := d.opts.Registry.Notify(ctx, target, event)
 		if err == nil || ctx.Err() != nil {
-			return
+			return true
 		}
 		var status *HTTPError
 		if errors.As(err, &status) && (status.Status == 404 || status.Status == 410) {
 			if d.opts.Gone != nil {
 				d.opts.Gone(ctx, target.DeviceID)
 			}
-			return
+			return true
 		}
 		delay, retry := retryDelay(err, status, attempt)
 		if !retry || attempt == maxRetries {
-			d.warn(ctx, "push delivery failed")
-			return
+			d.logFailure(ctx, "push delivery failed", target.DeviceID, event, err)
+			return false
 		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return
+			return true
 		case <-timer.C:
 		}
 	}
+	return true
 }
 
 func retryDelay(err error, status *HTTPError, attempt int) (time.Duration, bool) {
@@ -180,9 +211,31 @@ func retryDelay(err error, status *HTTPError, attempt int) (time.Duration, bool)
 	return delay, true
 }
 
-func (d *Dispatcher) warn(ctx context.Context, message string) {
+// ErrorClass reduces an error to a coarse, secret-free label: adapter and
+// callback errors may carry endpoint capabilities, so the text is never logged.
+func ErrorClass(err error) string {
+	var status *HTTPError
+	var network *networkError
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.As(err, &status):
+		switch {
+		case status.Status == 429:
+			return "http_429"
+		case status.Status >= 500:
+			return "http_5xx"
+		}
+		return "http_4xx"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.As(err, &network):
+		return "network"
+	}
+	return "other"
+}
+
+func (d *Dispatcher) logFailure(ctx context.Context, message, device string, event Event, err error) {
 	if d.opts.Log != nil {
-		// Callback and adapter errors may include endpoint capabilities.
-		d.opts.Log.WarnContext(ctx, message)
+		d.opts.Log.WarnContext(ctx, message, "device", device, "kind", event.Kind, "agent", event.Agent, "class", ErrorClass(err))
 	}
 }

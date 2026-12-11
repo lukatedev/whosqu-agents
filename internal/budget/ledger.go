@@ -72,8 +72,9 @@ func (l *Ledger) SetWarnPercent(percent int) {
 func (l *Ledger) WarnPercent() int { return int(l.warn.Load()) }
 
 // SetNotifier registers f for daily-threshold crossings: the warn percent and
-// 100. It reports every reservation that finds the spend at or above a
-// threshold, so the caller deduplicates per day.
+// 100. It reports every settlement that finds the day's settled spend at or
+// above a threshold, and every reservation the daily limit denies (100), so the
+// caller deduplicates per day.
 func (l *Ledger) SetNotifier(f func(day string, percent int)) {
 	if f == nil {
 		l.notify.Store(nil)
@@ -89,7 +90,7 @@ func pctOf(value, limit int64) int {
 	return int(min(value*100/limit, 1000))
 }
 
-// notifyDaily reports the thresholds the day's spend has reached. Failures to
+// notifyDaily reports the thresholds the day's settled spend has reached. Failures to
 // measure are ignored: a warning must never fail a reservation.
 func (l *Ledger) notifyDaily(ctx context.Context, db *sql.DB, day string) {
 	f := l.notify.Load()
@@ -97,11 +98,12 @@ func (l *Ledger) notifyDaily(ctx context.Context, db *sql.DB, day string) {
 	if f == nil || limit == (Amount{}) {
 		return
 	}
+	// Settled spend only: open reservations are estimates that may be released
+	// unused, and counting them would warn about money never spent. Exhaustion
+	// by reservations is reported separately, where Reserve denies.
 	var tokens, cost int64
-	err := db.QueryRowContext(ctx, `SELECT coalesce(sum(tokens),0), coalesce(sum(cost),0) FROM (
-			SELECT input_tokens + output_tokens + thinking_tokens AS tokens, cost_micro_usd AS cost FROM usage WHERE day = ?
-			UNION ALL
-			SELECT tokens, cost_micro_usd FROM budget_reservations WHERE state = 'open' AND day = ?)`, day, day).Scan(&tokens, &cost)
+	err := db.QueryRowContext(ctx, `SELECT coalesce(sum(input_tokens + output_tokens + thinking_tokens),0),
+			coalesce(sum(cost_micro_usd),0) FROM usage WHERE day = ?`, day).Scan(&tokens, &cost)
 	if err != nil {
 		return
 	}
@@ -202,7 +204,6 @@ func (l *Ledger) Reserve(ctx context.Context, id core.Identity, model, purpose, 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	l.notifyDaily(ctx, db, r.day)
 	return r, nil
 }
 
@@ -355,6 +356,9 @@ func (r *Reservation) finish(ctx context.Context, state string, usage core.Usage
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if state == "settled" {
+		l.notifyDaily(ctx, db, r.day)
 	}
 	if delta < 0 {
 		return r.correctHostHold(ctx, delta)

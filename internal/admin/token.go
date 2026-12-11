@@ -34,12 +34,22 @@ const (
 // Principal is an authenticated admin API caller derived strictly from its
 // hashed bearer token in engine.db.
 type Principal struct {
+	// TokenID is the admin token id, or the device id for a device principal so
+	// audit rows and stream caps are keyed by the device, not by a rotating token.
 	TokenID  string
 	Name     string
 	Role     string
 	Scope    string
 	TenantID core.TenantID
+	// DeviceID, DeviceTokenID and Scopes are set only for device principals.
+	// Scopes only ever narrow what Role and Scope already allow.
+	DeviceID      string
+	DeviceTokenID string
+	Scopes        []string
 }
+
+// IsDevice reports whether p authenticated with a device access token.
+func (p Principal) IsDevice() bool { return p.DeviceID != "" }
 
 // IsUnscopedStudio reports whether p is an operator-level unscoped studio token.
 func (p Principal) IsUnscopedStudio() bool {

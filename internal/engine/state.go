@@ -40,12 +40,24 @@ func (e *Engine) SetGlobalPause(ctx context.Context, paused bool) error {
 	if paused {
 		val = "1"
 	}
-	was, _ := e.GlobalPaused(ctx)
-	_, err := e.store.Engine().ExecContext(ctx, `INSERT INTO engine_state (key, value) VALUES (?, ?)
+	was, err := e.GlobalPaused(ctx)
+	if err != nil {
+		return fmt.Errorf("engine: read global pause: %w", err)
+	}
+	// A tenant paused by another switch does not change effective state, so it
+	// publishes nothing. Read before the write; a read failure counts as a
+	// possible change (a spurious status event is harmless, a missing one is not).
+	ids := e.ListTenants()
+	changes := make(map[core.TenantID]bool, len(ids))
+	for _, id := range ids {
+		ps, perr := e.TenantPauseState(ctx, id)
+		changes[id] = was != paused && (perr != nil || !(ps.Config || ps.Studio || ps.Client))
+	}
+	_, err = e.store.Engine().ExecContext(ctx, `INSERT INTO engine_state (key, value) VALUES (?, ?)
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value`, stateGlobalPause, val)
 	if err == nil {
-		for _, id := range e.ListTenants() {
-			if was != paused {
+		for _, id := range ids {
+			if changes[id] {
 				e.publishAgentStatus(id, paused)
 			}
 			if s := e.agent(id); s != nil {

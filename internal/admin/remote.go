@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"golang.org/x/sys/unix"
@@ -77,12 +78,12 @@ func checkVPNInterface(ip netip.Addr, interfaces func() ([]net.Interface, error)
 }
 
 func remoteTLS(cfg config.RemoteTLSConfig) (*tls.Config, error) {
-	key, err := readRemoteKey(cfg.KeyFile)
+	key, err := readRemoteFile(cfg.KeyFile, false)
 	if err != nil {
 		return nil, fmt.Errorf("admin: remote tls.key_file: %w", err)
 	}
 	defer clear(key)
-	cert, err := os.ReadFile(cfg.CertFile)
+	cert, err := readRemoteFile(cfg.CertFile, true)
 	if err != nil {
 		return nil, fmt.Errorf("admin: remote tls.cert_file: %w", err)
 	}
@@ -96,7 +97,7 @@ func remoteTLS(cfg config.RemoteTLSConfig) (*tls.Config, error) {
 		Certificates: []tls.Certificate{pair},
 	}
 	if cfg.RequireClientCert {
-		pem, err := os.ReadFile(cfg.ClientCAFile)
+		pem, err := readRemoteFile(cfg.ClientCAFile, true)
 		if err != nil {
 			return nil, fmt.Errorf("admin: remote tls.client_ca_file: %w", err)
 		}
@@ -110,22 +111,37 @@ func remoteTLS(cfg config.RemoteTLSConfig) (*tls.Config, error) {
 	return result, nil
 }
 
-func readRemoteKey(path string) ([]byte, error) {
+// readRemoteFile reads a TLS file after checking the descriptor itself: not a
+// symlink, a regular file, owned by the daemon's user or root and not writable
+// by group or other (a swapped certificate or CA would defeat the listener).
+// The private key must also be unreadable by group and other; certificates and
+// CAs are public, so reading is allowed.
+func readRemoteFile(path string, publicRead bool) ([]byte, error) {
 	// Check and read the same descriptor so a path replacement cannot bypass the checks.
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	key := os.NewFile(uintptr(fd), path)
-	defer key.Close()
-	info, err := key.Stat()
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("must be a regular file")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || (int(st.Uid) != os.Geteuid() && st.Uid != 0) {
+		return nil, errors.New("must be owned by the daemon user or root")
+	}
+	if publicRead {
+		if info.Mode().Perm()&0o022 != 0 {
+			return nil, errors.New("must not be writable by group or other")
+		}
+	} else if info.Mode().Perm()&0o077 != 0 {
 		return nil, errors.New("must be a regular file with no group or other permissions")
 	}
-	return io.ReadAll(key)
+	return io.ReadAll(f)
 }
 
 // HostAllowlist returns a predicate for exact HTTP Host authority matching.

@@ -100,6 +100,12 @@ func TestF095RouteIsolation(t *testing.T) {
 		"POST /v1/agents/onboard":                                      "studio-unscoped",
 		"POST /v1/agents/{agent}/onboarding/client-token":              "studio-unscoped",
 		"POST /v1/agents/{agent}/ask":                                  "studio-unscoped",
+		"POST /v1/devices/pair":                                        "public",
+		"POST /v1/devices/token":                                       "public",
+		"GET /v1/devices":                                              "studio,client",
+		"DELETE /v1/devices/{id}":                                      "studio,client",
+		"POST /v1/devices/{id}/push":                                   "studio,client",
+		"DELETE /v1/devices/{id}/push":                                 "studio,client",
 	}
 
 	got := s.RouteRoles()
@@ -132,6 +138,7 @@ func TestF095RouteIsolation(t *testing.T) {
 			"{conversation}", "conv1",
 			"{provider}", "gemini",
 			"{request}", "req1",
+			"{id}", "dev_missing",
 		).Replace(path)
 		return method, path
 	}
@@ -157,6 +164,9 @@ func TestF095RouteIsolation(t *testing.T) {
 	for pattern, roles := range expected {
 		if got[pattern] != roles {
 			t.Errorf("%s: roles %q, want %q", pattern, got[pattern], roles)
+		}
+		if roles == "public" {
+			continue // unauthenticated by design; see TestPublicRoutesAreExactlyThePairingPair
 		}
 
 		// 1. Disallowed roles must receive 403.

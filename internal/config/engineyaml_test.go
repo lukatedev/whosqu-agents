@@ -45,6 +45,7 @@ func TestLoadEngineYAMLRejectsInvalidRemoteSettingsEvenWhenDisabled(t *testing.T
 		{"TLS settings in VPN mode", "mode: vpn, tls: {require_client_cert: true, client_ca_file: ca.pem}", "tls settings"},
 		{"missing key", "mode: tls, tls: {cert_file: cert.pem}", "key_file"},
 		{"missing CA", "tls: {require_client_cert: true}", "client_ca_file"},
+		{"CA without require_client_cert", "mode: tls, tls: {cert_file: c.pem, key_file: k.pem, client_ca_file: ca.pem}", "require_client_cert"},
 		{"extra document", "enabled: false}\n---\nadmin: {}\n#", "document"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
