@@ -1,15 +1,21 @@
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
+import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from whosqu_brain import chunk, extract, parsers, sandbox, server
+from whosqu_brain import chunk, extract, gateway, parsers, sandbox, server
 from whosqu_brain.gateway import UnixConnection
 from whosqu_brain.limits import MAX_BYTES, TooLarge
 
@@ -17,6 +23,18 @@ from whosqu_brain.limits import MAX_BYTES, TooLarge
 @pytest.fixture
 def contract():
     return json.loads(Path(__file__).with_name("contract.json").read_text(encoding="utf-8"))
+
+
+def test_brain_module_help():
+    result = subprocess.run(
+        [sys.executable, "-m", "whosqu_brain", "--help"],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--key-fd" in result.stdout
 
 
 def test_chunk_multibyte_small_room(contract):
@@ -132,6 +150,40 @@ def _token(route, raw, key, tenant="synthetic", issued=None):
     claims = f"v1.{int(time.time()) if issued is None else issued}.{tenant}.{nonce}.{digest}"
     mac = hmac.digest(key, f"POST\n{route}\n{claims}".encode(), "sha256").hex()
     return f"Bearer {claims}.{mac}"
+
+
+@pytest.mark.parametrize("status, oversized", [(500, False), (200, True)])
+def test_engine_callback_failure_returns_generic_503(monkeypatch, status, oversized):
+    monkeypatch.setenv("WHOSQU_ENGINE_SOCKET", "/engine/callback.sock")
+    monkeypatch.setattr(
+        gateway,
+        "os",
+        SimpleNamespace(
+            environ=os.environ,
+            path=os.path,
+            lstat=lambda path: SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o700 if path == "/engine" else stat.S_IFSOCK | 0o600
+            ),
+        ),
+    )
+    monkeypatch.setattr(gateway, "MAX_WIRE_BYTES", 32)
+    callback = Mock()
+    callback.getresponse.return_value = SimpleNamespace(
+        status=status, read=io.BytesIO(b"private callback body" + b"x" * (32 if oversized else 0)).read
+    )
+    monkeypatch.setattr(gateway, "UnixConnection", lambda *_args, **_kwargs: callback)
+
+    route = "/v1/setup"
+    key = bytes(range(32))
+    raw = b'{"markdown":"test","callback_token":"test","max_tokens":64}'
+    headers = f"POST {route} HTTP/1.1\r\nAuthorization: {_token(route, raw, key)}\r\n"
+    request = Mock()
+    request.makefile.return_value = io.BytesIO(headers.encode() + f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
+    server.Handler(request, "test", SimpleNamespace(auth=server.Auth(key), embeddings=None))
+    reply = b"".join(call.args[0] for call in request.sendall.call_args_list)
+    head, body = reply.split(b"\r\n\r\n", 1)
+    assert head.splitlines()[0].split()[1] == b"503", reply
+    assert json.loads(body) == {"error": "brain backend unavailable"}
 
 
 def test_server_rejects_unauthenticated_and_foreign_root(tmp_path, monkeypatch, contract):

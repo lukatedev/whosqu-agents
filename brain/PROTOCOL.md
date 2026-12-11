@@ -21,7 +21,7 @@ The Python brain is a stateless helper of the Go engine: it parses documents, ch
 | 403 | Foreign tenant or a filesystem root | `ErrForbidden` | no |
 | 404 | Unknown route | | no |
 | 413 | Payload or response over the limit | `ErrTooLarge` | no |
-| 503 | The sandbox (bubblewrap), the embedding server or the engine callback is unavailable | `ErrUnavailable` (`Retryable`) | yes |
+| 503 | The sandbox (bubblewrap), the embedding server or the engine callback is unavailable. Non-200 and over-wire-limit callback replies return a generic error. | `ErrUnavailable` (`Retryable`) | yes |
 
 Errors carry `{"error": "<short reason>"}` and never any document text. Bad user files are always 400; 503 means infrastructure.
 
@@ -50,4 +50,4 @@ Parsing runs in a child process under bubblewrap: `--unshare-all` (network, PID,
 
 ## Engine callbacks
 
-`WHOSQU_ENGINE_SOCKET` is the absolute path of the engine's callback socket (private directory, mode 0600). The brain POSTs `/v1/generate` with `{call_token, system, input}` and expects 200 `{text}`. The engine resolves the token to the identity of the original request, authorizes it, applies the budget, audits and calls its gateway; identities in request data are never trusted. A grant allows a fixed number of callbacks (1 for extract, 2 for setup), expires after 2 minutes per allowed callback and is revoked when the request that carried it returns. Anything but 200, malformed JSON or more than 10 MiB fails the operation. The input of a callback is limited to 512 KiB by the engine (the brain re-encodes JSON with escapes, so accent-heavy text can approach that limit sooner).
+`WHOSQU_ENGINE_SOCKET` is the absolute path of the engine's callback socket (private directory, mode 0600). The brain POSTs `/v1/generate` with `{call_token, system, input}` and expects 200 `{text}`. The engine resolves the token to the identity of the original request, authorizes it, applies the budget, audits and calls its gateway; identities in request data are never trusted. A grant allows a fixed number of callbacks (1 for extract, 2 for setup), expires after 2 minutes per allowed callback and is revoked when the request that carried it returns. A non-200 callback reply or a reply over the wire limit yields 503 with `brain backend unavailable`; the callback body is never returned. Malformed JSON also fails the operation. The input of a callback is limited to 512 KiB by the engine (the brain re-encodes JSON with escapes, so accent-heavy text can approach that limit sooner).

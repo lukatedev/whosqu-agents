@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import PurePath
 from threading import BoundedSemaphore, Lock
 
-from . import chunk, embed, eval, extract, ragsetup, sandbox
+from . import chunk, embed, eval, extract, gateway, ragsetup, sandbox
 from .limits import MAX_BYTES, MAX_WIRE_BYTES, TooLarge, check_size
 
 ROUTES = frozenset(
@@ -216,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
                 else "invalid brain request or response"
             )
             self.reply(400, {"error": reason})
-        except OSError:
+        except (gateway.CallbackUnavailable, OSError):
             self.reply(503, {"error": "brain backend unavailable"})
 
     def reply(self, status, value):

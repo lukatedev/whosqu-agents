@@ -9,6 +9,10 @@ import stat
 from .limits import MAX_WIRE_BYTES
 
 
+class CallbackUnavailable(Exception):
+    pass
+
+
 class UnixConnection(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -33,7 +37,7 @@ def call(endpoint: str, payload: dict) -> dict:
         response = connection.getresponse()
         raw = response.read(MAX_WIRE_BYTES + 1)
         if response.status != 200 or len(raw) > MAX_WIRE_BYTES:
-            raise ValueError("engine callback failed")
+            raise CallbackUnavailable()
         result = json.loads(raw)
         if not isinstance(result, dict):
             raise TypeError("invalid engine response")
