@@ -104,10 +104,12 @@ overrides:
 contents:
   - src: ./dist/${ARCH}/whosqu
     dst: /usr/bin/whosqu
+    expand: true
     file_info:
       mode: 0755
   - src: ./dist/${ARCH}/whosqu-wa-bridge
     dst: /usr/bin/whosqu-wa-bridge
+    expand: true
     file_info:
       mode: 0755
   - src: ./packaging/whosqu.service
@@ -125,8 +127,10 @@ contents:
       mode: 0644
   - src: ${SUPERDASH_STAGED}/
     dst: /opt/superdash-whosqu/
+    expand: true
   - src: ${SUPERDASH_UNPACKED}/chrome-sandbox
     dst: /opt/superdash-whosqu/chrome-sandbox
+    expand: true
     file_info:
       mode: 04755
       owner: root

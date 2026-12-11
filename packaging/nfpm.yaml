@@ -17,10 +17,12 @@ recommends:
 contents:
   - src: ./dist/${ARCH}/whosqu
     dst: /usr/bin/whosqu
+    expand: true
     file_info:
       mode: 0755
   - src: ./dist/${ARCH}/whosqu-wa-bridge
     dst: /usr/bin/whosqu-wa-bridge
+    expand: true
     file_info:
       mode: 0755
   - src: ./packaging/whosqu.service
