@@ -385,18 +385,6 @@ func (s *Server) handlePutConfig(r *http.Request) (any, error) {
 	return s.reloadAfterWrite(r, tid, map[string]any{"ok": true}), nil
 }
 
-func (s *Server) handleListProfiles(r *http.Request) (any, error) {
-	tid := core.TenantID(r.PathValue("agent"))
-	a, err := s.opts.Home.LoadAgent(tid)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, core.ErrNotFound
-		}
-		return nil, err
-	}
-	return map[string]any{"profiles": a.Profiles}, nil
-}
-
 func (s *Server) handlePutProfile(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
 	pid := r.PathValue("profile")

@@ -33,6 +33,8 @@ const (
 // so does any route added later until it is classified here.
 var readRoutes = map[string]bool{
 	"GET /v1/status":                                               true,
+	"GET /v1/branding":                                             true,
+	"GET /v1/agents/{agent}/client-settings":                       true,
 	"GET /v1/agents":                                               true,
 	"GET /v1/agents/{agent}":                                       true,
 	"GET /v1/agents/{agent}/profiles":                              true,

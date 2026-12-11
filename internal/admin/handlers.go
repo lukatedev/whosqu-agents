@@ -79,11 +79,13 @@ func (s *Server) handlePutBusiness(r *http.Request) (any, error) {
 	if err := biz.Validate(); err != nil {
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
-	data, err := json.MarshalIndent(biz, "", "  ")
-	if err != nil {
-		return nil, err
+	// A client may only change the fields its plan allows.
+	if isClient(r) {
+		if err := s.checkClientBusinessWrite(tid, biz); err != nil {
+			return nil, err
+		}
 	}
-	if err := writeTenantFileAtomic(s.opts.Home, tid, "business.json", data); err != nil {
+	if err := s.saveBusiness(tid, biz); err != nil {
 		return nil, err
 	}
 	if message := s.reloadSaved(r, tid); message != "" {
@@ -139,6 +141,10 @@ func (s *Server) handleLogs(r *http.Request) (any, error) {
 
 func (s *Server) handleUsage(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
+	spec := s.tenantPlan(tid)
+	if isClient(r) && !spec.ClientManagesKeys() {
+		return s.clientUsageSummary(r, tid, spec)
+	}
 	days := 30
 	if raw := r.URL.Query().Get("days"); raw != "" {
 		if d, err := strconv.Atoi(raw); err == nil && d > 0 && d <= 365 {
@@ -168,7 +174,7 @@ func (s *Server) handleUsage(r *http.Request) (any, error) {
 		}
 		out = append(out, u)
 	}
-	return map[string]any{"usage": out}, rows.Err()
+	return map[string]any{"billing_mode": billingModeName(spec), "usage": out}, rows.Err()
 }
 
 func (s *Server) handleCloudAPIUsage(r *http.Request) (any, error) {
@@ -209,6 +215,14 @@ func (s *Server) handleCloudAPIUsage(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.hideCosts(r, tid) {
+		out := make([]clientCloudUsage, 0, len(usage))
+		for _, u := range usage {
+			out = append(out, clientCloudUsage{Account: u.Account, PhoneNumberID: u.PhoneNumberID, Month: u.Month,
+				Timezone: u.Timezone, ServiceMessages: u.ServiceMessages, TemplateMessages: u.TemplateMessages})
+		}
+		return map[string]any{"cloudapi": out}, nil
+	}
 	return map[string]any{"cloudapi": usage}, nil
 }
 
@@ -224,6 +238,9 @@ func (s *Server) handleReport(r *http.Request) (any, error) {
 		FROM usage_rollup WHERE tenant_id = ? AND day LIKE ?`, string(tid), month+"-%").Scan(&reqs, &cost)
 	if err != nil {
 		return nil, err
+	}
+	if s.hideCosts(r, tid) {
+		return map[string]any{"agent": string(tid), "month": month, "requests": reqs}, nil
 	}
 	return map[string]any{"agent": string(tid), "month": month, "requests": reqs, "cost_micro_usd": cost}, nil
 }

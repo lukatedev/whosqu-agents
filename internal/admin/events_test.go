@@ -23,6 +23,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/store"
 	"github.com/lukatedev/whosqu-agents/internal/store/migrations"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
+	"github.com/lukatedev/whosqu-agents/pkg/ext"
 )
 
 type evEnv struct {
@@ -269,7 +270,9 @@ func TestEvents_UnscopedStudioSeesAllAndMayNarrowByAgent(t *testing.T) {
 }
 
 func TestEvents_RoleFilteringAndLeadRedaction(t *testing.T) {
-	e := newEvEnv(t, events.Options{}, time.Minute)
+	// A client sees budget warnings only on a byok plan; see
+	// TestEvents_StudioHostedClientNeverSeesBudgetWarnings.
+	e := newEvEnvWith(t, events.Options{}, time.Minute, planTune(t, "own", "byok-plan", ext.BillingBYOK, nil))
 	client := e.open(t, e.url, "client-own", "", "")
 	lead := e.open(t, e.url, "lead", "", "")
 	studio := e.open(t, e.url, "studio", "", "")

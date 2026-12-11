@@ -3,7 +3,10 @@
 // erasure handlers.
 package assemble
 
-import "github.com/lukatedev/whosqu-agents/pkg/ext"
+import (
+	"github.com/lukatedev/whosqu-agents/internal/svgsafe"
+	"github.com/lukatedev/whosqu-agents/pkg/ext"
+)
 
 // DefaultBranding is the neutral open-core ext.BrandingProvider.
 type DefaultBranding struct{}
@@ -13,7 +16,7 @@ var (
 	_ ext.RichBrandingProvider = DefaultBranding{}
 )
 
-const defaultLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 128 128" width="32" height="32" aria-hidden="true"><rect x="16" y="16" width="128" height="128" rx="32" fill="#4338ca"/><circle cx="76" cy="74" r="30" fill="none" stroke="#ffffff" stroke-width="12"/><path d="M106 74 V122" fill="none" stroke="#ffffff" stroke-width="12" stroke-linecap="round"/><circle cx="76" cy="74" r="7" fill="#fbbf24"/></svg>`
+const defaultLogoSVG = svgsafe.FallbackMark
 
 func (DefaultBranding) BrandName() string { return "whosqu-agents" }
 

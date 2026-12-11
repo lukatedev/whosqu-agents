@@ -267,8 +267,12 @@ func TestPanel_LogoSVGIsIsolatedInImage(t *testing.T) {
 					t.Errorf("logo content appeared directly in the document: %q", raw)
 				}
 			}
-			if got := countLogoImages(body, logo); got != tc.count {
-				t.Errorf("found %d logo images, want %d", got, tc.count)
+			// A hostile logo is replaced by the fallback mark, never embedded.
+			if got := countLogoImages(body, logo); got != 0 {
+				t.Errorf("hostile logo embedded %d times", got)
+			}
+			if got := countLogoImages(body, fallbackLogoSVG); got != tc.count {
+				t.Errorf("found %d fallback logo images, want %d", got, tc.count)
 			}
 		})
 	}

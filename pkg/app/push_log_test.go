@@ -50,7 +50,7 @@ func TestPushDispatcher_TargetLookupFailureIsLogged(t *testing.T) {
 	_ = db.Close() // every lookup now fails
 	synctest.Test(t, func(t *testing.T) {
 		var buf bytes.Buffer
-		d := newPushDispatcher(devs, &pushMaster{}, nil, slog.New(slog.NewTextHandler(&buf, nil)))
+		d := newPushDispatcher(devs, &pushMaster{}, nil, slog.New(slog.NewTextHandler(&buf, nil)), nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() { d.Run(ctx); close(done) }()

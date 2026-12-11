@@ -63,6 +63,23 @@ func (s *Server) CloseStreams() {
 	}
 }
 
+// EventHiddenFor reports whether an event of kind must not reach a principal of
+// role for agent even though the role may see the kind in general: budget
+// thresholds reveal cost, so a client on a studio_hosted plan never gets them.
+func (s *Server) EventHiddenFor(agent, role, kind string) bool {
+	return role == RoleClient && kind == bus.BudgetWarning && !s.tenantPlan(core.TenantID(agent)).ClientManagesKeys()
+}
+
+func without(kinds map[string]struct{}, drop string) map[string]struct{} {
+	out := make(map[string]struct{}, len(kinds))
+	for k := range kinds {
+		if k != drop {
+			out[k] = struct{}{}
+		}
+	}
+	return out
+}
+
 func kindsForRole(role string) map[string]struct{} {
 	switch role {
 	case RoleLead:
@@ -151,6 +168,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, p Principa
 		return
 	}
 	filter, code := eventFilter(p, r.URL.Query().Get("agent"))
+	if code == 0 && s.EventHiddenFor(string(p.TenantID), p.Role, bus.BudgetWarning) {
+		filter.Kinds = without(filter.Kinds, bus.BudgetWarning)
+	}
 	switch code {
 	case http.StatusNotFound:
 		s.auditDecision(r.Context(), p, eventsPattern, r.URL.Path, code)

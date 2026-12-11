@@ -327,9 +327,6 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 		return nil, err
 	}
 	master := &pushMaster{vaults: vaults}
-	dispatcher := newPushDispatcher(devStore, master, b.pushRegistry, b.log)
-	subscribePush(eng.Events(), dispatcher)
-
 	admSrv, err := admin.New(admin.Options{
 		Devices:     devStore,
 		PushMaster:  master.get,
@@ -337,6 +334,7 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 		Engine:      eng,
 		Vaults:      vaults,
 		Plans:       plans,
+		Branding:    branding,
 		KeyVerifier: admin.ProviderKeyVerifier(),
 		Redact:      eng.Redact,
 		ToolDef:     eng.ToolDef,
@@ -347,6 +345,10 @@ func (b *Builder) Build(ctx context.Context) (*Instance, error) {
 		_ = brainSup.Close()
 		return nil, err
 	}
+	// Push shares the stream's per-caller event rules (a studio_hosted client
+	// never gets budget thresholds), so the dispatcher needs the admin server.
+	dispatcher := newPushDispatcher(devStore, master, b.pushRegistry, b.log, admSrv.EventHiddenFor)
+	subscribePush(eng.Events(), dispatcher)
 
 	panelSrv, err := panel.New(panel.Options{
 		AdminHandler:   admSrv,

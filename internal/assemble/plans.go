@@ -32,7 +32,7 @@ type plansFile struct {
 
 // DefaultPlans returns neutral generic plan tiers with bounded defaults.
 func DefaultPlans() map[string]ext.PlanSpec {
-	return map[string]ext.PlanSpec{
+	plans := map[string]ext.PlanSpec{
 		"development": {
 			Name:                "development",
 			DailyAIRequests:     500,
@@ -78,6 +78,29 @@ func DefaultPlans() map[string]ext.PlanSpec {
 			MaxProfiles:         16,
 		},
 	}
+	// The open-core tiers let the client bring their own keys and edit every
+	// whitelisted business setting; hosted editions override this in plans.yaml.
+	for name, spec := range plans {
+		spec.BillingMode = ext.BillingBYOK
+		spec.ClientAllowedSettings = config.ClientSettingKeys()
+		plans[name] = spec
+	}
+	return plans
+}
+
+// validatePlanSpec rejects an unknown non-empty billing mode and setting names
+// outside the client whitelist. An empty mode is allowed and fails closed to
+// studio_hosted for clients.
+func validatePlanSpec(name string, spec ext.PlanSpec) error {
+	if spec.BillingMode != "" && !spec.BillingMode.Valid() {
+		return fmt.Errorf("assemble: plans.yaml plan %q: unknown billing_mode %q", name, spec.BillingMode)
+	}
+	for _, key := range spec.ClientAllowedSettings {
+		if !config.IsClientSettingKey(key) {
+			return fmt.Errorf("assemble: plans.yaml plan %q: unknown client_allowed_settings entry %q", name, key)
+		}
+	}
+	return nil
 }
 
 // LoadPlanCatalog loads optional $WHOSQU_HOME/plans.yaml merged over DefaultPlans.
@@ -104,6 +127,9 @@ func LoadPlanCatalog(home config.Home) (*PlanCatalog, error) {
 				}
 				if spec.OwnerReservePercent == 0 {
 					spec.OwnerReservePercent = 25
+				}
+				if err := validatePlanSpec(name, spec); err != nil {
+					return nil, err
 				}
 				plans[name] = spec
 			}

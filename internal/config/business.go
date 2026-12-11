@@ -79,6 +79,26 @@ type Business struct {
 	Tone           string    `json:"tone"`
 }
 
+// clientSettingKeys is the one whitelist of business settings a client may be
+// allowed to edit, in display order: exactly the JSON keys of Business. Nothing
+// else (timezone, plan, models, tools, approvers, budget) is ever client-editable.
+var clientSettingKeys = []string{
+	"name", "description", "address", "phone", "payment_methods", "delivery_info", "hours", "faq", "tone",
+}
+
+// ClientSettingKeys returns a copy of the client-editable settings whitelist.
+func ClientSettingKeys() []string { return append([]string(nil), clientSettingKeys...) }
+
+// IsClientSettingKey reports whether key is on the client settings whitelist.
+func IsClientSettingKey(key string) bool {
+	for _, k := range clientSettingKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
 // DefaultBusiness returns an empty closed business profile with default tone and closed days.
 func DefaultBusiness() Business {
 	closed := DayHours{Closed: true}

@@ -180,7 +180,7 @@ func TestAdminPolicy_SimulateHasNoSideEffects(t *testing.T) {
 	before, _ := os.ReadFile(e.policyPath("tenant-a"))
 	tools := e.do(e.root, http.MethodGet, "/v1/agents/tenant-a/profiles", "")
 	var prof struct {
-		Profiles []core.Profile `json:"profiles"`
+		Profiles []ProfileView `json:"profiles"`
 	}
 	_ = json.Unmarshal(tools.Body.Bytes(), &prof)
 

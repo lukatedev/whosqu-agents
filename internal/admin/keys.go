@@ -2,6 +2,7 @@ package admin
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
@@ -16,16 +17,71 @@ func providerSecretRef(provider string) (string, bool) {
 	return gateway.ProviderSecretRef(provider)
 }
 
-func (s *Server) handleListKeys(r *http.Request) (any, error) {
-	tid := core.TenantID(r.PathValue("agent"))
+type keyProviderView struct {
+	Provider   string `json:"provider"`
+	Configured bool   `json:"configured"`
+}
+
+// keyProviders lists the gateway's BYOK providers with whether a key is stored.
+// It reports only presence, never key material or vault references.
+func keyProviders(refs []string) []keyProviderView {
+	out := []keyProviderView{}
+	for _, name := range gateway.KnownProviders() {
+		ref, ok := gateway.ProviderSecretRef(name)
+		if !ok {
+			continue
+		}
+		out = append(out, keyProviderView{Provider: name, Configured: slices.Contains(refs, ref)})
+	}
+	return out
+}
+
+func (s *Server) tenantRefs(r *http.Request, tid core.TenantID) ([]string, error) {
 	if s.opts.Vaults == nil {
-		return map[string]any{"keys": []string{}}, nil
+		return []string{}, nil
 	}
 	refs, err := s.opts.Vaults.Refs(r.Context(), tid)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"keys": refs}, nil
+	if refs == nil {
+		refs = []string{}
+	}
+	return refs, nil
+}
+
+// handleListKeys: studio gets the vault refs and the provider list; a client
+// (byok only) never sees refs, since the vault also holds channel secrets.
+func (s *Server) handleListKeys(r *http.Request) (any, error) {
+	tid := core.TenantID(r.PathValue("agent"))
+	if err := s.requireKeyAccess(r, tid); err != nil {
+		return nil, err
+	}
+	refs, err := s.tenantRefs(r, tid)
+	if err != nil {
+		return nil, err
+	}
+	if isClient(r) {
+		return map[string]any{"providers": keyProviders(refs)}, nil
+	}
+	return map[string]any{"keys": refs, "providers": keyProviders(refs)}, nil
+}
+
+func (s *Server) handleGetKey(r *http.Request) (any, error) {
+	tid := core.TenantID(r.PathValue("agent"))
+	if err := s.requireKeyAccess(r, tid); err != nil {
+		return nil, err
+	}
+	provider := r.PathValue("provider")
+	ref, ok := providerSecretRef(provider)
+	if !ok {
+		return nil, errStatus(http.StatusBadRequest, "unsupported provider")
+	}
+	refs, err := s.tenantRefs(r, tid)
+	if err != nil {
+		return nil, err
+	}
+	return keyProviderView{Provider: provider, Configured: slices.Contains(refs, ref)}, nil
 }
 
 // handlePutKey verifies a submitted customer API key WITHOUT holding any server
@@ -34,6 +90,9 @@ func (s *Server) handleListKeys(r *http.Request) (any, error) {
 // can never pollute global or cross-tenant redaction state!).
 func (s *Server) handlePutKey(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
+	if err := s.requireKeyAccess(r, tid); err != nil {
+		return nil, err
+	}
 	if s.opts.KeyVerifier == nil {
 		return nil, errStatus(http.StatusNotImplemented, "key verification unavailable")
 	}
@@ -77,6 +136,9 @@ func (s *Server) handlePutKey(r *http.Request) (any, error) {
 
 func (s *Server) handleVerifyKey(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
+	if err := s.requireKeyAccess(r, tid); err != nil {
+		return nil, err
+	}
 	if s.opts.KeyVerifier == nil {
 		return nil, errStatus(http.StatusNotImplemented, "key verification unavailable")
 	}
@@ -101,6 +163,9 @@ func (s *Server) handleVerifyKey(r *http.Request) (any, error) {
 
 func (s *Server) handleDeleteKey(r *http.Request) (any, error) {
 	tid := core.TenantID(r.PathValue("agent"))
+	if err := s.requireKeyAccess(r, tid); err != nil {
+		return nil, err
+	}
 	if s.opts.Vaults == nil {
 		return nil, errStatus(http.StatusServiceUnavailable, "vault unavailable")
 	}

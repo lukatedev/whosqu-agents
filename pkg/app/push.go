@@ -78,7 +78,8 @@ func (m *masterFailureLog) log(l *slog.Logger, device, kind, agent string, err e
 
 // newPushDispatcher wires the dispatcher's target lookup and device removal to
 // the device registry.
-func newPushDispatcher(devs *devices.Store, master *pushMaster, reg push.Registry, log *slog.Logger) *push.Dispatcher {
+// hidden (optional) reports events a role must not be pushed for one agent.
+func newPushDispatcher(devs *devices.Store, master *pushMaster, reg push.Registry, log *slog.Logger, hidden func(agent, role, kind string) bool) *push.Dispatcher {
 	masterLog := &masterFailureLog{}
 	return push.New(push.Options{
 		Registry: reg,
@@ -98,7 +99,8 @@ func newPushDispatcher(devs *devices.Store, master *pushMaster, reg push.Registr
 			for _, row := range rows {
 				// Same kind filter as the event stream: push never reveals an
 				// event the device could not read there.
-				if !slices.Contains(row.Scopes, devices.ScopePush) || !admin.EventKindVisible(string(row.Role), ev.Kind) {
+				if !slices.Contains(row.Scopes, devices.ScopePush) || !admin.EventKindVisible(string(row.Role), ev.Kind) ||
+					(hidden != nil && hidden(ev.Agent, string(row.Role), ev.Kind)) {
 					continue
 				}
 				t := push.Target{DeviceID: row.DeviceID, Kind: string(row.Kind), Endpoint: row.Endpoint}

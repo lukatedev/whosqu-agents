@@ -5,14 +5,14 @@ import (
 	"html/template"
 	"net/http"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/svgsafe"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 )
 
-const fallbackLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 128 128" width="32" height="32" aria-hidden="true"><rect x="16" y="16" width="128" height="128" rx="32" fill="#4338ca"/><circle cx="76" cy="74" r="30" fill="none" stroke="#ffffff" stroke-width="12"/><path d="M106 74 V122" fill="none" stroke="#ffffff" stroke-width="12" stroke-linecap="round"/><circle cx="76" cy="74" r="7" fill="#fbbf24"/></svg>`
+const fallbackLogoSVG = svgsafe.FallbackMark
 
 type agentCard struct {
 	ID       string
@@ -773,11 +773,9 @@ func (s *Server) theme() brandTheme {
 		if rt.SecondaryAccentColor != "" {
 			bt.SecondaryAccent = rt.SecondaryAccentColor
 		}
-		if len(rt.LogoSVG) <= 64<<10 {
-			if svg := strings.TrimSpace(rt.LogoSVG); strings.HasPrefix(svg, "<svg") {
-				logo = svg
-			}
-		}
+		// The same strict allowlist as GET /v1/branding: any violation gives
+		// the fallback mark, never partial output.
+		logo = svgsafe.Or(rt.LogoSVG)
 	}
 	// Encode SVG bytes into a fixed-scheme URL used only as an image source.
 	bt.LogoURL = template.URL("data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(logo)))

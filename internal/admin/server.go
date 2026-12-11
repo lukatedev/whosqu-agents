@@ -87,6 +87,9 @@ type Options struct {
 	// PushMaster returns the 32-byte master key that derives webhook push
 	// secrets. Optional: without it webhook registration answers 503.
 	PushMaster func(context.Context) ([]byte, error)
+	// Branding feeds GET /v1/branding. Optional: the neutral open-core
+	// branding is used when nil.
+	Branding ext.BrandingProvider
 }
 
 // Server serves the loopback Admin JSON API.
@@ -155,6 +158,9 @@ func New(o Options) (*Server, error) {
 		redact = audit.Redact
 	}
 	o.Redact = redact
+	if o.Branding == nil {
+		o.Branding = assemble.DefaultBranding{}
+	}
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
@@ -397,6 +403,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, pattern, role
 // use because the handler filters by the caller's tenant.
 var tenantFilteredRoutes = map[string]bool{
 	"GET /v1/status":               true,
+	"GET /v1/branding":             true,
 	eventsPattern:                  true,
 	"GET /v1/devices":              true,
 	"DELETE /v1/devices/{id}":      true,
@@ -525,6 +532,7 @@ func classifyError(err error) (int, string) {
 func (s *Server) registerRoutes() {
 	// Engine status & global controls
 	s.handle("GET /v1/status", "studio,lead,client", s.handleStatus)
+	s.handle("GET /v1/branding", "studio,lead,client", s.handleBranding)
 	s.handleStream(eventsPattern, "studio,lead,client", s.handleEvents)
 	s.registerDeviceRoutes()
 	s.handle("POST /v1/pause", "studio-unscoped", s.handleGlobalPause)
@@ -541,7 +549,7 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /v1/agents/{agent}/config", "studio-unscoped", s.handlePutConfig)
 
 	// Profiles, routes, channels (structural writes = studio-unscoped)
-	s.handle("GET /v1/agents/{agent}/profiles", "studio", s.handleListProfiles)
+	s.handle("GET /v1/agents/{agent}/profiles", "studio,client", s.handleListProfiles)
 	s.handle("PUT /v1/agents/{agent}/profiles/{profile}", "studio-unscoped", s.handlePutProfile)
 	s.handle("DELETE /v1/agents/{agent}/profiles/{profile}", "studio-unscoped", s.handleDeleteProfile)
 	s.handle("GET /v1/agents/{agent}/profiles/{profile}/policy", "studio-unscoped", s.handleGetPolicy)
@@ -561,6 +569,8 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /v1/agents/{agent}/resume", "studio,client", s.handleResumeAgent)
 	s.handle("GET /v1/agents/{agent}/business", "studio,client", s.handleGetBusiness)
 	s.handle("PUT /v1/agents/{agent}/business", "studio,client", s.handlePutBusiness)
+	s.handle("GET /v1/agents/{agent}/client-settings", "studio,client", s.handleGetClientSettings)
+	s.handle("PUT /v1/agents/{agent}/client-settings", "studio,client", s.handlePutClientSettings)
 
 	// Logs, usage, reports, budget (PUT /budget = studio-unscoped per D6!)
 	s.handle("GET /v1/agents/{agent}/logs", "studio", s.handleLogs)
@@ -603,10 +613,12 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /v1/agents/{agent}/handoffs/{conversation}", "studio", s.handleReleaseHandoff)
 
 	// Per-tenant BYOK keys (lock released before HTTP verification)
-	s.handle("GET /v1/agents/{agent}/keys", "studio", s.handleListKeys)
-	s.handle("PUT /v1/agents/{agent}/keys/{provider}", "studio", s.handlePutKey)
-	s.handle("POST /v1/agents/{agent}/keys/{provider}/verify", "studio", s.handleVerifyKey)
-	s.handle("DELETE /v1/agents/{agent}/keys/{provider}", "studio", s.handleDeleteKey)
+	// A client reaches them only on a byok plan (checked first in each handler).
+	s.handle("GET /v1/agents/{agent}/keys", "studio,client", s.handleListKeys)
+	s.handle("GET /v1/agents/{agent}/keys/{provider}", "studio,client", s.handleGetKey)
+	s.handle("PUT /v1/agents/{agent}/keys/{provider}", "studio,client", s.handlePutKey)
+	s.handle("POST /v1/agents/{agent}/keys/{provider}/verify", "studio,client", s.handleVerifyKey)
+	s.handle("DELETE /v1/agents/{agent}/keys/{provider}", "studio,client", s.handleDeleteKey)
 
 	// Onboarding (client-token minting = studio-unscoped per D6!)
 	s.handle("POST /v1/agents/onboard", "studio-unscoped", s.handleCreateAgent)

@@ -74,7 +74,8 @@ func TestRouteScopes_EveryAuthenticatedRouteHasExactlyOneScope(t *testing.T) {
 func TestRouteScopes_AllRoutesPinned(t *testing.T) {
 	want := map[string]string{
 		"GET /v1/events": "events",
-		"GET /v1/status": "read", "GET /v1/agents": "read", "GET /v1/agents/{agent}": "read",
+		"GET /v1/status": "read", "GET /v1/agents": "read", "GET /v1/branding": "read",
+		"GET /v1/agents/{agent}/client-settings": "read", "GET /v1/agents/{agent}": "read",
 		"GET /v1/agents/{agent}/profiles": "read", "GET /v1/agents/{agent}/routes": "read",
 		"GET /v1/agents/{agent}/usage": "read", "GET /v1/agents/{agent}/report": "read",
 		"GET /v1/agents/{agent}/approvals": "read", "GET /v1/agents/{agent}/conversations": "read",
@@ -88,7 +89,7 @@ func TestRouteScopes_AllRoutesPinned(t *testing.T) {
 		"GET /v1/agents/{agent}/config":                            "write", "GET /v1/agents/{agent}/config-view": "write",
 		"GET /v1/agents/{agent}/profiles/{profile}/policy": "write", "GET /v1/agents/{agent}/contacts/{contact}/export": "write",
 		"GET /v1/agents/{agent}/logs": "write", "GET /v1/agents/{agent}/contacts": "write", "GET /v1/agents/{agent}/keys": "write",
-		"GET /v1/agents/{agent}/kb": "write", "GET /v1/agents/{agent}/budget": "write", "GET /v1/agents/{agent}/channels": "write",
+		"GET /v1/agents/{agent}/kb": "write", "GET /v1/agents/{agent}/budget": "write", "GET /v1/agents/{agent}/keys/{provider}": "write", "GET /v1/agents/{agent}/channels": "write",
 		"GET /v1/agents/{agent}/business": "write", "GET /v1/support-requests": "write",
 		"GET /v1/agents/{agent}/usage/cloudapi": "write", "GET /v1/agents/{agent}/cloudapi/templates/{key}": "write",
 	}

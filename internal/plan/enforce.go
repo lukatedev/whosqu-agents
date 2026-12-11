@@ -79,6 +79,24 @@ func New(store ext.Store, catalog ext.PlanCatalog, tenant core.Tenant, cfg Confi
 	return &Enforcer{store: store, id: tenant.ID, spec: spec, cfg: cfg, zone: zone}, nil
 }
 
+// DayKey is the plan counter day for now in the tenant's timezone. Every plan
+// counter reader and writer derives the day here.
+func DayKey(zone *time.Location, now time.Time) string {
+	return now.In(zone).Format(time.DateOnly)
+}
+
+// UsedAIRequests reads today's ai_requests plan counter from a tenant database.
+// A day without a row has used none.
+func UsedAIRequests(ctx context.Context, db *sql.DB, zone *time.Location, now time.Time) (int, error) {
+	var n int
+	err := db.QueryRowContext(ctx, `SELECT count FROM plan_counters WHERE day = ? AND kind = 'ai_requests'`,
+		DayKey(zone, now)).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return n, err
+}
+
 func (e *Enforcer) validate(id core.Identity) error {
 	if !id.Valid() || id.Tenant != e.id {
 		return core.ErrInvalidIdentity
@@ -134,7 +152,7 @@ func (e *Enforcer) consume(ctx context.Context, id core.Identity, kind string, t
 		return err
 	}
 	return e.Write(ctx, id, func(tx *sql.Tx) error {
-		day := time.Now().In(e.zone).Format(time.DateOnly)
+		day := DayKey(e.zone, time.Now())
 		if senderMax > 0 {
 			result, err := tx.ExecContext(ctx, `INSERT INTO plan_sender_counters(day, principal, kind, count)
 				VALUES (?, ?, ?, 1) ON CONFLICT(day, principal, kind) DO UPDATE SET count = count + 1 WHERE count < ?`,
@@ -184,7 +202,7 @@ func (e *Enforcer) refund(ctx context.Context, id core.Identity, kind string, te
 		return err
 	}
 	defer tx.Rollback()
-	day := time.Now().In(e.zone).Format(time.DateOnly)
+	day := DayKey(e.zone, time.Now())
 	if senderMax > 0 {
 		if _, err := tx.ExecContext(ctx, `UPDATE plan_sender_counters SET count = count - 1
 			WHERE day = ? AND principal = ? AND kind = ? AND count > 0`, day, id.Principal, kind); err != nil {
