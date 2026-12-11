@@ -528,3 +528,33 @@ func TestUpgradeHome_DryRunSucceedsOnGoodHome(t *testing.T) {
 		t.Fatalf("dry-run touched the destination: %v", statErr)
 	}
 }
+
+func TestMigrateV1_DeviceTablesAreNewInV1StartEmptyAndLegacyNamesAreNotIgnored(t *testing.T) {
+	ctx := context.Background()
+	src := buildLegacy(t, "engine", 4, engineSeed)
+	dst := filepath.Join(t.TempDir(), "engine.db")
+	rep, err := UpgradeEngineDB(ctx, src, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openNew(t, dst)
+	for _, tbl := range []string{"devices", "device_pair_codes", "device_tokens", "device_push"} {
+		if _, has := rep.Rows[tbl]; has {
+			t.Fatalf("%s reported as copied", tbl)
+		}
+		if n := count(t, db, "SELECT count(*) FROM "+tbl); n != 0 {
+			t.Fatalf("%s holds %d rows, want 0", tbl, n)
+		}
+	}
+
+	// A legacy table that happens to share a new name must not be dropped silently.
+	bad := buildLegacy(t, "engine", 4, engineSeed)
+	execOn(t, bad, "CREATE TABLE devices (legacy_note TEXT); INSERT INTO devices VALUES ('x');")
+	out := filepath.Join(t.TempDir(), "engine.db")
+	if _, err := UpgradeEngineDB(ctx, bad, out); err == nil || !strings.Contains(err.Error(), "devices") {
+		t.Fatalf("legacy devices table silently ignored: %v", err)
+	}
+	if _, statErr := os.Lstat(out); statErr == nil {
+		t.Fatal("destination left behind")
+	}
+}
