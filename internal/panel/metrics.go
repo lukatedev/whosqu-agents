@@ -29,9 +29,40 @@ type convPreview struct {
 
 type approvalView struct {
 	ID        string    `json:"id"`
+	Profile   string    `json:"profile"`
+	Channel   string    `json:"channel"`
 	Tool      string    `json:"tool"`
 	Summary   string    `json:"summary"`
+	Execution bool      `json:"execution"`
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// hostedUsage is the only usage a client on a studio_hosted plan sees: requests
+// against the plan limit, never costs, tokens or models.
+type hostedUsage struct {
+	Used, Limit, Percent int
+	HasLimit             bool
+}
+
+func (h *hostedUsage) add(used, limit int) {
+	h.Used += used
+	h.Limit += limit
+	h.HasLimit = h.Limit > 0
+	h.Percent = 0
+	if h.HasLimit {
+		h.Percent = min(100, max(0, h.Used*100/h.Limit))
+	}
+}
+
+// usageReply is the union of both usage shapes of GET /v1/agents/{id}/usage.
+type usageReply struct {
+	Usage []struct {
+		Day          string `json:"day"`
+		Requests     int    `json:"requests"`
+		CostMicroUSD int64  `json:"cost_micro_usd"`
+	} `json:"usage"`
+	RequestsUsed  *int `json:"requests_used"`
+	RequestsLimit int  `json:"requests_limit"`
 }
 
 func agentInitials(name string) string {
@@ -79,14 +110,14 @@ func (s *Server) populateDashboardMetrics(ctx context.Context, se *sessionEntry,
 
 	for _, ag := range d.Agents[:limit] {
 		if code, data, err := s.callAdmin(ctx, se.cred(), http.MethodGet, "/v1/agents/"+ag.ID+"/usage?days=30", nil); err == nil && code == http.StatusOK {
-			var u struct {
-				Usage []struct {
-					Day          string `json:"day"`
-					Requests     int    `json:"requests"`
-					CostMicroUSD int64  `json:"cost_micro_usd"`
-				} `json:"usage"`
-			}
+			var u usageReply
 			if json.Unmarshal(data, &u) == nil {
+				if u.RequestsUsed != nil {
+					if d.HostedUsage == nil {
+						d.HostedUsage = &hostedUsage{}
+					}
+					d.HostedUsage.add(*u.RequestsUsed, u.RequestsLimit)
+				}
 				for _, row := range u.Usage {
 					if row.Day == today {
 						d.MessagesToday += row.Requests

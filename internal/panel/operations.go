@@ -32,11 +32,10 @@ type operationsData struct {
 	brandTheme
 	CSRF, AgentID, Screen, Title, Subtitle string
 	ActiveNav, ActiveTab                   string
+	Role                                   string `json:"-"`
 	Studio, CanOnboard                     bool
 	Token                                  string
 	Contacts                               []panelContact `json:"contacts"`
-	Keys                                   []string       `json:"keys"`
-	Approvals                              []approvalView `json:"approvals"`
 	Logs                                   []panelLog     `json:"logs"`
 	ConsentCount, OptOutCount              int
 	ErrorLogCount, DenyLogCount            int
@@ -52,8 +51,6 @@ func (s *Server) operationsPage(w http.ResponseWriter, r *http.Request) {
 	meta := map[string][2]string{
 		"onboarding": {"Onboarding", "Create agents or mint scoped client tokens."},
 		"contacts":   {"Contacts", "Manage customer consent, opt-outs, and Ley 1581 exports."},
-		"keys":       {"Provider keys", "Verify, store, or remove encrypted model provider keys."},
-		"approvals":  {"Approvals", "Review and decide pending human-in-the-loop tool requests."},
 		"logs":       {"Logs", "Inspect recent policy decisions and execution audit entries."},
 	}[screen]
 	title, subtitle := meta[0], meta[1]
@@ -72,6 +69,7 @@ func (s *Server) operationsPage(w http.ResponseWriter, r *http.Request) {
 		Screen:     screen,
 		Title:      title,
 		Subtitle:   subtitle,
+		Role:       se.role,
 		Studio:     se.role == admin.RoleStudio,
 		CanOnboard: se.role == admin.RoleStudio && se.scope == admin.ScopeUnscoped,
 		ActiveTab:  screen,
@@ -164,25 +162,6 @@ func (s *Server) operationsSubmit(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-	case "keys":
-		provider := r.PostFormValue("provider")
-		switch provider {
-		case "gemini", "anthropic", "openai", "opencode-go":
-			switch action {
-			case "save":
-				method, path = http.MethodPut, base+"/keys/"+provider
-				body = map[string]string{"key": r.PostFormValue("key")}
-			case "verify":
-				path = base + "/keys/" + provider + "/verify"
-			case "delete":
-				method, path = http.MethodDelete, base+"/keys/"+provider
-			}
-		}
-	case "approvals":
-		if id := r.PostFormValue("id"); operationID.MatchString(id) && (action == "approve" || action == "deny") {
-			path = base + "/approvals/" + id
-			body = map[string]bool{"approve": action == "approve"}
-		}
 	}
 	if path == "" {
 		http.Error(w, "Invalid action or missing confirmation.", http.StatusBadRequest)
@@ -209,6 +188,7 @@ func (s *Server) operationsSubmit(w http.ResponseWriter, r *http.Request) {
 			Subtitle:   "Copy this token now. It is only displayed once.",
 			ActiveNav:  "agents",
 			ActiveTab:  "onboarding",
+			Role:       se.role,
 			Studio:     se.role == admin.RoleStudio,
 			CanOnboard: true,
 			Token:      response.Token,
@@ -277,11 +257,11 @@ var operationsTmpl = template.Must(template.New("operations").Funcs(templateFunc
         <p class="page-sub">{{if .AgentID}}<span class="mono">{{.AgentID}}</span> · {{end}}{{.Subtitle}}</p>
       </div>
       <div class="head-actions">
-        {{if .AgentID}}<a class="btn secondary" href="/panel/agents/{{.AgentID}}">Overview</a>{{else}}<a class="btn secondary" href="/panel/agents">All agents</a>{{end}}
+        {{if not .AgentID}}<a class="btn secondary" href="/panel/agents">All agents</a>{{end}}
       </div>
     </div>
 
-    {{if and .AgentID .Studio}}{{template "agenttabs" .}}{{end}}
+    {{if .AgentID}}{{template "agenttabs" .}}{{end}}
 
     {{if eq .Screen "onboarding"}}
       <section class="card narrow">
@@ -382,87 +362,6 @@ var operationsTmpl = template.Must(template.New("operations").Funcs(templateFunc
         </div>
         {{else}}
         <p class="empty-state">No contacts.</p>
-        {{end}}
-      </section>
-
-    {{else if eq .Screen "keys"}}
-      <div class="grid-2">
-        <section class="card">
-          <div class="card-head">
-            <h2 class="card-title">Stored key references</h2>
-            <span class="pill neutral">{{len .Keys}} stored</span>
-          </div>
-          {{if .Keys}}
-          <ul class="clean-list">
-            {{range .Keys}}
-            <li class="list-row">
-              <span class="mono" style="font-weight:600;font-size:var(--text-sm)">{{.}}</span>
-              <span class="pill ok">Configured</span>
-            </li>
-            {{end}}
-          </ul>
-          {{else}}
-          <p class="empty-state">No provider keys stored.</p>
-          {{end}}
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2 class="card-title">Manage provider key</h2></div>
-          <form method="post">
-            <input type="hidden" name="csrf" value="{{.CSRF}}">
-            <label for="provider">Provider</label>
-            <select id="provider" name="provider">
-              <option value="gemini">Gemini</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="openai">OpenAI</option>
-              <option value="opencode-go">OpenCode Go</option>
-            </select>
-            <label for="api-key">New API key</label>
-            <input id="api-key" name="key" type="password" autocomplete="new-password">
-            <div class="actions">
-              <button name="action" value="save">Verify and save</button>
-              <button class="secondary" name="action" value="verify">Verify stored key</button>
-              <button class="danger" name="action" value="delete">Delete stored key</button>
-            </div>
-          </form>
-        </section>
-      </div>
-
-    {{else if eq .Screen "approvals"}}
-      <section class="card">
-        <div class="card-head">
-          <h2 class="card-title">Pending approvals</h2>
-          <span class="pill{{if gt (len .Approvals) 0}} warn{{else}} neutral{{end}}">{{len .Approvals}} pending</span>
-        </div>
-        {{if .Approvals}}
-        <div class="grid-cards">
-          {{range .Approvals}}
-          <article class="card" style="box-shadow:none;background:var(--surface-2)">
-            <div class="card-head" style="margin-bottom:var(--sp-2)">
-              <h3 class="card-title" style="font-size:var(--text-base)">{{.Tool}}</h3>
-              <span class="pill warn">Pending</span>
-            </div>
-            <p class="mono" style="font-size:var(--text-xs);margin:0 0 var(--sp-2)">{{.Summary}}</p>
-            <p class="muted" style="font-size:var(--text-xs);margin:0">
-              Expires <time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{.ExpiresAt.UTC.Format "Jan 2, 15:04 UTC"}}</time>
-            </p>
-            <form method="post" class="actions">
-              <input type="hidden" name="csrf" value="{{$.CSRF}}">
-              <input type="hidden" name="id" value="{{.ID}}">
-              <button class="sm" name="action" value="approve">Approve</button>
-              <button class="danger sm" name="action" value="deny">Deny</button>
-            </form>
-          </article>
-          {{end}}
-        </div>
-        {{else}}
-        <div class="empty-state">
-          <span class="empty-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-          </span>
-          <span class="empty-title">No pending approvals.</span>
-          <span class="empty-hint">Sensitive tool requests requiring human review will appear here.</span>
-        </div>
         {{end}}
       </section>
 

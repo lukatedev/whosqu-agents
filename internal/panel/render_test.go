@@ -102,8 +102,8 @@ func TestPanel_DashboardMetricsAndAgentsList(t *testing.T) {
 				_, _ = w.Write([]byte(`{
 					"ok":true,"role":"studio","scope":"unscoped","sandbox_ok":true,"brain_state":"running",
 					"tenants":{
-						"shop":{"name":"Acme Shop","plan":"pro","paused":{},"channels":{"whatsapp:main":"ready"}},
-						"clinic":{"name":"City Clinic","plan":"starter","paused":{"studio":true}}
+						"shop":{"name":"Acme Shop","plan":"pro","paused":false,"channels":{"whatsapp:main":"ready"}},
+						"clinic":{"name":"City Clinic","plan":"starter","paused":true}
 					}
 				}`))
 			case "/v1/agents/shop/usage":
@@ -307,4 +307,25 @@ func countLogoImages(body, svg string) int {
 		}
 	}
 	return count
+}
+
+type hostileColourBrand struct{ customRichBrand }
+
+func (hostileColourBrand) PanelTheme() ext.Theme {
+	return ext.Theme{AccentColor: "red;}</style><script>x()</script>"}
+}
+func (hostileColourBrand) RichPanelTheme() ext.RichTheme {
+	return ext.RichTheme{AccentColor: "url(javascript:x)", SecondaryAccentColor: "#fff;background:url(//evil.example)"}
+}
+
+func TestPanel_BrandAccentColoursPassSvgsafeColorOrFallBack(t *testing.T) {
+	p := &Server{branding: hostileColourBrand{}}
+	bt := p.theme()
+	if bt.Accent != "#4338ca" || bt.SecondaryAccent != "#fbbf24" {
+		t.Fatalf("hostile colours leaked: accent %q secondary %q", bt.Accent, bt.SecondaryAccent)
+	}
+	q := &Server{branding: customRichBrand{}}
+	if bt := q.theme(); bt.Accent != "#0f766e" || bt.SecondaryAccent != "#f59e0b" {
+		t.Fatalf("valid colours dropped: %q %q", bt.Accent, bt.SecondaryAccent)
+	}
 }

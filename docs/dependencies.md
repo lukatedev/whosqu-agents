@@ -11,7 +11,7 @@ Verified against the module cache with Go 1.27.4, `CGO_ENABLED=0`, linux/amd64 a
 | `modernc.org/sqlite` (+ `/vec`) | v1.63.0 | BSD-3-Clause; SQLite public domain; sqlite-vec MIT | Storage, FTS5, vector search without CGO |
 | `modernc.org/libc` | v1.80.1 (pinned by the driver) | BSD-3-Clause | Required exact match |
 | `github.com/mdp/qrterminal/v3` | v3.2.1 | MIT | Pairing QR code rendering in the CLI |
-| `rsc.io/qr` (indirect) | v0.2.0 | BSD-3-Clause | Required by qrterminal |
+| `rsc.io/qr` | v0.2.0 | BSD-3-Clause | PNG QR code drawn server-side by the panel for WhatsApp linked-device pairing (no JavaScript); also required by qrterminal |
 | `github.com/modelcontextprotocol/go-sdk` | v1.8.0 | Apache-2.0 / MIT (in transition) | MCP client; negotiated protocol 2026-07-28 in memory |
 | `github.com/google/jsonschema-go` | v0.4.3 (the version the MCP SDK requires) | MIT | Tool argument and template schema validation |
 | `github.com/robfig/cron/v3` | v3.0.1 (2020) | MIT | Cron expression parser only |

@@ -4,7 +4,7 @@ import "net/http"
 
 func (s *Server) handleStyles(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	_, _ = w.Write([]byte(panelCSS))
+	_, _ = w.Write([]byte(panelCSS + configCSS))
 }
 
 func (s *Server) handleScript(w http.ResponseWriter, r *http.Request) {

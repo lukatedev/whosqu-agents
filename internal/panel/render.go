@@ -60,6 +60,7 @@ type dashboardData struct {
 	Chart1M            chartPanel
 	ApprovalPreviews   []approvalPreview
 	RecentConvs        []convPreview
+	HostedUsage        *hostedUsage
 }
 
 type agentViewData struct {
@@ -76,7 +77,11 @@ type agentViewData struct {
 	CostTodayFormatted string
 	BudgetSubtitle     string
 	LastActivity       int64
+	Role               string
+	HostedUsage        *hostedUsage
 	Business           config.Business
+	Editable           map[string]bool
+	BusinessLocked     bool
 	Tones              []string
 	Notice             string
 }
@@ -120,6 +125,12 @@ const sharedPartials = `
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       <span>Agents</span>
     </a>
+    {{if or (eq .Role "studio") (eq .Role "client")}}
+    <a class="nav-item" href="/panel/devices"{{if eq .ActiveNav "devices"}} aria-current="page"{{end}}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>
+      <span>Devices</span>
+    </a>
+    {{end}}
     {{if .CanOnboard}}
     <a class="nav-item" href="/panel/onboarding"{{if eq .ActiveNav "onboarding"}} aria-current="page"{{end}}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
@@ -164,14 +175,32 @@ const sharedPartials = `
   <a class="tab" href="/panel/agents/{{.AgentID}}"{{if eq .ActiveTab "overview"}} aria-current="page"{{end}}>Overview</a>
   {{if .Studio}}
   <a class="tab" href="/panel/agents/{{.AgentID}}/contacts"{{if eq .ActiveTab "contacts"}} aria-current="page"{{end}}>Contacts</a>
+  {{end}}
+  {{if or .Studio (eq .Role "client")}}
   <a class="tab" href="/panel/agents/{{.AgentID}}/keys"{{if eq .ActiveTab "keys"}} aria-current="page"{{end}}>Provider keys</a>
   <a class="tab" href="/panel/agents/{{.AgentID}}/approvals"{{if eq .ActiveTab "approvals"}} aria-current="page"{{end}}>Approvals</a>
+  {{end}}
+  {{if .Studio}}
   <a class="tab" href="/panel/agents/{{.AgentID}}/logs"{{if eq .ActiveTab "logs"}} aria-current="page"{{end}}>Logs</a>
   {{end}}
   {{if .CanOnboard}}
+  <a class="tab" href="/panel/agents/{{.AgentID}}/policy"{{if eq .ActiveTab "policy"}} aria-current="page"{{end}}>Policy</a>
+  <a class="tab" href="/panel/agents/{{.AgentID}}/whatsapp"{{if eq .ActiveTab "whatsapp"}} aria-current="page"{{end}}>WhatsApp</a>
   <a class="tab" href="/panel/agents/{{.AgentID}}/onboarding"{{if eq .ActiveTab "onboarding"}} aria-current="page"{{end}}>Client tokens</a>
   {{end}}
 </nav>
+{{end}}
+
+{{define "usagebar"}}
+<div class="usage">
+  <p class="usage-line"><strong>{{.Used}}</strong>{{if .HasLimit}} of {{.Limit}}{{end}} requests used today</p>
+  {{if .HasLimit}}
+  <progress class="meter" max="100" value="{{.Percent}}" aria-label="Requests used today">{{.Percent}}%</progress>
+  <p class="usage-note">{{.Percent}}% of today's limit</p>
+  {{else}}
+  <p class="usage-note">This plan has no daily request limit.</p>
+  {{end}}
+</div>
 {{end}}
 `
 
@@ -259,9 +288,9 @@ var (
             {{if .GlobalPaused}}Global paused{{else}}Running{{end}}
           </span>
         </div>
-        <p class="overview-status">
+        {{if ne .Role "client"}}<p class="overview-status">
           Sandbox: {{if .SandboxOK}}OK{{else}}Unavailable{{end}}{{if .BrainState}} · Brain: {{.BrainState}}{{end}}{{if .Role}} · Role: {{.Role}}{{end}}
-        </p>
+        </p>{{end}}
         <div class="overview-tiles">
           <div class="overview-tile">
             <div class="overview-tile-val">{{.ActiveCount}}</div>
@@ -278,6 +307,14 @@ var (
         </div>
       </section>
 
+      {{if .HostedUsage}}
+      <section class="card" aria-label="Requests today">
+        <div class="card-head"><h2 class="card-title">Requests today</h2></div>
+        {{template "usagebar" .HostedUsage}}
+      </section>
+      {{end}}
+
+      {{if .Studio}}
       <section class="card" aria-label="Pending approvals preview">
         <div class="card-head">
           <h2 class="card-title">Approvals preview</h2>
@@ -305,9 +342,11 @@ var (
         </div>
         {{end}}
       </section>
+      {{end}}
     </div>
 
     <section class="grid-4" aria-label="Key metrics">
+      {{if not .HostedUsage}}
       <article class="card kpi-card">
         <div class="kpi-top">
           <span class="kpi-icon" aria-hidden="true">
@@ -344,6 +383,8 @@ var (
         </div>
       </article>
 
+      {{end}}
+      {{if .Studio}}
       <article class="card kpi-card{{if gt .PendingApprovals 0}} card-accent{{end}}">
         <div class="kpi-top">
           <span class="kpi-icon warn" aria-hidden="true">
@@ -373,9 +414,11 @@ var (
           </div>
         </div>
       </article>
+      {{end}}
     </section>
 
     <div class="grid-dash">
+      {{if not .HostedUsage}}
       <section class="card" data-chart-card aria-label="Usage over time">
         <div class="card-head">
           <div>
@@ -429,6 +472,7 @@ var (
           {{end}}
         </div>
       </section>
+      {{end}}
 
       <section class="card" aria-label="Recent conversations">
         <div class="card-head">
@@ -498,6 +542,10 @@ var (
                     <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/approvals">Approvals</a>
                     <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/logs">Logs</a>
                     <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/keys">Provider keys</a>
+                    {{if $.CanOnboard}}
+                    <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/policy">Policy</a>
+                    <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/whatsapp">WhatsApp</a>
+                    {{end}}
                   </div>
                   {{end}}
                 </div>
@@ -612,6 +660,10 @@ var (
                     <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/approvals">Approvals</a>
                     <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/logs">Logs</a>
                     <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/keys">Provider keys</a>
+                    {{if $.CanOnboard}}
+                    <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/policy">Policy</a>
+                    <a class="menu-item" role="menuitem" href="/panel/agents/{{.ID}}/whatsapp">WhatsApp</a>
+                    {{end}}
                   </div>
                   {{end}}
                 </div>
@@ -673,7 +725,7 @@ var (
       </div>
     </div>
 
-    {{if .Studio}}{{template "agenttabs" .}}{{end}}
+    {{template "agenttabs" .}}
 
     {{if eq .Notice "reload-required"}}<p class="alert" role="status">Profile saved. The engine could not reload it.</p>
     {{else if .Notice}}<p class="alert ok" role="status">Updated ({{.Notice}}).</p>{{end}}
@@ -685,28 +737,30 @@ var (
         </div>
         <form method="post" action="/panel/agents/{{.AgentID}}/business">
           <input type="hidden" name="csrf" value="{{.CSRF}}">
+          {{if .BusinessLocked}}<p class="hint">Your plan does not allow editing the read-only fields.</p>{{end}}
           <label for="name">Business name</label>
-          <input id="name" name="name" value="{{.Business.Name}}" required>
+          <input id="name" name="name" value="{{.Business.Name}}" required{{if not (index .Editable "name")}} readonly{{end}}>
           <label for="description">Description</label>
-          <textarea id="description" name="description" rows="3">{{.Business.Description}}</textarea>
+          <textarea id="description" name="description" rows="3"{{if not (index .Editable "description")}} readonly{{end}}>{{.Business.Description}}</textarea>
           <div class="grid-2">
             <div>
               <label for="address">Address</label>
-              <input id="address" name="address" value="{{.Business.Address}}">
+              <input id="address" name="address" value="{{.Business.Address}}"{{if not (index .Editable "address")}} readonly{{end}}>
             </div>
             <div>
               <label for="phone">Phone</label>
-              <input id="phone" name="phone" value="{{.Business.Phone}}">
+              <input id="phone" name="phone" value="{{.Business.Phone}}"{{if not (index .Editable "phone")}} readonly{{end}}>
             </div>
           </div>
           <label for="payment_methods">Payment methods</label>
-          <input id="payment_methods" name="payment_methods" value="{{.Business.PaymentMethods}}">
+          <input id="payment_methods" name="payment_methods" value="{{.Business.PaymentMethods}}"{{if not (index .Editable "payment_methods")}} readonly{{end}}>
           <label for="delivery_info">Delivery info</label>
-          <textarea id="delivery_info" name="delivery_info" rows="2">{{.Business.DeliveryInfo}}</textarea>
+          <textarea id="delivery_info" name="delivery_info" rows="2"{{if not (index .Editable "delivery_info")}} readonly{{end}}>{{.Business.DeliveryInfo}}</textarea>
           <label for="tone">Reply tone</label>
-          <select id="tone" name="tone">
+          <select id="tone"{{if not (index .Editable "tone")}} disabled{{else}} name="tone"{{end}}>
             {{range .Tones}}<option value="{{.}}"{{if eq . $.Business.Tone}} selected{{end}}>{{.}}</option>{{end}}
           </select>
+          {{if not (index .Editable "tone")}}<input type="hidden" name="tone" value="{{.Business.Tone}}">{{end}}
           <div class="actions"><button type="submit">Save profile</button></div>
         </form>
       </section>
@@ -733,10 +787,14 @@ var (
           </li>
           <li class="list-row">
             <span class="muted">Usage today</span>
+            {{if .HostedUsage}}
+            <div class="usage-cell">{{template "usagebar" .HostedUsage}}</div>
+            {{else}}
             <div style="text-align:right">
               <div style="font-weight:600">{{.MessagesToday}} msg · {{.CostTodayFormatted}}</div>
               <div class="muted" style="font-size:var(--text-xs)">{{.BudgetSubtitle}}</div>
             </div>
+            {{end}}
           </li>
           <li class="list-row">
             <span class="muted">Last activity</span>
@@ -750,12 +808,17 @@ var (
 </body></html>`))
 )
 
-func (s *Server) accent() string {
-	t := s.branding.PanelTheme()
-	if t.AccentColor != "" {
-		return t.AccentColor
+// colorOr passes a branding colour through the strict svgsafe check; anything
+// that is not #rgb or #rrggbb falls back to def.
+func colorOr(c, def string) string {
+	if v := svgsafe.Color(c); v != "" {
+		return v
 	}
-	return "#4338ca"
+	return def
+}
+
+func (s *Server) accent() string {
+	return colorOr(s.branding.PanelTheme().AccentColor, "#4338ca")
 }
 
 func (s *Server) theme() brandTheme {
@@ -767,12 +830,8 @@ func (s *Server) theme() brandTheme {
 	logo := fallbackLogoSVG
 	if rb, ok := s.branding.(ext.RichBrandingProvider); ok {
 		rt := rb.RichPanelTheme()
-		if rt.AccentColor != "" {
-			bt.Accent = rt.AccentColor
-		}
-		if rt.SecondaryAccentColor != "" {
-			bt.SecondaryAccent = rt.SecondaryAccentColor
-		}
+		bt.Accent = colorOr(rt.AccentColor, bt.Accent)
+		bt.SecondaryAccent = colorOr(rt.SecondaryAccentColor, bt.SecondaryAccent)
 		// The same strict allowlist as GET /v1/branding: any violation gives
 		// the fallback mark, never partial output.
 		logo = svgsafe.Or(rt.LogoSVG)

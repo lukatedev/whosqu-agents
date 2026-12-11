@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -168,6 +169,20 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /panel/", s.handleDashboard)
 	s.mux.HandleFunc("GET /panel/agents", s.handleAgentsList)
 	s.mux.HandleFunc("GET /panel/agents/{agent}", s.handleAgentView)
+	s.mux.HandleFunc("GET /panel/agents/{agent}/policy", s.policyPage)
+	s.mux.HandleFunc("POST /panel/agents/{agent}/policy", s.policySubmit)
+	s.mux.HandleFunc("GET /panel/agents/{agent}/whatsapp", s.whatsAppPage)
+	s.mux.HandleFunc("POST /panel/agents/{agent}/whatsapp", s.whatsAppSubmit)
+	s.mux.HandleFunc("GET /panel/agents/{agent}/keys", s.keysPage)
+	s.mux.HandleFunc("POST /panel/agents/{agent}/keys", s.keysSubmit)
+	s.mux.HandleFunc("GET /panel/agents/{agent}/keys/{provider}/remove", s.keyRemovePage)
+	s.mux.HandleFunc("POST /panel/agents/{agent}/keys/{provider}/remove", s.keyRemoveSubmit)
+	s.mux.HandleFunc("GET /panel/agents/{agent}/approvals", s.approvalsPage)
+	s.mux.HandleFunc("POST /panel/agents/{agent}/approvals", s.approvalsSubmit)
+	s.mux.HandleFunc("GET /panel/devices", s.devicesPage)
+	s.mux.HandleFunc("POST /panel/devices", s.devicesSubmit)
+	s.mux.HandleFunc("GET /panel/devices/{id}/revoke", s.deviceRevokePage)
+	s.mux.HandleFunc("POST /panel/devices/{id}/revoke", s.deviceRevokeSubmit)
 	s.mux.HandleFunc("GET /panel/agents/{agent}/{screen}", s.operationsPage)
 	s.mux.HandleFunc("POST /panel/agents/{agent}/{screen}", s.operationsSubmit)
 	s.mux.HandleFunc("GET /panel/agents/{agent}/contacts/{contact}/export", s.contactDownload)
@@ -183,7 +198,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "no-store")
 
 	// Reject any request smuggling bearer tokens or CSRF tokens in the URL query string!
@@ -449,7 +464,9 @@ func (s *Server) verifyPOST(w http.ResponseWriter, r *http.Request, se *sessionE
 
 func (s *Server) callAdmin(ctx context.Context, cred adminCred, method, path string, body any) (int, []byte, error) {
 	var bodyReader io.Reader
-	if body != nil {
+	if raw, ok := body.(rawBody); ok {
+		bodyReader = bytes.NewReader(raw)
+	} else if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return 0, nil, err
@@ -468,7 +485,7 @@ func (s *Server) callAdmin(ctx context.Context, cred adminCred, method, path str
 			req.Header.Set("Authorization", "Bearer "+cred.token)
 		}
 		if body != nil {
-			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Type", bodyContentType(body))
 		}
 		rw := newBufferResponseWriter()
 		s.opts.AdminHandler.ServeHTTP(rw, req)
@@ -484,7 +501,7 @@ func (s *Server) callAdmin(ctx context.Context, cred adminCred, method, path str
 	}
 	req.Header.Set("Authorization", "Bearer "+cred.token)
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", bodyContentType(body))
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -493,6 +510,13 @@ func (s *Server) callAdmin(ctx context.Context, cred adminCred, method, path str
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	return resp.StatusCode, data, err
+}
+
+func bodyContentType(body any) string {
+	if _, ok := body.(rawBody); ok {
+		return "text/plain; charset=utf-8"
+	}
+	return "application/json"
 }
 
 type bufferResponseWriter struct {
@@ -601,14 +625,9 @@ type statusPayload struct {
 	SandboxOK    bool   `json:"sandbox_ok"`
 	BrainState   string `json:"brain_state"`
 	Tenants      map[string]struct {
-		Name   string `json:"name"`
-		Plan   string `json:"plan"`
-		Paused struct {
-			Global bool `json:"global"`
-			Config bool `json:"config"`
-			Studio bool `json:"studio"`
-			Client bool `json:"client"`
-		} `json:"paused"`
+		Name     string            `json:"name"`
+		Plan     string            `json:"plan"`
+		Paused   bool              `json:"paused"`
 		Channels map[string]string `json:"channels"`
 	} `json:"tenants"`
 }
@@ -631,7 +650,7 @@ func (s *Server) fetchStatus(ctx context.Context, cred adminCred) (statusPayload
 			Name:     name,
 			Initials: agentInitials(name),
 			Plan:     t.Plan,
-			Paused:   t.Paused.Global || t.Paused.Config || t.Paused.Studio || t.Paused.Client,
+			Paused:   t.Paused,
 			Channels: len(t.Channels),
 		})
 	}
@@ -710,10 +729,14 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid business profile response.", http.StatusBadGateway)
 		return
 	}
+	editable := s.editableBusinessFields(r.Context(), se, agentID)
 	view := agentViewData{
 		CSRF:               se.csrf,
 		AgentID:            agentID,
 		Business:           biz,
+		Editable:           editable,
+		BusinessLocked:     len(editable) < len(businessFormFields),
+		Role:               se.role,
 		Studio:             se.role == "studio",
 		CanOnboard:         se.role == "studio" && se.scope == "unscoped",
 		Tones:              config.ValidTones(),
@@ -724,7 +747,7 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 	if st, _, err := s.fetchStatus(r.Context(), se.cred()); err == nil {
 		if t, ok := st.Tenants[agentID]; ok {
 			view.Plan = t.Plan
-			view.Paused = t.Paused.Global || t.Paused.Config || t.Paused.Studio || t.Paused.Client
+			view.Paused = t.Paused
 			for ch := range t.Channels {
 				view.ChannelNames = append(view.ChannelNames, ch)
 			}
@@ -733,14 +756,12 @@ func (s *Server) handleAgentView(w http.ResponseWriter, r *http.Request) {
 	}
 	today := s.now().UTC().Format(time.DateOnly)
 	if code, data, err := s.callAdmin(r.Context(), se.cred(), http.MethodGet, "/v1/agents/"+agentID+"/usage?days=1", nil); err == nil && code == http.StatusOK {
-		var u struct {
-			Usage []struct {
-				Day          string `json:"day"`
-				Requests     int    `json:"requests"`
-				CostMicroUSD int64  `json:"cost_micro_usd"`
-			} `json:"usage"`
-		}
+		var u usageReply
 		if json.Unmarshal(data, &u) == nil {
+			if u.RequestsUsed != nil {
+				view.HostedUsage = &hostedUsage{}
+				view.HostedUsage.add(*u.RequestsUsed, u.RequestsLimit)
+			}
 			var costMicro int64
 			for _, row := range u.Usage {
 				if row.Day == today {
@@ -805,6 +826,38 @@ func (s *Server) handleAgentToggle(w http.ResponseWriter, r *http.Request, actio
 	http.Redirect(w, r, "/panel/agents/"+agentID+"?notice="+action+"d", http.StatusSeeOther)
 }
 
+// businessFormFields are the business settings the profile form carries.
+var businessFormFields = []string{"name", "description", "address", "phone", "payment_methods", "delivery_info", "tone"}
+
+// editableBusinessFields is the set of form fields the session may change. A
+// studio session may change all of them; a client only what its plan allows, as
+// reported by GET client-settings. Any failure leaves the client with none.
+func (s *Server) editableBusinessFields(ctx context.Context, se *sessionEntry, agentID string) map[string]bool {
+	out := map[string]bool{}
+	if se.role != "client" {
+		for _, k := range businessFormFields {
+			out[k] = true
+		}
+		return out
+	}
+	code, data, err := s.callAdmin(ctx, se.cred(), http.MethodGet, "/v1/agents/"+agentID+"/client-settings", nil)
+	if err != nil || code != http.StatusOK {
+		return out
+	}
+	var v struct {
+		Editable []string `json:"editable"`
+	}
+	if json.Unmarshal(data, &v) != nil {
+		return out
+	}
+	for _, k := range v.Editable {
+		if slices.Contains(businessFormFields, k) {
+			out[k] = true
+		}
+	}
+	return out
+}
+
 func (s *Server) handleAgentBusiness(w http.ResponseWriter, r *http.Request) {
 	se, ok := s.requireSession(w, r)
 	if !ok {
@@ -818,14 +871,23 @@ func (s *Server) handleAgentBusiness(w http.ResponseWriter, r *http.Request) {
 	if !s.verifyPOST(w, r, se) {
 		return
 	}
+	// Start from the stored profile so hours, FAQ and every field the form does
+	// not carry (or the plan does not let a client edit) are kept as they are.
 	biz := config.DefaultBusiness()
-	biz.Name = r.PostFormValue("name")
-	biz.Description = r.PostFormValue("description")
-	biz.Address = r.PostFormValue("address")
-	biz.Phone = r.PostFormValue("phone")
-	biz.PaymentMethods = r.PostFormValue("payment_methods")
-	biz.DeliveryInfo = r.PostFormValue("delivery_info")
-	biz.Tone = r.PostFormValue("tone")
+	gcode, cur, gerr := s.callAdmin(r.Context(), se.cred(), http.MethodGet, "/v1/agents/"+agentID+"/business", nil)
+	if gerr != nil || gcode >= 400 || json.Unmarshal(cur, &biz) != nil {
+		http.Error(w, "failed to save business profile", http.StatusBadRequest)
+		return
+	}
+	editable := s.editableBusinessFields(r.Context(), se, agentID)
+	for key, dst := range map[string]*string{
+		"name": &biz.Name, "description": &biz.Description, "address": &biz.Address, "phone": &biz.Phone,
+		"payment_methods": &biz.PaymentMethods, "delivery_info": &biz.DeliveryInfo, "tone": &biz.Tone,
+	} {
+		if editable[key] {
+			*dst = r.PostFormValue(key)
+		}
+	}
 	if biz.Tone == "" {
 		biz.Tone = "formal"
 	}
