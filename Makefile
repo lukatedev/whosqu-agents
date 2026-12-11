@@ -32,12 +32,12 @@ packages: release
 	git archive --format=tar.gz --prefix=whosqu-agents-$(VERSION)/ -o dist/packages/whosqu-agents-$(VERSION)-src.tar.gz HEAD
 	cd dist/packages && sha256sum *.pkg.tar.zst *.deb *.rpm whosqu-agents-$(VERSION)-src.tar.gz > SHA256SUMS.txt
 
-# Combined engine and prebuilt SuperDash desktop packages.
+# Combined engine and prebuilt SuperDash desktop packages. abspath: nfpm rejects globs that contain "..".
 SUPERDASH_DIR ?= ../superdash-whosqu
 packages-desktop: release
 	@mkdir -p dist/packages-desktop
 	@set -e; for arch in amd64 arm64; do \
-		case $$arch in amd64) unpacked="$(SUPERDASH_DIR)/release/linux-unpacked" ;; arm64) unpacked="$(SUPERDASH_DIR)/release/linux-arm64-unpacked" ;; esac; \
+		case $$arch in amd64) unpacked="$(abspath $(SUPERDASH_DIR))/release/linux-unpacked" ;; arm64) unpacked="$(abspath $(SUPERDASH_DIR))/release/linux-arm64-unpacked" ;; esac; \
 		if [ ! -d "$$unpacked" ]; then echo "Missing SuperDash unpacked tree: $$unpacked" >&2; exit 1; fi; \
 		if [ ! -f "$$unpacked/chrome-sandbox" ]; then echo "Missing SuperDash chrome-sandbox: $$unpacked/chrome-sandbox" >&2; exit 1; fi; \
 		if [ ! -f "$$unpacked/superdash-whosqu" ]; then echo "Missing SuperDash executable: $$unpacked/superdash-whosqu" >&2; exit 1; fi; \
