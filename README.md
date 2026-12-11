@@ -63,7 +63,7 @@ The package map and the contract-freeze rules are in [`CLAUDE.md`](CLAUDE.md).
 > - **Precompiled packages** (recommended): ready-to-install packages for **Arch Linux** (`.pkg.tar.zst`), **Debian / Ubuntu** (`.deb`), and **Fedora / RHEL** (`.rpm`), plus `SHA256SUMS.txt`.
 > - **Compile from source**: if you want to build from source, download the **`whosqu-agents-<version>-src.tar.gz`** attached to the release instead of cloning `main`.
 >
-> We do not use separate pre-releases; each GitHub Release is an approved milestone as we iterate toward a stable `1.0.0`. See [`docs/releases.md`](docs/releases.md) for install commands and checksum verification.
+> We do not use separate pre-releases; each GitHub Release is an approved milestone as we iterate toward a stable `1.0.0`. See [`docs/releases.md`](docs/releases.md) for install commands and checksum verification. For the combined engine and SuperDash package, see [`docs/desktop-package.md`](docs/desktop-package.md).
 
 ## Setup
 

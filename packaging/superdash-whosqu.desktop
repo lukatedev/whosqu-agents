@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SuperDash Whosqu
+Comment=Whosqu desktop dashboard
+Exec=superdash-whosqu
+Icon=superdash-whosqu
+Terminal=false
+Categories=Utility;

@@ -4,7 +4,7 @@ GOCACHE     ?= /tmp/whosqu-go-cache
 export GOCACHE
 PKGS        ?= ./...
 
-.PHONY: build release packages test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval bench-capacity
+.PHONY: build release packages packages-desktop test test-race test-bridge vet fmt-check vuln py-lint py-test e2e fleet-e2e verify-scrub predeploy bench-retrieval bench-capacity
 
 # Dev build: native architecture, fixed GOCACHE, no -trimpath for fast incremental relinks.
 build:
@@ -31,6 +31,24 @@ packages: release
 	done
 	git archive --format=tar.gz --prefix=whosqu-agents-$(VERSION)/ -o dist/packages/whosqu-agents-$(VERSION)-src.tar.gz HEAD
 	cd dist/packages && sha256sum *.pkg.tar.zst *.deb *.rpm whosqu-agents-$(VERSION)-src.tar.gz > SHA256SUMS.txt
+
+# Combined engine and prebuilt SuperDash desktop packages.
+SUPERDASH_DIR ?= ../superdash-whosqu
+packages-desktop: release
+	@mkdir -p dist/packages-desktop
+	@set -e; for arch in amd64 arm64; do \
+		case $$arch in amd64) unpacked="$(SUPERDASH_DIR)/release/linux-unpacked" ;; arm64) unpacked="$(SUPERDASH_DIR)/release/linux-arm64-unpacked" ;; esac; \
+		if [ ! -d "$$unpacked" ]; then echo "Missing SuperDash unpacked tree: $$unpacked" >&2; exit 1; fi; \
+		if [ ! -f "$$unpacked/chrome-sandbox" ]; then echo "Missing SuperDash chrome-sandbox: $$unpacked/chrome-sandbox" >&2; exit 1; fi; \
+		if [ ! -f "$$unpacked/superdash-whosqu" ]; then echo "Missing SuperDash executable: $$unpacked/superdash-whosqu" >&2; exit 1; fi; \
+		stage="dist/superdash-stage-$$arch"; rm -rf "$$stage"; mkdir -p "$$stage"; \
+		cp -a "$$unpacked/." "$$stage/"; rm "$$stage/chrome-sandbox"; \
+		for fmt in archlinux deb rpm; do \
+			version=$$(./scripts/pkg-version.sh "$(VERSION)" "$$fmt"); \
+			ARCH=$$arch VERSION=$$version SUPERDASH_UNPACKED="$$unpacked" SUPERDASH_STAGED="$$stage" $(GO) run $(NFPM) package -f packaging/nfpm-desktop.yaml -p $$fmt -t dist/packages-desktop/; \
+		done; \
+	done
+	cd dist/packages-desktop && sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS.txt
 
 test:
 	CGO_ENABLED=0 $(GO) test -p 4 $(PKGS)
