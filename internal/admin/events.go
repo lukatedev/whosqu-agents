@@ -51,6 +51,12 @@ func (s *Server) handleStream(pattern, roles string, fn func(http.ResponseWriter
 		if !ok {
 			return
 		}
+		if err := readRequestBody(w, r, maxBodyBytes); err != nil {
+			code, msg := classifyError(err)
+			s.auditDecision(r.Context(), p, pattern, r.URL.Path, code)
+			writeJSON(w, code, map[string]string{"error": msg})
+			return
+		}
 		fn(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)), p)
 	})
 }
@@ -148,7 +154,10 @@ func encodeEvent(p Principal, e events.Event) []byte {
 		Reason: e.Reason, Ref: e.Ref, At: e.At.UTC().Format(time.RFC3339),
 	}
 	if p.Role == RoleLead {
-		j.Conversation, j.Ref = "", ""
+		j.Conversation = ""
+		if e.Kind != events.StreamGap || e.ID != "" {
+			j.Ref = ""
+		}
 	}
 	data, _ := json.Marshal(j) // fixed struct of strings cannot fail
 	var b strings.Builder
@@ -230,6 +239,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, p Principa
 		cancel()
 		switch {
 		case err == nil:
+			// A plan can change while the stream is open: re-check the one kind that
+			// depends on it for every frame, replayed ones included.
+			if e.Kind == bus.BudgetWarning && s.EventHiddenFor(string(p.TenantID), p.Role, e.Kind) {
+				continue
+			}
 			if write(encodeEvent(p, e)) != nil {
 				reason = "write_error"
 				return

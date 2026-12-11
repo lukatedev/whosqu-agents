@@ -182,15 +182,15 @@ func (d *DB) Reply(ctx context.Context, by core.Identity, conv core.Conversation
 	if by.Tenant != "" && by.Tenant != d.tenant {
 		return core.ErrInvalidIdentity
 	}
-	if text == "" {
-		return errors.New("handoff: empty reply")
-	}
 	if key == "" {
 		key = rand.Text()
 	}
 	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("handoff: reply: %w", err)
+	}
+	if text == "" {
+		return errors.New("handoff: empty reply")
 	}
 	defer tx.Rollback()
 

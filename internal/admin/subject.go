@@ -8,6 +8,7 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
+	"github.com/lukatedev/whosqu-agents/internal/memory"
 	"github.com/lukatedev/whosqu-agents/internal/router"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
@@ -90,7 +91,21 @@ func (s *Server) handleExportContact(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.subjectRegistry().Export(r.Context(), tid, db, principal)
+	export, err := s.subjectRegistry().Export(r.Context(), tid, db, principal)
+	if err != nil {
+		return nil, err
+	}
+	if items, ok := export.Sections["memory"].([]memory.Item); ok {
+		var view []memoryItemJSON
+		if items != nil {
+			view = make([]memoryItemJSON, len(items))
+			for i, item := range items {
+				view[i] = memoryItemJSON(item)
+			}
+		}
+		export.Sections["memory"] = view
+	}
+	return export, nil
 }
 
 func (s *Server) handlePatchContact(r *http.Request) (any, error) {

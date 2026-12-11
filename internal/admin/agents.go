@@ -28,18 +28,24 @@ func (s *Server) handleStatus(r *http.Request) (any, error) {
 		return map[string]any{"ok": true, "role": p.Role, "scope": p.Scope}, nil
 	}
 	rep := s.opts.Engine.Health(r.Context())
-	if p.Scope == ScopeTenant {
-		filtered := map[string]engine.TenantHealthInfo{}
-		if info, ok := rep.Tenants[string(p.TenantID)]; ok {
-			filtered[string(p.TenantID)] = info
+	type tenantHealthJSON struct {
+		engine.TenantHealthInfo
+		Paused bool              `json:"paused"`
+		Pause  engine.PauseState `json:"pause"`
+	}
+	tenants := make(map[string]tenantHealthJSON)
+	for id, info := range rep.Tenants {
+		if p.Scope == ScopeTenant && id != string(p.TenantID) {
+			continue
 		}
-		rep.Tenants = filtered
+		tenants[id] = tenantHealthJSON{info, info.Paused.Effective(), info.Paused}
 	}
 	return struct {
 		engine.HealthReport
-		Role  string `json:"role"`
-		Scope string `json:"scope"`
-	}{rep, p.Role, p.Scope}, nil
+		Tenants map[string]tenantHealthJSON `json:"tenants"`
+		Role    string                      `json:"role"`
+		Scope   string                      `json:"scope"`
+	}{rep, tenants, p.Role, p.Scope}, nil
 }
 
 func (s *Server) handleGlobalPause(r *http.Request) (any, error) {
@@ -185,7 +191,8 @@ func (s *Server) handleGetAgent(r *http.Request) (any, error) {
 		"name":     a.Tenant.Name,
 		"timezone": a.Tenant.Timezone,
 		"plan":     a.Tenant.Plan,
-		"paused":   paused,
+		"paused":   paused.Effective(),
+		"pause":    paused,
 		"profiles": profs,
 	}, nil
 }

@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/gateway"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -136,5 +138,26 @@ func TestAdminKeys_DeleteRemovesVaultSecretAndAudits(t *testing.T) {
 	}
 	if rows, err := s.adminAudit.Verify(t.Context()); err != nil || rows != 1 {
 		t.Fatalf("audit verification = %d rows, %v, want a single valid event", rows, err)
+	}
+}
+
+func TestAdminKeys_ClientPUTOmitsVaultReference(t *testing.T) {
+	s, studio := setupAdminKeys(t)
+	s.opts.Plans = assemble.NewPlanCatalog(ext.PlanSpec{Name: "starter", BillingMode: ext.BillingBYOK})
+	s.opts.KeyVerifier = func(context.Context, string, string) error { return nil }
+	_, client, err := CreateScopedToken(t.Context(), s.engineDB, "client", RoleClient, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token  string
+		hasRef bool
+	}{{studio, true}, {client, false}} {
+		w := p8Request(t, s, tc.token, http.MethodPut, adminKeysPath+"gemini", map[string]string{"key": "synthetic-key"})
+		wantCode(t, w, http.StatusOK)
+		got := jsonBody[map[string]any](t, w)
+		if _, hasRef := got["ref"]; hasRef != tc.hasRef || got["provider"] != "gemini" || got["stored"] != true {
+			t.Errorf("PUT returned %v, want ref present = %v", got, tc.hasRef)
+		}
 	}
 }

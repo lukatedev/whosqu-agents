@@ -128,10 +128,18 @@ func (s *Server) handlePutKey(r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer unlock()
+	// The plan can change during the verification call above: decide again.
+	if err := s.requireKeyAccess(r, tid); err != nil {
+		return nil, err
+	}
 	if err := s.opts.Vaults.Set(r.Context(), tid, ref, key); err != nil {
 		return nil, err
 	}
-	return map[string]any{"provider": provider, "ref": ref, "stored": true}, nil
+	out := map[string]any{"provider": provider, "stored": true}
+	if principalFrom(r).Role == RoleStudio {
+		out["ref"] = ref
+	}
+	return out, nil
 }
 
 func (s *Server) handleVerifyKey(r *http.Request) (any, error) {

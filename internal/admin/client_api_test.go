@@ -661,3 +661,40 @@ func TestEventHiddenFor_BudgetWarningOnlyForStudioHostedClients(t *testing.T) {
 		t.Fatal("byok client keeps budget warnings")
 	}
 }
+
+func TestEvents_OpenBYOKClientStopsGettingBudgetWarningsWhenPlanBecomesStudioHosted(t *testing.T) {
+	e := newEvEnvWith(t, events.Options{}, time.Minute, func(o *Options, _ *sql.DB) {
+		writeAgentYAML(t, o.Home, "own", "mine", "UTC", "")
+		o.Plans = assemble.NewPlanCatalog(
+			ext.PlanSpec{Name: "mine", BillingMode: ext.BillingBYOK, DailyAIRequests: 100},
+			ext.PlanSpec{Name: "hosted", BillingMode: ext.BillingStudioHosted, DailyAIRequests: 100})
+	})
+	client := e.open(t, e.url, "client-own", "", "")
+	e.pub("own", bus.BudgetWarning, "threshold_90")
+	if f := client.wait(t, time.Second); f.Event != bus.BudgetWarning {
+		t.Fatalf("byok client first frame %q", f.Event)
+	}
+	writeAgentYAML(t, e.s.opts.Home, "own", "hosted", "UTC", "")
+	e.pub("own", bus.BudgetWarning, "threshold_100")
+	e.pub("own", bus.MessageInbound, "")
+	if f := client.wait(t, time.Second); f.Event != bus.MessageInbound {
+		t.Fatalf("client saw %q after the plan became studio_hosted", f.Event)
+	}
+	client.none(t, 50*time.Millisecond)
+}
+
+func TestKeys_PutRechecksAccessAfterVerificationWhenPlanBecomesStudioHosted(t *testing.T) {
+	c := newCapEnv(t, "byok-all", "UTC", allSpecs...)
+	c.s.opts.KeyVerifier = func(context.Context, string, string) error {
+		writeAgentYAML(t, c.home, "own", "hosted", "UTC", "    models: [gemini/"+seedModel+"]\n    tools: [ask_user]\n    channels: [whatsapp]\n")
+		return nil
+	}
+	w := c.req("client-own", http.MethodPut, "/v1/agents/own/keys/gemini", map[string]string{"key": "synthetic-client-key"})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("PUT after the plan flipped: %d %s, want 403", w.Code, w.Body)
+	}
+	refs, err := c.s.opts.Vaults.Refs(t.Context(), "own")
+	if err != nil || len(refs) != 0 {
+		t.Fatalf("vault holds %v (%v) after a refused PUT", refs, err)
+	}
+}

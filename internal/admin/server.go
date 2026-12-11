@@ -1,15 +1,19 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +28,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/devices"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
 	"github.com/lukatedev/whosqu-agents/internal/events"
+	"github.com/lukatedev/whosqu-agents/internal/handoff"
 	"github.com/lukatedev/whosqu-agents/internal/rag"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/internal/store"
@@ -268,7 +273,45 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden host"})
 		return
 	}
+	s.serveRoutes(w, r)
+}
+
+// Preserve ServeMux matching, path values, redirects, and Allow. Only format
+// the router's own errors, outside the registered routes' authorization.
+func (s *Server) serveRoutes(w http.ResponseWriter, r *http.Request) {
+	handler, pattern := s.mux.Handler(r)
+	if pattern == "" && r.RequestURI != "*" {
+		handler.ServeHTTP(&routerErrorWriter{ResponseWriter: w}, r)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+type routerErrorWriter struct {
+	http.ResponseWriter
+	replaced bool
+}
+
+func (w *routerErrorWriter) WriteHeader(code int) {
+	var message string
+	switch code {
+	case http.StatusNotFound:
+		message = "not found"
+	case http.StatusMethodNotAllowed:
+		message = "method not allowed"
+	default:
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	w.replaced = true
+	writeJSON(w.ResponseWriter, code, map[string]string{"error": message})
+}
+
+func (w *routerErrorWriter) Write(body []byte) (int, error) {
+	if w.replaced {
+		return len(body), nil
+	}
+	return w.ResponseWriter.Write(body)
 }
 
 // handle registers an admin route with its declared role policy.
@@ -304,9 +347,12 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 		if !ok {
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, limit)
-		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
-		res, herr := fn(r)
+		var res any
+		herr := readRequestBody(w, r, limit)
+		if herr == nil {
+			r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
+			res, herr = fn(r)
+		}
 		if herr != nil {
 			code, msg := classifyError(herr)
 			if code >= http.StatusInternalServerError {
@@ -392,18 +438,49 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, pattern, role
 	}
 
 	if hasAgentParam {
-		agentID := r.PathValue("agent")
-		if !config.ValidID(agentID) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
-			return Principal{}, false
-		}
-		if roles == "studio-unscoped" && !p.IsUnscopedStudio() {
-			s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusForbidden)
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		if err := s.checkAgent(r.PathValue("agent")); err != nil && !(pattern == deleteAgentPattern && errors.Is(err, core.ErrNotFound) && s.stagedDeleteExists(r.PathValue("agent"))) {
+			code, msg := classifyError(err)
+			if code >= http.StatusInternalServerError {
+				s.logFailure(pattern, p, err)
+			}
+			s.auditDecision(r.Context(), p, pattern, r.URL.Path, code)
+			writeJSON(w, code, map[string]string{"error": msg})
 			return Principal{}, false
 		}
 	}
 	return p, true
+}
+
+// Agent creation routes have no {agent} parameter. For every other tenant
+// route, use the same real directory that holds its config and data.
+const deleteAgentPattern = "DELETE /v1/agents/{agent}"
+
+// stagedDeleteExists reports whether a failed deletion left agents/.deleting-<id>
+// behind, so the delete retry can still reach its handler and erase it.
+func (s *Server) stagedDeleteExists(id string) bool {
+	if s.opts.Home == "" || !config.ValidID(id) {
+		return false
+	}
+	dir, err := s.opts.Home.TenantDir(core.TenantID(id))
+	if err != nil {
+		return false
+	}
+	_, err = os.Lstat(filepath.Join(filepath.Dir(dir), ".deleting-"+id))
+	return err == nil
+}
+
+func (s *Server) checkAgent(id string) error {
+	if s.opts.Home == "" || !config.ValidID(id) {
+		return core.ErrNotFound
+	}
+	root, err := s.opts.Home.OpenTenantRoot(core.TenantID(id))
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, config.ErrPathEscape):
+		return core.ErrNotFound
+	case err != nil:
+		return err
+	}
+	return root.Close()
 }
 
 // tenantFilteredRoutes are the engine-wide routes that tenant-scoped callers may
@@ -482,6 +559,28 @@ func bearerToken(r *http.Request) string {
 	return strings.TrimSpace(h[7:])
 }
 
+// Read through the limit before calling the handler so trailing whitespace,
+// unread bodies, and chunked bodies all enforce the same bound.
+func readRequestBody(w http.ResponseWriter, r *http.Request, limit int64) error {
+	tooLarge := errStatus(http.StatusRequestEntityTooLarge, "request body too large")
+	if r.ContentLength > limit {
+		return tooLarge
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	var sizeErr *http.MaxBytesError
+	if errors.As(err, &sizeErr) {
+		return tooLarge
+	}
+	if err != nil {
+		return errStatus(http.StatusBadRequest, "could not read body")
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return nil
+}
+
 func decodeJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -513,7 +612,7 @@ func classifyError(err error) (int, string) {
 	switch {
 	case errors.Is(err, engine.ErrKBUnavailable), errors.Is(err, brainclient.ErrUnavailable):
 		return http.StatusServiceUnavailable, "knowledge base backend unavailable"
-	case errors.Is(err, core.ErrNotFound), errors.Is(err, assemble.ErrSubjectNotFound), errors.Is(err, rag.ErrNotFound):
+	case errors.Is(err, core.ErrNotFound), errors.Is(err, handoff.ErrUnknownConversation), errors.Is(err, assemble.ErrSubjectNotFound), errors.Is(err, rag.ErrNotFound):
 		return http.StatusNotFound, "not found"
 	case errors.Is(err, core.ErrPermissionDenied), errors.Is(err, engine.ErrPausedByStudio), errors.Is(err, rag.ErrForbidden):
 		return http.StatusForbidden, err.Error()
@@ -549,7 +648,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /v1/agents", "studio,lead", s.handleListAgents)
 	s.handle("POST /v1/agents", "studio-unscoped", s.handleCreateAgent)
 	s.handle("GET /v1/agents/{agent}", "studio", s.handleGetAgent) // safe masked summary only
-	s.handle("DELETE /v1/agents/{agent}", "studio-unscoped", s.handleDeleteAgent)
+	s.handle(deleteAgentPattern, "studio-unscoped", s.handleDeleteAgent)
 	s.handle("POST /v1/agents/{agent}/reload", "studio", s.handleReloadAgent)
 	s.handle("GET /v1/agents/{agent}/config-view", "studio-unscoped", s.handleConfigView)
 	s.handle("GET /v1/agents/{agent}/config", "studio-unscoped", s.handleGetConfig)
@@ -599,7 +698,7 @@ func (s *Server) registerRoutes() {
 
 	// Approvals
 	s.handle("GET /v1/agents/{agent}/approvals", "studio,client", s.handleListApprovals)
-	s.handle("POST /v1/agents/{agent}/approvals/{approval}", "studio", s.handleDecideApproval)
+	s.handle("POST /v1/agents/{agent}/approvals/{approval}", "studio-unscoped", s.handleDecideApproval)
 
 	// Knowledge base (AI-assisted upload keeps failed-eval docs as draft)
 	s.handle("GET /v1/agents/{agent}/kb", "studio", s.handleListKB)

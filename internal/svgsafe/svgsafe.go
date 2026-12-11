@@ -39,7 +39,7 @@ func set(names ...string) map[string]bool {
 }
 
 var allowedElements = set("svg", "g", "defs", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
-	"linearGradient", "radialGradient", "stop", "clipPath", "mask", "title", "desc", "use")
+	"linearGradient", "radialGradient", "stop", "clipPath", "mask", "title", "desc")
 
 var allowedAttrs = set("id", "viewBox", "width", "height", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry",
 	"fx", "fy", "d", "points", "fill", "fill-opacity", "fill-rule", "clip-rule", "stroke", "stroke-width", "stroke-linecap",
@@ -49,7 +49,6 @@ var allowedAttrs = set("id", "viewBox", "width", "height", "x", "y", "x1", "y1",
 
 var (
 	idRe       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.:-]*$`)
-	localRefRe = regexp.MustCompile(`^#[A-Za-z_][A-Za-z0-9_.:-]*$`)
 	urlRefRe   = regexp.MustCompile(`(?i)url\(\s*#[A-Za-z_][A-Za-z0-9_.:-]*\s*\)`)
 	dataAttrRe = regexp.MustCompile(`^(data|aria)-[a-z0-9-]+$`)
 	colorRe    = regexp.MustCompile(`^#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$`)
@@ -179,17 +178,8 @@ func cleanAttrs(t xml.StartElement, root bool) (string, error) {
 				return "", errRejected
 			}
 			out = "xmlns:xlink"
-		case (a.Name.Space == xlinkNS || a.Name.Space == "xlink") && name == "href":
-			out = "xlink:href"
-			if t.Name.Local != "use" || !localRefRe.MatchString(val) {
-				return "", errRejected
-			}
 		case a.Name.Space != "":
 			return "", errRejected
-		case name == "href":
-			if t.Name.Local != "use" || !localRefRe.MatchString(val) {
-				return "", errRejected
-			}
 		case name == "id":
 			if !idRe.MatchString(val) {
 				return "", errRejected

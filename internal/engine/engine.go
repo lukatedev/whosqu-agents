@@ -686,7 +686,7 @@ func (e *Engine) Ask(ctx context.Context, tenant core.TenantID, profile core.Pro
 	defer rel()
 	pc, ok := rt.tCfg.Profiles[profile]
 	if !ok {
-		return AskResult{}, fmt.Errorf("engine: unknown profile %q", profile)
+		return AskResult{}, fmt.Errorf("engine: unknown profile %q: %w", profile, core.ErrNotFound)
 	}
 	if sender == "" {
 		sender = "probe-" + rand.Text()

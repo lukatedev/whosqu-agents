@@ -65,10 +65,15 @@ Static admin tokens (`wsq_...`) get the ordinary 401 on this listener unless
 
 An operator mints a one-time code (valid 5 minutes). Both routes below are unauthenticated,
 limited per source (IPv6 by /64; 429 with `Retry-After`). Pairing also has a global cap against code guessing; token refresh has none and its own buckets, take at most 8 KiB of strict
-JSON and answer every failure with the same 401. All binary fields are unpadded base64url.
+JSON. Bootstrap failures, including oversized bodies, share the same 401 response to keep
+codes and device credentials indistinguishable. All binary fields are unpadded base64url.
+Authenticated routes use the body limits and 413 response in the [API contract](api-v0.0.2.md).
 
 1. `POST /v1/devices/pair` with `{code,name,public_key,signature}`: the Ed25519 signature is
-   over `whosqu-device-pair-v1\n<code without dashes>\n<public_key>`. Returns the device.
+   over `whosqu-device-pair-v1\n<normalized code>\n<canonical unpadded base64url public key>`.
+   The verifier decodes the public key and re-encodes it as base64url text for the signed
+   message. Code normalization uppercases, removes dashes and Unicode whitespace, and
+   maps O to 0 and I or L to 1. Returns the device.
 2. `POST /v1/devices/token` with `{device_id}` returns `{nonce,expires_at}` (60 s). Then send
    `{device_id,nonce,signature}` with the signature over
    `whosqu-device-token-v1\n<device_id>\n<nonce>` to get `{token,expires_at}` (15 minutes).

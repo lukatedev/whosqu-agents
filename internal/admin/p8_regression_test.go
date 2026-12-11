@@ -302,3 +302,25 @@ func TestAdminPatchContactRecordsOptOutAndOptInInPrivacyLedger(t *testing.T) {
 		t.Errorf("second ledger entry unexpected: %+v", entries[1])
 	}
 }
+
+func TestAdminDeleteAgent_RetriesStagedDirectoryWhenTenantDirIsGone(t *testing.T) {
+	home, _, s := setupTwoTenantEngine(t)
+	token := p8Token(t, s)
+	dir, _ := home.TenantDir("tenant-a")
+	staged := filepath.Join(filepath.Dir(dir), ".deleting-tenant-a")
+	if err := os.Rename(dir, staged); err != nil {
+		t.Fatal(err)
+	}
+	if w := p8Request(t, s, token, http.MethodGet, "/v1/agents/tenant-a", nil); w.Code != http.StatusNotFound {
+		t.Fatalf("GET with only staged dir = %d, want 404", w.Code)
+	}
+	if w := p8Request(t, s, token, http.MethodDelete, "/v1/agents/never-existed", nil); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown agent delete = %d, want 404", w.Code)
+	}
+	if w := p8Request(t, s, token, http.MethodDelete, "/v1/agents/tenant-a", nil); w.Code != http.StatusOK {
+		t.Fatalf("retry delete = %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Lstat(staged); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged directory residue: %v", err)
+	}
+}

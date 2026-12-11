@@ -13,7 +13,7 @@ func TestSanitize_KeepsDefaultAndStudioMarksUnchanged(t *testing.T) {
 		"studio":    studioMark,
 		"padded":    "  \n" + FallbackMark + "\n ",
 		"data attr": `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" data-custom-logo="yes"><rect width="10" height="10"/></svg>`,
-		"gradient":  `<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></defs><rect fill="url(#g)" width="1" height="1"/><use href="#g"/></svg>`,
+		"gradient":  `<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></defs><rect fill="url(#g)" width="1" height="1"/></svg>`,
 		"title":     `<svg xmlns="http://www.w3.org/2000/svg"><title>A &amp; B</title><g/></svg>`,
 	} {
 		got, err := Sanitize(in)
@@ -50,6 +50,8 @@ func TestSanitize_RejectsHostileInput(t *testing.T) {
 		"style attr":         `<svg ` + ns + ` style="x:y"/>`,
 		"onload":             `<svg ` + ns + ` onload="x()"/>`,
 		"onclick uppercase":  `<svg ` + ns + `><rect ONCLICK="x()"/></svg>`,
+		"use element":        `<svg ` + ns + `><defs><g id="a"><rect/></g></defs><use href="#a"/></svg>`,
+		"use xlink local":    `<svg ` + ns + ` xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="#a"/></svg>`,
 		"external href":      `<svg ` + ns + `><use href="https://evil.example/x.svg#a"/></svg>`,
 		"xlink js href":      `<svg ` + ns + ` xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="javascript:x()"/></svg>`,
 		"a element":          `<svg ` + ns + `><a href="#x"><rect/></a></svg>`,

@@ -503,7 +503,11 @@ func (s *Server) handleConversationMessages(r *http.Request) (any, error) {
 		if err := rows.Scan(&m.ID, &m.Role, &raw, &m.CreatedAt); err != nil {
 			return nil, err
 		}
-		m.Parts = json.RawMessage(raw)
+		parts, err := messagePartsJSON(json.RawMessage(raw))
+		if err != nil {
+			return nil, err
+		}
+		m.Parts = parts
 		out = append(out, m)
 	}
 	return map[string]any{"messages": out}, rows.Err()
@@ -604,6 +608,9 @@ func (s *Server) handleReplyHandoff(r *http.Request) (any, error) {
 	p := principalFrom(r)
 	id := core.Identity{Tenant: tid, Profile: "admin", ProfileKind: core.ProfileOwner, Principal: core.PrincipalID("admin:" + p.TokenID), Trust: core.TrustOwner, Origin: core.OriginAdmin}
 	if err := hd.Reply(r.Context(), id, convID, body.Text, body.Key, "admin reply"); err != nil {
+		if errors.Is(err, handoff.ErrUnknownConversation) {
+			return nil, err
+		}
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
 	s.opts.Engine.NotifyTenantWork(tid)

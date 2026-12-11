@@ -28,6 +28,6 @@ func (s *Server) RemoteHandler(allowed func(host string) bool, allowStatic bool)
 		ctx := context.WithValue(r.Context(), remoteKey{}, remoteInfo{allowStatic: allowStatic})
 		// Shadow the session key so no caller-supplied context can authenticate by id.
 		ctx = context.WithValue(ctx, sessionTokenKey{}, nil)
-		s.mux.ServeHTTP(w, r.WithContext(ctx))
+		s.serveRoutes(w, r.WithContext(ctx))
 	})
 }
