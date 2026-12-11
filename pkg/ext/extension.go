@@ -52,6 +52,23 @@ type TemplateSource interface {
 	LoadAll(ctx context.Context) ([]TemplateManifest, error)
 }
 
+// BillingMode says who pays for model usage and therefore what a client
+// (the business owner's own token) may see and manage.
+type BillingMode string
+
+const (
+	// BillingBYOK means the client brings and manages their own provider keys
+	// and may see their own costs.
+	BillingBYOK BillingMode = "byok"
+	// BillingStudioHosted means the provider pays for model usage: clients see
+	// only request counts, never costs, tokens, models or keys.
+	BillingStudioHosted BillingMode = "studio_hosted"
+)
+
+// Valid reports whether m is a known mode. The zero value is not valid, and
+// PlanSpec.ClientManagesKeys treats every invalid mode as studio_hosted.
+func (m BillingMode) Valid() bool { return m == BillingBYOK || m == BillingStudioHosted }
+
 // PlanSpec defines commercial or operational quota ceilings for a tenant plan.
 type PlanSpec struct {
 	Name                string `json:"name" yaml:"name"`
@@ -63,6 +80,26 @@ type PlanSpec struct {
 	DBMaxMB             int    `json:"db_max_mb" yaml:"db_max_mb"`
 	MediaMaxMB          int    `json:"media_max_mb" yaml:"media_max_mb"`
 	MaxProfiles         int    `json:"max_profiles" yaml:"max_profiles"`
+	// BillingMode fails closed: only exactly BillingBYOK lets a client manage
+	// keys and see costs; zero or unknown behaves as BillingStudioHosted.
+	BillingMode BillingMode `json:"billing_mode" yaml:"billing_mode"`
+	// ClientAllowedSettings lists the business settings (keys of the client
+	// settings whitelist) a client token may edit. Nil means none.
+	ClientAllowedSettings []string `json:"client_allowed_settings" yaml:"client_allowed_settings"`
+}
+
+// ClientManagesKeys reports whether a client may manage provider keys and see
+// costs. True only for exactly BillingBYOK; zero and unknown modes are false.
+func (p PlanSpec) ClientManagesKeys() bool { return p.BillingMode == BillingBYOK }
+
+// ClientMayEdit reports whether a client may edit the named setting.
+func (p PlanSpec) ClientMayEdit(key string) bool {
+	for _, k := range p.ClientAllowedSettings {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // PlanCatalog provides named plan specifications.
