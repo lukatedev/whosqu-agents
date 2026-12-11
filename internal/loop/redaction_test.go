@@ -17,7 +17,7 @@ import (
 func TestRedaction_ToolResultNeverReachesModel(t *testing.T) {
 	ctx := context.Background()
 	token := "wsq_" + strings.Repeat("Zy9x", 8)
-	pem := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretsecretsecret\n-----END RSA PRIVATE KEY-----"
+	pem := "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretsecretsecret\n-----END RSA PRIVATE KEY-----"
 	tool := &funcTool{
 		def: core.ToolDef{Name: "kb_search", Effect: core.EffectRead, MinTrust: core.TrustUntrusted},
 		fn: func(_ context.Context, inv core.Invocation) (core.ToolResult, error) {

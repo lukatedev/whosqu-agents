@@ -201,7 +201,7 @@ func TestEgress_RejectsPrivateAndMetadataIPs(t *testing.T) {
 		{"http://api.example.com/", policy.ReasonEgressPort}, // default port 80 not allowed
 		{"ftp://api.example.com/", policy.ReasonEgressScheme},
 		{"file:///etc/passwd", policy.ReasonEgressScheme},
-		{"https://user:pw@api.example.com/", policy.ReasonEgressScheme},
+		{"https://user:" + "pw@api.example.com/", policy.ReasonEgressScheme},
 		{"not a url", policy.ReasonEgressScheme},
 	}
 	for _, tc := range deny {

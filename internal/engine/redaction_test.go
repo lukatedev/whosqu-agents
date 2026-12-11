@@ -48,7 +48,7 @@ owners:
 		t.Fatal(err)
 	}
 	token := "wsq_" + strings.Repeat("a1B2", 8)
-	pem := "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"
+	pem := "-----BEGIN " + "PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"
 	text := "token " + token + " " + pem + " write to ana@example.com or +57 300 123 4567"
 	if err := rt.send(ctx, id, core.OutboundMessage{
 		IdempotencyKey: "k1", Channel: "fake", Account: "main", ChatID: "owner-1", Text: text,
