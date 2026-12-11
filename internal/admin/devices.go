@@ -297,7 +297,7 @@ func canSeeDevice(p Principal, d devices.Device) bool {
 
 func (s *Server) handleListDevices(r *http.Request) (any, error) {
 	p := principalFrom(r)
-	all, err := s.devices.List(r.Context(), devices.Filter{})
+	all, err := s.devices.List(r.Context(), devices.Filter{IncludeRevoked: true})
 	if err != nil {
 		return nil, err
 	}

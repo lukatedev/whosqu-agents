@@ -269,6 +269,30 @@ func listIDs(t *testing.T, w *httpRec) []string {
 	return ids
 }
 
+func TestDevices_ListIncludesRevokedForTenantStudio(t *testing.T) {
+	e := newInProcessDevEnv(t, events.Options{}, time.Second, nil)
+	active := e.device(t, devices.RoleClient, "own", "read")
+	e.advance(time.Second)
+	revoked := e.device(t, devices.RoleClient, "own", "read")
+	foreign := e.device(t, devices.RoleClient, "foreign", "read")
+	for _, d := range []*testDevice{revoked, foreign} {
+		if err := e.ds.Revoke(t.Context(), d.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := e.call(http.MethodGet, "/v1/devices", e.toks["studio-own"], nil)
+	wantCode(t, w, http.StatusOK)
+	got := jsonBody[struct {
+		Devices []deviceJSON `json:"devices"`
+	}](t, w).Devices
+	if len(got) != 2 || got[0].ID != revoked.ID || got[1].ID != active.ID {
+		t.Fatalf("list = %+v, want revoked device %s then active device %s", got, revoked.ID, active.ID)
+	}
+	if _, err := time.Parse(time.RFC3339, got[0].RevokedAt); err != nil {
+		t.Fatalf("revoked_at = %q: %v", got[0].RevokedAt, err)
+	}
+}
+
 func TestDevices_ListRevokeAndPushAreTenantIsolated(t *testing.T) {
 	e := newDevEnvWith(t, events.Options{}, time.Second, func(o *Options) {
 		o.PushMaster = func(context.Context) ([]byte, error) { return []byte("0123456789abcdef0123456789abcdef"), nil }
