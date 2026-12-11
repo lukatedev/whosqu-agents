@@ -23,7 +23,6 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
 	"github.com/lukatedev/whosqu-agents/internal/fleet"
-	"github.com/lukatedev/whosqu-agents/internal/hitl"
 	"github.com/lukatedev/whosqu-agents/internal/templates"
 	"github.com/lukatedev/whosqu-agents/pkg/app"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -149,7 +148,9 @@ func (a *fleetAsker) askWithApproval(parent context.Context, target fleet.Target
 	if err != nil {
 		return fleet.Reply{}, err
 	}
-	var pending struct{ Approvals []hitl.Approval }
+	var pending struct {
+		Approvals []json.RawMessage `json:"approvals"`
+	}
 	if err := json.Unmarshal(body, &pending); err != nil {
 		return fleet.Reply{}, err
 	}

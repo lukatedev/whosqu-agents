@@ -374,12 +374,19 @@ func (s *Server) handleListApprovals(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p := principalFrom(r); p.Role == RoleClient {
-		for i := range list {
-			list[i] = redactApprovalForClient(list[i])
+	out := make([]approvalJSON, 0, len(list))
+	client := principalFrom(r).Role == RoleClient
+	for _, a := range list {
+		if client {
+			a = redactApprovalForClient(a)
 		}
+		view, err := approvalView(r.Context(), db, a)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, view)
 	}
-	return map[string]any{"approvals": list}, nil
+	return map[string]any{"approvals": out}, nil
 }
 
 func (s *Server) handleDecideApproval(r *http.Request) (any, error) {
@@ -432,7 +439,7 @@ func (s *Server) handleDecideApproval(r *http.Request) (any, error) {
 		return nil, errStatus(http.StatusBadRequest, err.Error())
 	}
 	s.publishApprovalResolved(tid, aid, app.State == "approved")
-	return app, nil
+	return approvalView(r.Context(), db, app)
 }
 
 func (s *Server) handleListConversations(r *http.Request) (any, error) {

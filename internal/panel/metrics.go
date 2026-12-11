@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/lukatedev/whosqu-agents/internal/hitl"
 )
 
 type approvalPreview struct {
@@ -27,6 +25,13 @@ type convPreview struct {
 	ChatID       string `json:"chat_id"`
 	ProfileID    string `json:"profile_id"`
 	LastActivity int64  `json:"last_activity_at"`
+}
+
+type approvalView struct {
+	ID        string    `json:"id"`
+	Tool      string    `json:"tool"`
+	Summary   string    `json:"summary"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 func agentInitials(name string) string {
@@ -111,7 +116,7 @@ func (s *Server) populateDashboardMetrics(ctx context.Context, se *sessionEntry,
 
 		if code, data, err := s.callAdmin(ctx, se.cred(), http.MethodGet, "/v1/agents/"+ag.ID+"/approvals", nil); err == nil && code == http.StatusOK {
 			var ap struct {
-				Approvals []hitl.Approval `json:"approvals"`
+				Approvals []approvalView `json:"approvals"`
 			}
 			if json.Unmarshal(data, &ap) == nil {
 				d.PendingApprovals += len(ap.Approvals)
@@ -120,8 +125,8 @@ func (s *Server) populateDashboardMetrics(ctx context.Context, se *sessionEntry,
 						d.ApprovalPreviews = append(d.ApprovalPreviews, approvalPreview{
 							AgentID:   ag.ID,
 							ID:        item.ID,
-							ToolName:  item.Request.Call.Name,
-							Args:      item.ArgsSummaryRedacted,
+							ToolName:  item.Tool,
+							Args:      item.Summary,
 							ExpiresAt: item.ExpiresAt,
 						})
 					}

@@ -292,14 +292,17 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 		strings.HasSuffix(pattern, "/logs")
 
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		limit := int64(maxBodyBytes)
+		switch pattern {
+		case deviceCodesPattern:
+			w.Header().Set("Cache-Control", "no-store")
+			limit = maxPublicBody
+		case "POST /v1/agents/{agent}/kb/upload":
+			limit = maxKBUploadBody
+		}
 		p, ok := s.authorize(w, r, pattern, roles, hasAgentParam)
 		if !ok {
 			return
-		}
-
-		limit := int64(maxBodyBytes)
-		if pattern == "POST /v1/agents/{agent}/kb/upload" {
-			limit = maxKBUploadBody
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
@@ -316,7 +319,11 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 			return
 		}
 		if r.Method != http.MethodGet || auditReads {
-			s.auditDecision(r.Context(), p, pattern, r.URL.Path, http.StatusOK)
+			target := r.URL.Path
+			if issued, ok := res.(deviceCodeJSON); ok {
+				target += " role=" + string(issued.Role) + " tenant_id=" + issued.TenantID + " scopes=" + strings.Join(issued.Scopes, ",")
+			}
+			s.auditDecision(r.Context(), p, pattern, target, http.StatusOK)
 		}
 		if res == nil {
 			res = map[string]bool{"ok": true}
@@ -559,6 +566,8 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /v1/agents/{agent}/routes", "studio-unscoped", s.handleAddRoute)
 	s.handle("DELETE /v1/agents/{agent}/routes/{number}", "studio-unscoped", s.handleDeleteRoute)
 	s.handle("GET /v1/agents/{agent}/channels", "studio", s.handleListChannels)
+	s.handle("GET /v1/agents/{agent}/whatsapp", "studio-unscoped", s.handleGetWhatsApp)
+	s.handle("PUT /v1/agents/{agent}/whatsapp", "studio-unscoped", s.handlePutWhatsApp)
 	s.handle("PUT /v1/agents/{agent}/channels/{type}/{account}", "studio-unscoped", s.handlePutChannel)
 	s.handle("DELETE /v1/agents/{agent}/channels/{type}/{account}", "studio-unscoped", s.handleDeleteChannel)
 	s.handle("POST /v1/agents/{agent}/channels/wa-bridge/{account}/pair", "studio-unscoped", s.handleStartPairing)

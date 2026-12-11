@@ -8,7 +8,6 @@ import (
 	"regexp"
 
 	"github.com/lukatedev/whosqu-agents/internal/admin"
-	"github.com/lukatedev/whosqu-agents/internal/hitl"
 )
 
 var operationID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -35,10 +34,10 @@ type operationsData struct {
 	ActiveNav, ActiveTab                   string
 	Studio, CanOnboard                     bool
 	Token                                  string
-	Contacts                               []panelContact  `json:"contacts"`
-	Keys                                   []string        `json:"keys"`
-	Approvals                              []hitl.Approval `json:"approvals"`
-	Logs                                   []panelLog      `json:"logs"`
+	Contacts                               []panelContact `json:"contacts"`
+	Keys                                   []string       `json:"keys"`
+	Approvals                              []approvalView `json:"approvals"`
+	Logs                                   []panelLog     `json:"logs"`
 	ConsentCount, OptOutCount              int
 	ErrorLogCount, DenyLogCount            int
 }
@@ -440,10 +439,10 @@ var operationsTmpl = template.Must(template.New("operations").Funcs(templateFunc
           {{range .Approvals}}
           <article class="card" style="box-shadow:none;background:var(--surface-2)">
             <div class="card-head" style="margin-bottom:var(--sp-2)">
-              <h3 class="card-title" style="font-size:var(--text-base)">{{.Request.Call.Name}}</h3>
+              <h3 class="card-title" style="font-size:var(--text-base)">{{.Tool}}</h3>
               <span class="pill warn">Pending</span>
             </div>
-            <p class="mono" style="font-size:var(--text-xs);margin:0 0 var(--sp-2)">{{.ArgsSummaryRedacted}}</p>
+            <p class="mono" style="font-size:var(--text-xs);margin:0 0 var(--sp-2)">{{.Summary}}</p>
             <p class="muted" style="font-size:var(--text-xs);margin:0">
               Expires <time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{.ExpiresAt.UTC.Format "Jan 2, 15:04 UTC"}}</time>
             </p>

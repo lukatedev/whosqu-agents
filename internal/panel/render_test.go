@@ -114,7 +114,7 @@ func TestPanel_DashboardMetricsAndAgentsList(t *testing.T) {
 			case "/v1/agents/shop/budget":
 				_, _ = w.Write([]byte(`{"daily_usd":10.0}`))
 			case "/v1/agents/shop/approvals":
-				_, _ = w.Write([]byte(`{"approvals":[{"ID":"app_1","Request":{"Call":{"Name":"send_invoice"}},"ArgsSummaryRedacted":"to=client","ExpiresAt":"2026-12-07T12:00:00Z"}]}`))
+				_, _ = w.Write([]byte(`{"approvals":[{"id":"app_1","tool":"send_invoice","summary":"to=client","expires_at":"2026-12-07T12:00:00Z"}]}`))
 			case "/v1/agents/shop/logs":
 				_, _ = w.Write([]byte(`{"logs":[{"at":1796558400000,"stage":"policy","decision":"deny","reason":"blocked"}]}`))
 			case "/v1/agents/shop/conversations":

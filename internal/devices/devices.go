@@ -78,6 +78,8 @@ var (
 	ErrAuth = errors.New("devices: authentication failed")
 	// ErrInvalid reports a malformed CreateCode or push request.
 	ErrInvalid = errors.New("devices: invalid request")
+	// ErrUnknownTenant reports a missing tenant during pairing code issuance.
+	ErrUnknownTenant = errors.New("devices: unknown tenant")
 	// ErrNotFound reports an unknown device.
 	ErrNotFound = errors.New("devices: not found")
 )
@@ -230,43 +232,60 @@ func (s *Store) tenantExists(ctx context.Context, id string) (bool, error) {
 // code needs an existing tenant; a studio code is unscoped when tenant is empty.
 // Empty scopes grant events, read, handoff and push.
 func (s *Store) CreateCode(ctx context.Context, role Role, tenant string, scopes []string) (string, error) {
-	if role != RoleStudio && role != RoleClient {
+	issued, err := s.CreateCodeDetails(ctx, role, tenant, scopes)
+	if errors.Is(err, ErrUnknownTenant) {
 		return "", ErrInvalid
 	}
+	return issued.Code, err
+}
+
+// PairingCode is the one-time credential and metadata returned at issuance.
+type PairingCode struct {
+	Code      string
+	ExpiresAt time.Time
+	Scopes    []string
+}
+
+// CreateCodeDetails mints a pairing code and returns its effective scopes and expiry.
+func (s *Store) CreateCodeDetails(ctx context.Context, role Role, tenant string, scopes []string) (PairingCode, error) {
+	if role != RoleStudio && role != RoleClient {
+		return PairingCode{}, ErrInvalid
+	}
 	if role == RoleClient && tenant == "" {
-		return "", ErrInvalid
+		return PairingCode{}, ErrInvalid
 	}
 	sc, err := normalizeScopes(scopes)
 	if err != nil {
-		return "", err
+		return PairingCode{}, err
 	}
 	scope, tenantArg := ScopeUnscoped, any(nil)
 	if tenant != "" {
 		ok, err := s.tenantExists(ctx, tenant)
 		if err != nil {
-			return "", err
+			return PairingCode{}, err
 		}
 		if !ok {
-			return "", ErrInvalid
+			return PairingCode{}, ErrUnknownTenant
 		}
 		scope, tenantArg = ScopeTenant, tenant
 	}
 	raw, err := randBytes(codeLen)
 	if err != nil {
-		return "", err
+		return PairingCode{}, err
 	}
 	norm := make([]byte, codeLen)
 	for i, b := range raw {
 		norm[i] = crockford[b&31] // 256 is a multiple of 32: no modulo bias
 	}
 	now := s.now()
+	expires := now.Add(CodeTTL)
 	s.prune(ctx, now)
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO device_pair_codes
 		(code_hash, role, scope, tenant_id, scopes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		hashOf(string(norm)), string(role), string(scope), tenantArg, strings.Join(sc, ","), ms(now), ms(now.Add(CodeTTL))); err != nil {
-		return "", errors.New("devices: store code")
+		hashOf(string(norm)), string(role), string(scope), tenantArg, strings.Join(sc, ","), ms(now), ms(expires)); err != nil {
+		return PairingCode{}, errors.New("devices: store code")
 	}
-	return string(norm[:5]) + "-" + string(norm[5:]), nil
+	return PairingCode{Code: string(norm[:5]) + "-" + string(norm[5:]), ExpiresAt: time.UnixMilli(ms(expires)).UTC(), Scopes: sc}, nil
 }
 
 // prune drops expired codes and tokens. Best effort: failures are ignored.

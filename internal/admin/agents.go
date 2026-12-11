@@ -628,6 +628,10 @@ func saveRuntimeYAML(home config.Home, tid core.TenantID, rc engine.RuntimeConfi
 	if err != nil {
 		return err
 	}
+	return saveValidatedRuntimeYAML(home, tid, b)
+}
+
+func saveValidatedRuntimeYAML(home config.Home, tid core.TenantID, b []byte) error {
 	if _, err := engine.ParseRuntime(b); err != nil {
 		return errStatus(http.StatusBadRequest, err.Error())
 	}

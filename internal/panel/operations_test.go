@@ -14,7 +14,7 @@ func TestP8OperationsScreensAndCSRF(t *testing.T) {
 		"/v1/status":                `{"role":"studio","scope":"unscoped"}`,
 		"/v1/agents/shop/contacts":  `{"contacts":[{"id":"contact_1","display_name":"<script>input</script>","trust":"customer"}]}`,
 		"/v1/agents/shop/keys":      `{"keys":["GEMINI_API_KEY"]}`,
-		"/v1/agents/shop/approvals": `{"approvals":[{"ID":"approval_1","Request":{"Call":{"Name":"send_file"}},"ExpiresAt":"2026-12-07T12:00:00Z"}]}`,
+		"/v1/agents/shop/approvals": `{"approvals":[{"id":"approval_1","tool":"send_file","expires_at":"2026-12-07T12:00:00Z"}]}`,
 		"/v1/agents/shop/logs":      `{"logs":[{"stage":"inbound","decision":"deny","reason":"synthetic"}]}`,
 	}
 	var writes []string

@@ -11,6 +11,7 @@ import (
 // client token sees them. Redacted arguments that stop being JSON are returned as a
 // JSON string so the listing stays valid.
 func redactApprovalForClient(a hitl.Approval) hitl.Approval {
+	a.ArgsSummaryRedacted = audit.RedactSecrets(a.ArgsSummaryRedacted)
 	args := a.Request.Call.Args
 	if len(args) == 0 {
 		return a
@@ -22,6 +23,5 @@ func redactApprovalForClient(a hitl.Approval) hitl.Approval {
 		q, _ := json.Marshal(red)
 		a.Request.Call.Args = q
 	}
-	a.ArgsSummaryRedacted = audit.RedactSecrets(a.ArgsSummaryRedacted)
 	return a
 }

@@ -34,9 +34,18 @@ func newDevEnv(t *testing.T) *devEnv {
 
 func newDevEnvWith(t *testing.T, hubOpts events.Options, beat time.Duration, tune func(*Options)) *devEnv {
 	t.Helper()
+	d := newInProcessDevEnv(t, hubOpts, beat, tune)
+	ts := httptest.NewServer(d.s)
+	t.Cleanup(ts.Close)
+	d.url = ts.URL
+	return d
+}
+
+func newInProcessDevEnv(t *testing.T, hubOpts events.Options, beat time.Duration, tune func(*Options)) *devEnv {
+	t.Helper()
 	d := &devEnv{}
 	d.now.Store(time.Now().UnixMilli())
-	d.evEnv = newEvEnvWith(t, hubOpts, beat, func(o *Options, db *sql.DB) {
+	d.evEnv = newInProcessEvEnv(t, hubOpts, beat, func(o *Options, db *sql.DB) {
 		for _, id := range []string{"own", "foreign"} {
 			if _, err := db.Exec(`INSERT OR IGNORE INTO tenants (id, name, created_at) VALUES (?, ?, 1)`, id, id); err != nil {
 				t.Fatal(err)

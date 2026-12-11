@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	pairPattern  = "POST /v1/devices/pair"
-	tokenPattern = "POST /v1/devices/token"
+	deviceCodesPattern = "POST /v1/devices/codes"
+	pairPattern        = "POST /v1/devices/pair"
+	tokenPattern       = "POST /v1/devices/token"
 
 	// maxPublicBody bounds the unauthenticated device routes.
 	maxPublicBody = 8 << 10
@@ -79,6 +80,7 @@ func (s *Server) RouteScopes() map[string]string {
 func (s *Server) registerDeviceRoutes() {
 	s.handlePublic(pairPattern, s.limiter, s.publicPair)
 	s.handlePublic(tokenPattern, s.tokenLimiter, s.publicToken)
+	s.handle(deviceCodesPattern, "studio-unscoped", s.handleCreateDeviceCode)
 	s.handle("GET /v1/devices", "studio,client", s.handleListDevices)
 	s.handle("DELETE /v1/devices/{id}", "studio,client", s.handleRevokeDevice)
 	s.handle("POST /v1/devices/{id}/push", "studio,client", s.handleSetPush)
@@ -202,6 +204,39 @@ func (s *Server) publicToken(r *http.Request) (any, Principal, error) {
 }
 
 // ---- device management ------------------------------------------------------
+
+type deviceCodeRequest struct {
+	Role     devices.Role `json:"role"`
+	TenantID string       `json:"tenant_id"`
+	Scopes   []string     `json:"scopes"`
+}
+
+type deviceCodeJSON struct {
+	Code      string `json:"code"`
+	ExpiresAt string `json:"expires_at"`
+	deviceCodeRequest
+}
+
+func (s *Server) handleCreateDeviceCode(r *http.Request) (any, error) {
+	if principalFrom(r).IsDevice() {
+		return nil, errStatus(http.StatusForbidden, "forbidden")
+	}
+	var in deviceCodeRequest
+	if err := decodeJSON(r, &in); err != nil {
+		return nil, err
+	}
+	issued, err := s.devices.CreateCodeDetails(r.Context(), in.Role, in.TenantID, in.Scopes)
+	switch {
+	case errors.Is(err, devices.ErrUnknownTenant):
+		return nil, errStatus(http.StatusNotFound, "not found")
+	case errors.Is(err, devices.ErrInvalid):
+		return nil, errStatus(http.StatusBadRequest, "invalid device role, tenant or scopes")
+	case err != nil:
+		return nil, err
+	}
+	in.Scopes = issued.Scopes
+	return deviceCodeJSON{Code: issued.Code, ExpiresAt: issued.ExpiresAt.Format(time.RFC3339), deviceCodeRequest: in}, nil
+}
 
 type pushInfo struct {
 	Kind string `json:"kind"`

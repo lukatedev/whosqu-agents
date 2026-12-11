@@ -53,6 +53,13 @@ func TestP8CLIAdminOperationsReachTheirRoutes(t *testing.T) {
 		t.Run(strings.Join(test.args[:2], "_"), func(t *testing.T) {
 			var out bytes.Buffer
 			c := &cliApp{out: &out, adminURL: "http://127.0.0.1:7878", adminToken: "fixture-token"}
+			response := "{\"ok\":true}\n"
+			switch test.path {
+			case "/v1/agents/shop/approvals":
+				response = `{"approvals":[{"id":"fixture","state":"pending","tool":"send_file","expires_at":"2026-12-07T12:00:00Z"}]}` + "\n"
+			case "/v1/agents/shop/approvals/fixture":
+				response = `{"id":"fixture","state":"denied","tool":"send_file","decided_by":"admin:fixture","decided_at":"2026-12-07T11:00:00Z"}` + "\n"
+			}
 			c.adminClient = &http.Client{Transport: p8RoundTrip(func(r *http.Request) (*http.Response, error) {
 				if r.Method != test.method || r.URL.Path != test.path || r.Header.Get("Authorization") != "Bearer fixture-token" {
 					t.Fatalf("request = %s %s", r.Method, r.URL.Path)
@@ -65,7 +72,7 @@ func TestP8CLIAdminOperationsReachTheirRoutes(t *testing.T) {
 						t.Fatalf("binary upload=%x %v", body.Content, err)
 					}
 				}
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{\"ok\":true}\n"))}, nil
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
 			})}
 			cmd := test.args[0]
 			args := test.args[1:]
@@ -86,7 +93,7 @@ func TestP8CLIAdminOperationsReachTheirRoutes(t *testing.T) {
 			default:
 				err = c.cmdAdminView(t.Context(), cmd, args)
 			}
-			if err != nil || out.String() != "{\"ok\":true}\n" {
+			if err != nil || out.String() != response {
 				t.Fatalf("output=%q err=%v", out.String(), err)
 			}
 		})

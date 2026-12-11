@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/lukatedev/whosqu-agents/internal/devices"
+	"github.com/lukatedev/whosqu-agents/internal/events"
 )
 
 // TestPublicRoutesAreExactlyThePairingPair proves no route besides the two
@@ -84,6 +85,9 @@ func TestRouteScopes_AllRoutesPinned(t *testing.T) {
 		"POST /v1/agents/{agent}/approvals/{approval}": "approvals",
 		"GET /v1/agents/{agent}/handoffs":              "handoff", "POST /v1/agents/{agent}/handoffs/{conversation}": "handoff",
 		"POST /v1/agents/{agent}/handoffs/{conversation}/messages": "handoff", "DELETE /v1/agents/{agent}/handoffs/{conversation}": "handoff",
+		"GET /v1/agents/{agent}/whatsapp": "write",
+		"PUT /v1/agents/{agent}/whatsapp": "write",
+		"POST /v1/devices/codes":          "write",
 		// Sensitive GETs need write.
 		"GET /v1/agents/{agent}/channels/wa-bridge/{account}/pair": "write",
 		"GET /v1/agents/{agent}/config":                            "write", "GET /v1/agents/{agent}/config-view": "write",
@@ -93,7 +97,7 @@ func TestRouteScopes_AllRoutesPinned(t *testing.T) {
 		"GET /v1/agents/{agent}/business": "write", "GET /v1/support-requests": "write",
 		"GET /v1/agents/{agent}/usage/cloudapi": "write", "GET /v1/agents/{agent}/cloudapi/templates/{key}": "write",
 	}
-	e := newDevEnv(t)
+	e := newInProcessDevEnv(t, events.Options{}, 0, nil)
 	scopes := e.s.RouteScopes()
 	for pattern, sc := range scopes {
 		method, _, _ := strings.Cut(pattern, " ")

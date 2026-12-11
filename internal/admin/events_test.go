@@ -46,6 +46,15 @@ func newEvEnv(t *testing.T, hubOpts events.Options, heartbeat time.Duration) *ev
 // (for example inject a device store with a fake clock) once the database exists.
 func newEvEnvWith(t *testing.T, hubOpts events.Options, heartbeat time.Duration, tune func(*Options, *sql.DB)) *evEnv {
 	t.Helper()
+	e := newInProcessEvEnv(t, hubOpts, heartbeat, tune)
+	ts := httptest.NewServer(e.s)
+	t.Cleanup(ts.Close)
+	e.url = ts.URL
+	return e
+}
+
+func newInProcessEvEnv(t *testing.T, hubOpts events.Options, heartbeat time.Duration, tune func(*Options, *sql.DB)) *evEnv {
+	t.Helper()
 	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "engine.db"), migrations.KindEngine)
 	if err != nil {
 		t.Fatal(err)
@@ -79,9 +88,6 @@ func newEvEnvWith(t *testing.T, hubOpts events.Options, heartbeat time.Duration,
 	mk("lead", RoleLead, "")
 	mk("client-own", RoleClient, "own")
 	mk("client-foreign", RoleClient, "foreign")
-	ts := httptest.NewServer(s)
-	t.Cleanup(ts.Close)
-	e.url = ts.URL
 	return e
 }
 
