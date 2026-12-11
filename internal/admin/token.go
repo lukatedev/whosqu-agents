@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/devices"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
@@ -121,9 +122,12 @@ func CreateScopedToken(ctx context.Context, db *sql.DB, name, role, tenantID str
 		return TokenRecord{}, "", err
 	}
 	raw := "wsq_" + hex.EncodeToString(rawBytes[:])
-	id := rand.Text()
+	id, err := devices.RandomLetters(26) // letters only: digit runs would be masked in audit rows
+	if err != nil {
+		return TokenRecord{}, "", err
+	}
 	now := time.Now().UTC()
-	_, err := db.ExecContext(ctx, `INSERT INTO admin_tokens (id, name, hash, role, scope, tenant_id, created_at)
+	_, err = db.ExecContext(ctx, `INSERT INTO admin_tokens (id, name, hash, role, scope, tenant_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		id, name, hashToken(raw), role, scope, tidVal, now.UnixMilli())
 	if err != nil {

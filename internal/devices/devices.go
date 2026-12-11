@@ -165,6 +165,32 @@ func hashOf(s string) []byte {
 	return h[:]
 }
 
+// deviceIDLetters lowercase letters give 21*log2(26) = 98.7 bits of entropy.
+const deviceIDLetters = 21
+
+// RandomLetters returns n random lowercase letters (no digits, so the audit redactor's
+// digit-run patterns can never mask an id built from it). Rejection sampling keeps it
+// free of modulo bias.
+func RandomLetters(n int) (string, error) {
+	const alphabet = "abcdefghijklmnopqrstuvwxyz"
+	out := make([]byte, 0, n)
+	buf := make([]byte, n+n/2+8)
+	for len(out) < n {
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		for _, b := range buf {
+			if b < 208 { // 208 = 26*8, the largest multiple of 26 below 256
+				out = append(out, alphabet[b%26])
+				if len(out) == n {
+					break
+				}
+			}
+		}
+	}
+	return string(out), nil
+}
+
 func randBytes(n int) ([]byte, error) {
 	b := make([]byte, n)
 	_, err := rand.Read(b)
@@ -323,11 +349,11 @@ func (s *Store) Pair(ctx context.Context, code, name string, publicKey, signatur
 	if err != nil {
 		return Device{}, ErrPairing
 	}
-	idRaw, err := randBytes(12)
+	suffix, err := RandomLetters(deviceIDLetters)
 	if err != nil {
 		return Device{}, ErrPairing
 	}
-	id := "dev_" + hex.EncodeToString(idRaw)
+	id := "dev_" + suffix
 	if _, err := tx.ExecContext(ctx, `INSERT INTO devices
 		(id, name, role, scope, tenant_id, scopes, public_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, name, role, scope, tenant, scopes, []byte(publicKey), ms(now)); err != nil {
