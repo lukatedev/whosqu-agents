@@ -47,6 +47,8 @@ var CompiledToolNames = []string{
 	"memory_save",
 	"memory_search",
 	"memory_undo",
+	"owner_business_summary",
+	"owner_pending_items",
 	"payment_proof_submit",
 	"schedule_task",
 	"send_file",

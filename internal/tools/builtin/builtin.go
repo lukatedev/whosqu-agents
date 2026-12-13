@@ -137,6 +137,9 @@ func Tools(d Deps) ([]core.Tool, error) {
 	if d.Payments != nil && d.Payments.Config != nil && d.DB != nil {
 		out = append(out, paymentTools(d)...)
 	}
+	if d.DB != nil {
+		out = append(out, ownerExecTools(d)...)
+	}
 	for i, tl := range out {
 		builtin := tl.(tool)
 		builtin.tenant = d.Tenant
