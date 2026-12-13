@@ -18,6 +18,7 @@ type panelContact struct {
 	Trust       string `json:"trust"`
 	ConsentAt   *int64 `json:"consent_at"`
 	OptOutAt    *int64 `json:"opt_out_at"`
+	VIP         bool   `json:"vip"`
 }
 
 type panelLog struct {
@@ -156,6 +157,9 @@ func (s *Server) operationsSubmit(w http.ResponseWriter, r *http.Request) {
 			case "save":
 				method, path = http.MethodPatch, base+"/contacts/"+id
 				body = map[string]any{"name": r.PostFormValue("name"), "opt_out": r.PostFormValue("opt_out") == "yes"}
+			case "vip":
+				method, path = http.MethodPut, base+"/contacts/"+id+"/vip"
+				body = map[string]any{"vip": r.PostFormValue("vip") == "yes"}
 			case "erase":
 				if r.PostFormValue("confirm") == "yes" {
 					method, path = http.MethodDelete, base+"/contacts/"+id
@@ -335,7 +339,7 @@ var operationsTmpl = template.Must(template.New("operations").Funcs(templateFunc
                 <h2 class="card-title" style="font-size:var(--text-base)">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.ID}}{{end}}</h2>
                 <div class="muted mono" style="font-size:var(--text-xs)">{{.ID}}</div>
               </div>
-              <span class="pill neutral">{{.Trust}}</span>
+              <span class="pill neutral">{{.Trust}}</span>{{if .VIP}} <span class="pill">VIP</span>{{end}}
             </div>
             <p class="muted" style="margin:0 0 var(--sp-3);font-size:var(--text-xs)">
               {{if .ConsentAt}}Consent recorded{{else}}No consent recorded{{end}} · {{if .OptOutAt}}Opted out{{else}}Subscribed{{end}}
@@ -350,6 +354,12 @@ var operationsTmpl = template.Must(template.New("operations").Funcs(templateFunc
                 <button class="sm" name="action" value="save">Save contact</button>
                 <a class="btn secondary sm" href="/panel/agents/{{$.AgentID}}/contacts/{{.ID}}/export">Export contact</a>
               </div>
+            </form>
+            <form method="post" style="margin-top:var(--sp-3)">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="id" value="{{.ID}}">
+              <label class="check"><input type="checkbox" name="vip" value="yes" {{if .VIP}}checked{{end}}> VIP contact (priority alerts)</label>
+              <button class="sm secondary" name="action" value="vip">Save VIP</button>
             </form>
             <form method="post" style="margin-top:var(--sp-3);padding-top:var(--sp-3);border-top:1px solid var(--border)">
               <input type="hidden" name="csrf" value="{{$.CSRF}}">

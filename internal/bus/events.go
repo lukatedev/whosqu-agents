@@ -35,6 +35,11 @@ const (
 	// review to high priority. Ref is the review id. Neither carries content.
 	PaymentReview   = "payment.review"
 	PaymentPriority = "payment.priority"
+
+	// CustomerPriority is published when an inbound message comes from a VIP
+	// contact or was detected urgent. Reason is "vip" or "urgent"; it carries
+	// ids only, never message text, names or the matched keyword.
+	CustomerPriority = "customer.priority"
 )
 
 // Event is an in-process notification. It is not durable and carries no content:

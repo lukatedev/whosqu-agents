@@ -69,7 +69,7 @@ func (n Ntfy) Notify(ctx context.Context, target Target, event Event) error {
 	switch event.Kind {
 	case "approval.pending", "channel.degraded", "payment.review":
 		priority = "4"
-	case "payment.priority":
+	case "payment.priority", "customer.priority":
 		priority = "5"
 	case "budget.warning":
 		priority = "2"

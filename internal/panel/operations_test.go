@@ -81,6 +81,7 @@ func TestP8OperationsScreensAndCSRF(t *testing.T) {
 		{"/panel/onboarding", "POST /v1/agents/onboard", url.Values{"action": {"create"}, "id": {"new-shop"}}, 303},
 		{"/panel/agents/shop/onboarding", "POST /v1/agents/shop/onboarding/client-token", url.Values{"action": {"mint"}, "name": {"client"}}, 200},
 		{"/panel/agents/shop/contacts", "PATCH /v1/agents/shop/contacts/contact_1", url.Values{"action": {"save"}, "id": {"contact_1"}, "name": {"Updated"}}, 303},
+		{"/panel/agents/shop/contacts", "PUT /v1/agents/shop/contacts/contact_1/vip", url.Values{"action": {"vip"}, "id": {"contact_1"}, "vip": {"yes"}}, 303},
 		{"/panel/agents/shop/keys", "PUT /v1/agents/shop/keys/gemini", url.Values{"action": {"save"}, "provider": {"gemini"}, "key": {"fake-key"}}, 303},
 		{"/panel/agents/shop/approvals", "POST /v1/agents/shop/approvals/approval_1", url.Values{"action": {"deny"}, "id": {"approval_1"}}, 303},
 	} {

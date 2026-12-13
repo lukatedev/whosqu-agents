@@ -94,6 +94,7 @@ func TestF095RouteIsolation(t *testing.T) {
 		"GET /v1/agents/{agent}/contacts/{contact}/export":             "studio",
 		"PATCH /v1/agents/{agent}/contacts/{contact}":                  "studio",
 		"DELETE /v1/agents/{agent}/contacts/{contact}":                 "studio",
+		"PUT /v1/agents/{agent}/contacts/{contact}/vip":                "studio,client",
 		"GET /v1/agents/{agent}/conversations":                         "studio",
 		"GET /v1/agents/{agent}/conversations/{conversation}/messages": "studio",
 		"GET /v1/agents/{agent}/handoffs":                              "studio",

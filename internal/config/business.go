@@ -231,8 +231,9 @@ func validateDayHours(name string, d *DayHours) error {
 	if err := validClock(d.Close); err != nil {
 		return fmt.Errorf("business: hours.%s.close: %w", name, err)
 	}
-	if d.Open >= d.Close {
-		return fmt.Errorf("business: hours.%s open must be before close", name)
+	// Close before open is an overnight range that ends the next day (see IsOpen).
+	if d.Open == d.Close {
+		return fmt.Errorf("business: hours.%s open must differ from close", name)
 	}
 	return nil
 }

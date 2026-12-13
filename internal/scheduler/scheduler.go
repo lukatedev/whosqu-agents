@@ -19,6 +19,7 @@ const (
 	KindConsolidationAll = "consolidation_all" // schedule mode
 	KindRetention        = "retention"
 	KindAgentPrompt      = "agent_prompt" // configured job running an agent turn
+	KindFollowUp         = "follow_up"    // automatic follow-up of silent conversations
 )
 
 var (

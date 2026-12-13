@@ -439,14 +439,17 @@ GET lists unique documents visible through owner profiles. Ingest processes conf
 | GET | /v1/agents/{agent}/contacts/{contact}/export | studio | write |
 | PATCH | /v1/agents/{agent}/contacts/{contact} | studio | write |
 | DELETE | /v1/agents/{agent}/contacts/{contact} | studio | write |
+| PUT | /v1/agents/{agent}/contacts/{contact}/vip | studio,client | write |
 
 Contacts are ordered by newest creation first (up to 200). All contact time fields are Unix ms, with optional `consent_at` and `opt_out_at`.
 
 ```json
-{"contacts":[{"id":"contact-demo","display_name":"","trust":"customer","created_at":1893456000000}]}
+{"contacts":[{"id":"contact-demo","display_name":"","trust":"customer","created_at":1893456000000,"vip":false}]}
 ```
 
 Export, patch and delete accept optional `platform` and `kind`. Without platform, the trimmed path value is the exact contact primary key and kind is ignored. With platform, find exactly one contact by platform and identity value, optionally restricted to kind. Trim all three, lowercase platform and kind, and normalize `wa-bridge`, `cloudapi` and `whatsmeow` to `whatsapp`. Absent or ambiguous contacts give 404. Patch takes a nonempty `name` to rename and an optional `opt_out` boolean to opt out or back in. Both may be omitted (or null). Returns `{"contact":"contact-demo","updated":true}`. Delete erases subject data and returns `{"contact":"contact-demo","erased":true}`. These routes can give 503 for an unavailable store.
+
+VIP flag: `PUT /v1/agents/{agent}/contacts/{contact}/vip` takes `{"vip":true}` or `{"vip":false}` (the field is required and no other field is accepted) and returns `{"contact":"contact-demo","vip":true}`. It accepts the same optional `platform` and `kind` as patch. Studio and client tokens may call it (a client or scoped studio token only on its own agent; other tenants and unknown contacts give the same 404). A VIP contact's inbound messages publish `customer.priority` and escalations from them get handoff priority `high`. The flag changes neither trust nor tools. The contact list rows carry `vip`.
 
 ```json
 {"name":"Demo","opt_out":true}
@@ -508,10 +511,10 @@ Attachment fields use snake_case. `size` is bytes, `seconds` is seconds, `width`
 {"ref":"media-demo","name":"demo.txt","mime":"text/plain","path":"","caption":"","size":4,"seconds":0,"width":0,"height":0}
 ```
 
-Handoff list returns active handoffs (`handoffs` can be null). `started` is RFC 3339, `received` is an integer count, and `cause` is `operator`, `request` or `escalation`. Start returns `{"started":true}` on transition or false if already active. Reply takes text and an optional idempotency key, returns `{"sent":true}` on queueing and 400 for reply errors (including inactive handoff or opt-out). Release returns `{"released":true}`. Start, reply and release return 404 for an unknown conversation. Release on a known conversation with no active handoff returns 500. All routes here require the tenant store (503).
+Handoff list returns active handoffs (`handoffs` can be null). `started` is RFC 3339, `received` is an integer count, and `cause` is `operator`, `request` or `escalation`. `priority` is `high` when the contact is VIP or the message was detected urgent, else `normal`; `out_of_hours` is true when the handoff started while the business hours (business profile `hours`, agent time zone) said closed. Start returns `{"started":true}` on transition or false if already active. Reply takes text and an optional idempotency key, returns `{"sent":true}` on queueing and 400 for reply errors (including inactive handoff or opt-out). Release returns `{"released":true}`. Start, reply and release return 404 for an unknown conversation. Release on a known conversation with no active handoff returns 500. All routes here require the tenant store (503).
 
 ```json
-{"handoffs":[{"conversation":"conv-demo","channel":"wa-bridge","account":"main","chat":"chat-demo","profile":"customer","cause":"operator","started":"2030-01-01T00:00:00Z","received":0}]}
+{"handoffs":[{"conversation":"conv-demo","channel":"wa-bridge","account":"main","chat":"chat-demo","profile":"customer","cause":"operator","started":"2030-01-01T00:00:00Z","received":0,"priority":"normal","out_of_hours":false}]}
 ```
 
 ```json
@@ -596,7 +599,8 @@ data: {"id":"demo-42","kind":"agent.status","agent":"shop","reason":"paused","at
 | budget.warning | studio, lead, BYOK client | agent, reason threshold_ followed by integer percent, ref with YYYY-MM-DD budget day (omitted for lead) |
 | payment.review | studio, client | agent, profile, conversation, reason submitted (a proof was queued) or confirmed or rejected (a person decided), ref with review ID |
 | payment.priority | studio, client | agent, profile, conversation, reason matched, ref with review ID of the review a trusted bank confirmation raised |
-| handoff.started | studio, client | agent, profile, conversation, reason admin, request, escalation or echo. Channel/account appear when supplied by the engine. |
+| customer.priority | studio, client | agent, profile, conversation, channel, account, reason `vip` or `urgent`; never message text, names or the matched keyword |
+| handoff.started | studio, client | agent, profile, conversation, reason admin, request, escalation or echo; request and escalation may add `,priority_high` and `,out_of_hours` (a handoff out of hours notifies at the normal handoff priority, with the note in the operator alert). Channel/account appear when supplied by the engine. |
 | handoff.message | studio, client | agent, profile (admin), conversation |
 | handoff.released | studio, client | agent, profile (admin), conversation, reason admin |
 | message.echo | studio, client | agent, profile when set, channel, account, conversation |
@@ -624,7 +628,7 @@ Use events to invalidate local state. Refetch the authoritative HTTP views on ga
 
 ## Push delivery and webhook authentication
 
-Push covers `approval.pending`, `handoff.started`, `handoff.message`, `channel.degraded`, `budget.warning`, `payment.review` and `payment.priority`. Delivery targets active devices of the event tenant and unscoped studio devices. The target needs `push` and the same role/billing kind visibility as SSE. Sending is best effort and coalesces per device, kind and tenant for ten seconds. A 2xx is success. A 404 or 410 removes the registration. Network errors, 429 and 5xx can be retried up to three times with jitter and a receiver Retry-After capped at 30 seconds. HTTPS delivery checks resolved addresses and does not follow redirects.
+Push covers `approval.pending`, `handoff.started`, `handoff.message`, `channel.degraded`, `budget.warning`, `payment.review`, `payment.priority` and `customer.priority`. Delivery targets active devices of the event tenant and unscoped studio devices. The target needs `push` and the same role/billing kind visibility as SSE. Sending is best effort and coalesces per device, kind and tenant for ten seconds. A 2xx is success. A 404 or 410 removes the registration. Network errors, 429 and 5xx can be retried up to three times with jitter and a receiver Retry-After capped at 30 seconds. HTTPS delivery checks resolved addresses and does not follow redirects.
 
 UnifiedPush and webhook POST `application/json` with exactly these four always-present fields. `id` is an opaque push ID generated separately from SSE IDs. `at` is an RFC 3339 UTC time string (can include fractions).
 
@@ -632,6 +636,6 @@ UnifiedPush and webhook POST `application/json` with exactly these four always-p
 {"id":"push-demo","kind":"approval.pending","agent":"shop","at":"2030-01-01T00:00:00Z"}
 ```
 
-Ntfy POSTs plain UTF-8 text `Open Whosqu to view an update.` with `Title: Whosqu` and `Priority: 5` for payment priority, `4` for approval pending, channel degraded or payment review, `2` for budget warning, and `3` otherwise.
+Ntfy POSTs plain UTF-8 text `Open Whosqu to view an update.` with `Title: Whosqu` and `Priority: 5` for payment priority and customer priority, `4` for approval pending, channel degraded or payment review, `2` for budget warning, and `3` otherwise.
 
 Webhook adds `X-Whosqu-Signature: t=<seconds>,v1=<hex MAC>`. Hex-decode the returned registration secret to obtain the 32-byte HMAC key. Extract `t` as canonical base-10 signed integer Unix **seconds**, and require exactly 64 hex characters after `,v1=`. Compare the decoded MAC in constant time with HMAC-SHA256 over the exact bytes `ASCII(t) + "." + raw HTTP body`. Verify the original body bytes before parsing or reserializing JSON. The reference verifier requires a nonempty key and a nonnegative tolerance and rejects timestamps skewed past or future by more than that tolerance in whole seconds. The receiver chooses the tolerance. This check does not record replay state.

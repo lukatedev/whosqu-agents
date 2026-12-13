@@ -468,6 +468,10 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 		return true, err
 	}
 	tainted := verdict.Taint || id.Trust == core.TrustUntrusted
+	if reason := rt.inboundPriority(ctx, id, m.Principal, msg.Text); reason != "" {
+		ctx = withPriority(ctx, reason)
+		rt.publishCustomerPriority(id, msg.Channel, msg.Account, convID, reason)
+	}
 	if handled, err := rt.handoffFlow(ctx, id, it, convID, tainted); handled || err != nil {
 		return err != nil, err
 	}

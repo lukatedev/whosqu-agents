@@ -719,6 +719,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /v1/agents/{agent}/contacts/{contact}/export", "studio", s.handleExportContact)
 	s.handle("PATCH /v1/agents/{agent}/contacts/{contact}", "studio", s.handlePatchContact)
 	s.handle("DELETE /v1/agents/{agent}/contacts/{contact}", "studio", s.handleDeleteContact)
+	s.handle("PUT /v1/agents/{agent}/contacts/{contact}/vip", "studio,client", s.handleSetContactVIP)
 
 	// Conversations & Handoffs
 	s.handle("GET /v1/agents/{agent}/conversations", "studio", s.handleListConversations)

@@ -39,6 +39,10 @@ type TenantConfig struct {
 	LoadErr string
 	// Payments is nil when the agent takes no payments.
 	Payments *Payments
+	// Urgency is the urgent-message detector of the agent.
+	Urgency Urgency
+	// FollowUp configures automatic silent-conversation follow-ups; disabled by default.
+	FollowUp FollowUp
 }
 
 // Snapshot is an immutable view of every tenant's configuration. Profiles and prompts of a
@@ -160,7 +164,7 @@ func (l *Loader) loadTenant(id core.TenantID) (TenantConfig, error) {
 	if err != nil {
 		return TenantConfig{}, err
 	}
-	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
+	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
 	for _, p := range a.Profiles {
 		in, err := l.home.Instructions(id, p.ID)
 		if err != nil {

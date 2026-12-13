@@ -37,7 +37,7 @@ var (
 	// A client never sees policy.denied, turn_done or turn_failed.
 	clientEventKinds = kindSet(bus.MessageInbound, bus.MessageOutbound, bus.ApprovalPending, bus.ApprovalResolved,
 		bus.AgentStatus, bus.BudgetWarning, bus.ChannelDegraded, bus.HandoffStarted, bus.HandoffMessage,
-		bus.HandoffReleased, bus.MessageEcho, bus.PaymentReview, bus.PaymentPriority)
+		bus.HandoffReleased, bus.MessageEcho, bus.PaymentReview, bus.PaymentPriority, bus.CustomerPriority)
 )
 
 // handleStream registers a streaming route behind the same authorize path as

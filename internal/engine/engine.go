@@ -750,6 +750,9 @@ func (e *Engine) Ask(ctx context.Context, tenant core.TenantID, profile core.Pro
 	if err := usageTotal(&before); err != nil {
 		return AskResult{}, err
 	}
+	if reason := rt.inboundPriority(ctx, id, id.Principal, text); reason != "" {
+		ctx = withPriority(ctx, reason)
+	}
 	// Ask is a probe: media is described, not delivered, and no owner is alerted.
 	res, err := rt.loop.Run(builtin.WithDryRun(ctx), loop.Turn{
 		Identity: id,

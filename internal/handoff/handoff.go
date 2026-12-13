@@ -50,6 +50,22 @@ type Handoff struct {
 	Cause        Cause               `json:"cause"`
 	Started      time.Time           `json:"started"`
 	Received     int                 `json:"received"`
+	// Priority is "high" for a VIP contact or an urgent message, else "normal".
+	Priority string `json:"priority"`
+	// OutOfHours is true when the handoff started while the business was closed.
+	OutOfHours bool `json:"out_of_hours"`
+}
+
+// Priority values of a handoff.
+const (
+	PriorityNormal = "normal"
+	PriorityHigh   = "high"
+)
+
+// Options carries routing metadata recorded when a handoff starts.
+type Options struct {
+	Priority   string // PriorityNormal (default) or PriorityHigh
+	OutOfHours bool
 }
 
 // Querier is the read access a Route gets inside the reply transaction.
@@ -103,12 +119,26 @@ func (d *DB) record(ctx context.Context, id core.Identity, reason string) error 
 // Start hands the conversation to a human operator. Starting an already active
 // handoff changes nothing and reports false.
 func (d *DB) Start(ctx context.Context, by core.Identity, conv core.ConversationID, cause Cause, note string) (bool, error) {
+	return d.StartWith(ctx, by, conv, cause, note, Options{})
+}
+
+// StartWith is Start that also records the handoff priority and whether it
+// started out of business hours. An unknown priority is stored as normal.
+func (d *DB) StartWith(ctx context.Context, by core.Identity, conv core.ConversationID, cause Cause, note string, opts Options) (bool, error) {
 	if by.Tenant != "" && by.Tenant != d.tenant {
 		return false, core.ErrInvalidIdentity
 	}
-	res, err := d.db.ExecContext(ctx, `INSERT INTO handoffs (conversation_id, cause, started_at)
-		SELECT id, ?, ? FROM conversations WHERE id = ? ON CONFLICT (conversation_id) DO NOTHING`,
-		string(cause), d.now().UnixMilli(), string(conv))
+	prio := PriorityNormal
+	if opts.Priority == PriorityHigh {
+		prio = PriorityHigh
+	}
+	ooh := 0
+	if opts.OutOfHours {
+		ooh = 1
+	}
+	res, err := d.db.ExecContext(ctx, `INSERT INTO handoffs (conversation_id, cause, started_at, priority, out_of_hours)
+		SELECT id, ?, ?, ?, ? FROM conversations WHERE id = ? ON CONFLICT (conversation_id) DO NOTHING`,
+		string(cause), d.now().UnixMilli(), prio, ooh, string(conv))
 	if err != nil {
 		return false, fmt.Errorf("handoff: start: %w", err)
 	}
@@ -118,7 +148,14 @@ func (d *DB) Start(ctx context.Context, by core.Identity, conv core.Conversation
 		}
 		return false, err
 	}
-	return true, d.record(ctx, by, join("conversation "+string(conv)+": taken by a person, cause "+string(cause), note))
+	reason := join("conversation "+string(conv)+": taken by a person, cause "+string(cause), note)
+	if prio == PriorityHigh {
+		reason += ", priority high"
+	}
+	if opts.OutOfHours {
+		reason += ", out of hours"
+	}
+	return true, d.record(ctx, by, reason)
 }
 
 func join(reason, note string) string {
@@ -151,7 +188,7 @@ func (d *DB) Active(ctx context.Context, conv core.ConversationID) (bool, error)
 
 // List returns the conversations held by a person, oldest first.
 func (d *DB) List(ctx context.Context) ([]Handoff, error) {
-	rows, err := d.db.QueryContext(ctx, `SELECT h.conversation_id, c.channel, c.account, c.chat_id, c.profile_id, h.cause, h.started_at,
+	rows, err := d.db.QueryContext(ctx, `SELECT h.conversation_id, c.channel, c.account, c.chat_id, c.profile_id, h.cause, h.started_at, h.priority, h.out_of_hours,
 		(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = h.conversation_id AND m.role = 'user' AND m.created_at >= h.started_at)
 		FROM handoffs h JOIN conversations c ON c.id = h.conversation_id ORDER BY h.started_at, h.rowid`)
 	if err != nil {
@@ -162,7 +199,7 @@ func (d *DB) List(ctx context.Context) ([]Handoff, error) {
 	for rows.Next() {
 		var h Handoff
 		var at int64
-		if err := rows.Scan(&h.Conversation, &h.Channel, &h.Account, &h.Chat, &h.Profile, &h.Cause, &at, &h.Received); err != nil {
+		if err := rows.Scan(&h.Conversation, &h.Channel, &h.Account, &h.Chat, &h.Profile, &h.Cause, &at, &h.Priority, &h.OutOfHours, &h.Received); err != nil {
 			return nil, fmt.Errorf("handoff: list: %w", err)
 		}
 		h.Started = time.UnixMilli(at).UTC()

@@ -46,7 +46,7 @@ func (s *Server) handleListContacts(r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer rel()
-	rows, err := db.QueryContext(r.Context(), `SELECT id, display_name, trust, consent_at, opt_out_at, created_at
+	rows, err := db.QueryContext(r.Context(), `SELECT id, display_name, trust, consent_at, opt_out_at, created_at, vip
 		FROM contacts ORDER BY created_at DESC LIMIT 200`)
 	if err != nil {
 		return nil, err
@@ -59,12 +59,13 @@ func (s *Server) handleListContacts(r *http.Request) (any, error) {
 		ConsentAt   *int64 `json:"consent_at,omitempty"`
 		OptOutAt    *int64 `json:"opt_out_at,omitempty"`
 		CreatedAt   int64  `json:"created_at"`
+		VIP         bool   `json:"vip"`
 	}
 	out := []contactRow{}
 	for rows.Next() {
 		var c contactRow
 		var consent, optOut sql.NullInt64
-		if err := rows.Scan(&c.ID, &c.DisplayName, &c.Trust, &consent, &optOut, &c.CreatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.DisplayName, &c.Trust, &consent, &optOut, &c.CreatedAt, &c.VIP); err != nil {
 			return nil, err
 		}
 		if consent.Valid {

@@ -92,6 +92,9 @@ type Config struct {
 	KeepTurns  int
 	Quotas     Quotas
 	Now        func() time.Time
+	// Closed returns a one-line notice when the business is closed at now, or
+	// "" when it is open. It is added to the per-turn system context.
+	Closed func(now time.Time) string
 }
 
 type manager struct {
@@ -565,6 +568,11 @@ func (m *manager) Build(ctx context.Context, id core.Identity, maxTokens int) (P
 	stable := core.Message{Role: core.RoleUser}
 	dynamicParts := []string{
 		"Current time: " + m.cfg.Now().In(m.cfg.Location).Format("Monday 2006-01-02 15:04 MST"),
+	}
+	if m.cfg.Closed != nil {
+		if line := strings.TrimSpace(m.cfg.Closed(m.cfg.Now())); line != "" {
+			dynamicParts = append(dynamicParts, line)
+		}
 	}
 	p.SystemStatic = buildSystemStatic(Static{}, m.cfg.OutputRule)
 	if m.cfg.Source != nil {

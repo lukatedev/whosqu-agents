@@ -230,8 +230,15 @@ func (rt *runtime) handoffFlow(ctx context.Context, id core.Identity, it bus.Ite
 		}
 		// Notify operator and confirm to contact before recording active state
 		// so a crash in between retries idempotently via outbox keys.
+		opts, suffix := rt.handoffRouting(ctx, string(id.Principal))
 		alertText := fmt.Sprintf("Una persona pidió hablar con alguien (perfil %s, canal %s, chat %s).\n%s",
 			id.Profile, msg.Channel, msg.ChatID, HandoffHelp(rt.tenant, conv))
+		if opts.Priority == handoff.PriorityHigh {
+			alertText = "[PRIORIDAD ALTA] " + alertText
+		}
+		if opts.OutOfHours {
+			alertText += "\n" + outOfHoursNote
+		}
 		if err := rt.SendAlert(ctx, "handoff:"+it.ID, alertText); err != nil {
 			return false, err
 		}
@@ -246,12 +253,12 @@ func (rt *runtime) handoffFlow(ctx context.Context, id core.Identity, it bus.Ite
 		}); err != nil {
 			return false, err
 		}
-		started, err := rt.handoff.Start(ctx, id, conv, handoff.Request, "")
+		started, err := rt.handoff.StartWith(ctx, id, conv, handoff.Request, "", opts)
 		if err != nil {
 			return false, err
 		}
 		if started {
-			rt.publishHandoff(bus.HandoffStarted, id, msg.Channel, msg.Account, conv, string(handoff.Request))
+			rt.publishHandoff(bus.HandoffStarted, id, msg.Channel, msg.Account, conv, string(handoff.Request)+suffix)
 		}
 	}
 	// Record the user message as its own completed turn without calling the

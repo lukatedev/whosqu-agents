@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/agentjob"
@@ -23,6 +24,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/catmedia"
 	"github.com/lukatedev/whosqu-agents/internal/channels"
+	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/contextmgr"
 	"github.com/lukatedev/whosqu-agents/internal/gateway"
@@ -68,6 +70,7 @@ type runtime struct {
 	db          *sql.DB
 	release     func()
 	tenantPause *sql.Stmt
+	hoursWarned atomic.Bool
 
 	audit     *audit.Log
 	router    *router.DB
@@ -364,6 +367,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		Summarize:  summ,
 		OutputRule: replyguard.OutputRule,
 		Location:   loc,
+		Closed:     rt.closedNotice,
 		IdleReset:  rtCfg.Memory.IdleReset,
 		DailyReset: rtCfg.Memory.DailyReset,
 		ResetHour:  rtCfg.Memory.ResetHour,
@@ -574,6 +578,45 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	// still purged daily; Retain itself runs only when RetentionDays > 0.
 	if err := sched.Ensure(ctx, rt.systemIdentity(), scheduler.KindRetention, "30 3 * * *"); err != nil {
 		rt.log.Warn("retention job schedule failed", "error", e.redact(err))
+	}
+	if tCfg.FollowUp.Enabled {
+		trustedChannels := map[string]bool{}
+		for _, ch := range rtCfg.Channels {
+			if !ch.Disabled && scheduler.DefaultTrustedFollowUpChannels[ch.Type] {
+				trustedChannels[ch.Type] = true
+			}
+		}
+		optInVersion := ""
+		if rtCfg.Consent.Enabled {
+			optInVersion = rtCfg.Consent.Version
+		}
+		optIn := assemble.ConsentOptIn{Tenant: tid, Version: optInVersion}
+		fuHandler, err := scheduler.FollowUpHandler(scheduler.FollowUpConfig{
+			DB:              db,
+			Tenant:          tid,
+			Policy:          tCfg.FollowUp,
+			Router:          rtDB,
+			Send:            rt.send,
+			Audit:           auditLog,
+			Plan:            planEnf,
+			TrustedChannels: trustedChannels,
+			CanSendTemplate: func(ctx context.Context, account, chatID string) (bool, error) {
+				return optIn.TemplateOptIn(ctx, db, cloudapi.OptInQuery{Tenant: tid, Account: account, ChatID: chatID})
+			},
+			Log: rt.log,
+			Now: rt.now,
+		})
+		if err != nil {
+			rt.log.Warn("follow-up handler unavailable", "error", e.redact(err))
+			sched.Register(scheduler.KindFollowUp, scheduler.PermanentFailureHandler(err))
+		} else {
+			sched.Register(scheduler.KindFollowUp, fuHandler)
+			if err := sched.Ensure(ctx, rt.systemIdentity(), scheduler.KindFollowUp, "*/15 * * * *"); err != nil {
+				rt.log.Warn("follow-up job schedule failed", "error", e.redact(err))
+			}
+		}
+	} else {
+		sched.Register(scheduler.KindFollowUp, func(context.Context, core.Identity, scheduler.Job) error { return nil })
 	}
 	if len(rtCfg.Jobs) > 0 {
 		ajCfg := agentjob.Config{
@@ -1010,14 +1053,21 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 	if err != nil {
 		return err
 	}
-	started, err := e.rt.handoff.Start(ctx, id, id.Conversation, handoff.Escalation, reason)
+	opts, suffix := e.rt.handoffRouting(ctx, principalID)
+	started, err := e.rt.handoff.StartWith(ctx, id, id.Conversation, handoff.Escalation, reason, opts)
 	if err != nil {
 		return err
 	}
 	if started {
-		e.rt.publishHandoff(bus.HandoffStarted, id, channel, "", id.Conversation, string(handoff.Escalation))
+		e.rt.publishHandoff(bus.HandoffStarted, id, channel, "", id.Conversation, string(handoff.Escalation)+suffix)
 		contactInfo := e.contactSummary(ctx, principalID, channel, chatID)
 		alertText := fmt.Sprintf("Escalamiento en %s (%s): %s — %s\n%s", e.rt.tenant, id.Profile, reason, summary, contactInfo)
+		if opts.Priority == handoff.PriorityHigh {
+			alertText = "[PRIORIDAD ALTA] " + alertText
+		}
+		if opts.OutOfHours {
+			alertText += "\n" + outOfHoursNote
+		}
 		if e.rt.rtCfg.Handoff.Enabled {
 			alertText += "\n" + HandoffHelp(e.rt.tenant, id.Conversation)
 		}

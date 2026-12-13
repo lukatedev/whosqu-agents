@@ -38,6 +38,8 @@ type agentFile struct {
 	Lead     bool                   `yaml:"lead"`
 	Profiles map[string]profileFile `yaml:"profiles"`
 	Payments *paymentsFile          `yaml:"payments"`
+	Urgency  *urgencyFile           `yaml:"urgency"`
+	FollowUp *followUpFile          `yaml:"followup"`
 }
 
 type profileFile struct {
@@ -59,6 +61,10 @@ type Agent struct {
 	Profiles []core.Profile // sorted by id
 	// Payments is nil when agent.yaml has no payments block.
 	Payments *Payments
+	// Urgency detects urgent inbound messages; the zero value uses the default list.
+	Urgency Urgency
+	// FollowUp configures automatic silent-conversation follow-ups; disabled by default.
+	FollowUp FollowUp
 }
 
 // LoadAgent reads and validates agents/<tenant>/agent.yaml through the tenant root.
@@ -114,6 +120,16 @@ func ParseAgent(id core.TenantID, data []byte) (Agent, error) {
 		return Agent{}, fmt.Errorf("agent.yaml: payments: %w", err)
 	}
 	a.Payments = pay
+	urg, err := buildUrgency(f.Urgency)
+	if err != nil {
+		return Agent{}, fmt.Errorf("agent.yaml: urgency: %w", err)
+	}
+	a.Urgency = urg
+	fu, err := buildFollowUp(f.FollowUp)
+	if err != nil {
+		return Agent{}, fmt.Errorf("agent.yaml: followup: %w", err)
+	}
+	a.FollowUp = fu
 	return a, nil
 }
 

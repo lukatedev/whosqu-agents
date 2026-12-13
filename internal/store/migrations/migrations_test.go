@@ -360,3 +360,44 @@ func TestAgentMigration002_ApprovalExecutionBackfillsLegacyRows(t *testing.T) {
 		t.Fatal("execution accepts values outside 0/1")
 	}
 }
+
+// TestAgentMigration006_VIPAndHandoffPriority proves existing rows default to
+// non-VIP, normal priority and in-hours, and the value sets are closed.
+func TestAgentMigration006_VIPAndHandoffPriority(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 6 || files[5].Name != "006_vip_priority.sql" {
+		t.Fatalf("want migration 006, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files[:5])
+	if _, err := db.Exec("INSERT INTO contacts (id, created_at) VALUES ('p1', 1)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO conversations (id, channel, account, chat_id, profile_id, principal_id, created_at, last_activity_at) VALUES ('c1', 'fake', 'main', 'chat', 'customer', 'p1', 1, 1)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO handoffs (conversation_id, cause, started_at) VALUES ('c1', 'escalation', 1)"); err != nil {
+		t.Fatal(err)
+	}
+	applyAll(t, db, files[5:])
+	var vip, ooh int
+	var prio string
+	if err := db.QueryRow("SELECT vip FROM contacts WHERE id = 'p1'").Scan(&vip); err != nil || vip != 0 {
+		t.Fatalf("vip default %d %v", vip, err)
+	}
+	if err := db.QueryRow("SELECT priority, out_of_hours FROM handoffs WHERE conversation_id = 'c1'").Scan(&prio, &ooh); err != nil || prio != "normal" || ooh != 0 {
+		t.Fatalf("handoff defaults %q %d %v", prio, ooh, err)
+	}
+	for name, q := range map[string]string{
+		"vip 2":           "UPDATE contacts SET vip = 2",
+		"priority urgent": "UPDATE handoffs SET priority = 'urgent'",
+		"out_of_hours 2":  "UPDATE handoffs SET out_of_hours = 2",
+	} {
+		if _, err := db.Exec(q); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}
