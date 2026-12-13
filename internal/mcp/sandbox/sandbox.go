@@ -22,12 +22,15 @@ var ErrUnavailable = errors.New("bubblewrap is unavailable")
 type Options struct {
 	ReadOnlyFiles []string
 	WritableDirs  []string
-	JSONStatus    *os.File // optional bubblewrap status stream
+	// Network shares the host network namespace and exposes the read-only
+	// DNS and TLS files a client needs. The default (false) has no network.
+	Network    bool
+	JSONStatus *os.File // optional bubblewrap status stream
 }
 
 // Command constructs an isolated process. The caller owns its lifecycle.
 func Command(ctx context.Context, executable string, args []string, options Options) (*exec.Cmd, error) {
-	prefix, err := baseArgs(ctx)
+	prefix, err := baseArgs(ctx, options.Network)
 	if err != nil {
 		return nil, err
 	}
@@ -75,15 +78,58 @@ func Probe(ctx context.Context) error {
 	return probeErr
 }
 
-func baseArgs(ctx context.Context) ([]string, error) {
+func baseArgs(ctx context.Context, network bool) ([]string, error) {
 	if err := Probe(ctx); err != nil {
 		return nil, err
 	}
-	return buildArgs()
+	return buildArgs(network)
 }
 
-// buildArgs lists the isolation flags; it never touches the launcher.
-func buildArgs() ([]string, error) {
+// networkRoots are the places a network file may resolve to when /etc entries
+// are symlinks (resolv.conf is usually one).
+var networkRoots = []string{"/etc", "/run/systemd/resolve", "/run/NetworkManager", "/usr/share/ca-certificates", "/usr/share/ssl", "/usr/lib/ssl"}
+
+// networkFiles are bound read-only, when present, for DNS and TLS.
+var networkFiles = []string{
+	"/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf",
+	"/etc/ssl", "/etc/ca-certificates", "/etc/pki", "/usr/share/ca-certificates",
+}
+
+// networkArgs shares the host network and binds only DNS and TLS files. A
+// symlink is bound through its target only when the target stays in
+// networkRoots; any other symlink is skipped so the helper fails closed.
+func networkArgs() []string {
+	args := []string{"--share-net"}
+	for _, path := range networkFiles {
+		info, err := os.Lstat(path)
+		if err != nil {
+			continue
+		}
+		src := path
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil || !underAny(resolved, networkRoots) {
+				continue
+			}
+			src = resolved
+		}
+		args = append(args, "--ro-bind", src, path)
+	}
+	return args
+}
+
+func underAny(path string, roots []string) bool {
+	for _, root := range roots {
+		if path == root || strings.HasPrefix(path, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// buildArgs lists the isolation flags; it never touches the launcher. network
+// adds --share-net and the DNS/TLS files; everything else is identical.
+func buildArgs(network bool) ([]string, error) {
 	args := []string{
 		"--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
 		"--cap-drop", "ALL",
@@ -110,6 +156,9 @@ func buildArgs() ([]string, error) {
 		} else if path != "/bin" {
 			args = append(args, "--ro-bind", path, path)
 		}
+	}
+	if network {
+		args = append(args, networkArgs()...)
 	}
 	return args, nil
 }

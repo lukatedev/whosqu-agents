@@ -33,6 +33,13 @@ type Server struct {
 	URL    string `yaml:"url"`
 	Bearer string `yaml:"bearer"` // secret reference
 
+	// Network lets a stdio helper reach the network (bwrap --share-net plus
+	// read-only DNS/TLS files). Operator-level only: it lives in runtime.yaml,
+	// which only an unscoped studio token can write. The engine does not filter
+	// helper egress; enable it only for helpers that enforce their own host
+	// allowlist. Default false: no network.
+	Network bool `yaml:"network"`
+
 	// Version, when set, must equal the version the server reports.
 	Version string `yaml:"version"`
 	// Manifest is the approved hash of the tool list (see Inspect). Without it
@@ -109,6 +116,9 @@ func (s Server) Validate(name string) error {
 			}
 		}
 		return nil
+	}
+	if s.Network {
+		return fail("network applies to command servers")
 	}
 	if len(s.Args)+len(s.Env)+len(s.SecretEnv)+len(s.Files) > 0 || s.SHA256 != "" {
 		return fail("args, env, files and sha256 apply to command servers")

@@ -41,6 +41,10 @@ type Options struct {
 	// can link a sender to a record the operator made, without trusting what the
 	// sender typed. nil adds nothing.
 	CallerPhone func(ctx context.Context, id core.Identity) string
+	// NetworkAudit records that a network-enabled stdio server is about to
+	// start. An error stops the start (fail closed). nil is an error for such
+	// a server.
+	NetworkAudit func(ctx context.Context, server string) error
 }
 
 // Manager holds the MCP sessions of one agent.
@@ -82,7 +86,7 @@ func Open(ctx context.Context, o Options) (*Manager, error) {
 			continue
 		}
 		s := &server{tenant: o.Tenant, name: name, cfg: o.Servers[name].clone(), profiles: profiles,
-			secrets: o.Secrets, log: o.Log, phone: o.CallerPhone}
+			secrets: o.Secrets, log: o.Log, phone: o.CallerPhone, netAudit: o.NetworkAudit}
 		m.servers = append(m.servers, s)
 	}
 	found := make([][]core.Tool, len(m.servers))
@@ -127,6 +131,7 @@ type server struct {
 	secrets  ext.TenantSecretResolver
 	log      *slog.Logger
 	phone    func(ctx context.Context, id core.Identity) string
+	netAudit func(ctx context.Context, server string) error
 
 	mu      sync.Mutex
 	conn    *conn
@@ -185,6 +190,14 @@ func (s *server) verified(ctx context.Context) (*conn, []*sdk.Tool, error) {
 	// A kept session may have died with its server: reconnect once.
 	for reused := s.conn != nil; ; reused = false {
 		if s.conn == nil {
+			if s.cfg.Network {
+				if s.netAudit == nil {
+					return fail(errors.New("mcp: network server without an audit sink"))
+				}
+				if err := s.netAudit(ctx, s.name); err != nil {
+					return fail(fmt.Errorf("mcp: audit network start: %w", err))
+				}
+			}
 			c, err := dial(ctx, s.tenant, s.cfg, s.secrets)
 			if err != nil {
 				return fail(err)
@@ -227,6 +240,19 @@ func (s *server) drop() {
 	}
 }
 
+// effect is the operator-declared effect of a tool. A network-enabled server
+// has external reach, so a read declaration is ignored: it stays at least
+// EffectExternal (write_tools, already stricter, is kept).
+func (s *server) effect(name string) core.Effect {
+	switch {
+	case slices.Contains(s.cfg.WriteTools, name):
+		return core.EffectWriteSensitive
+	case slices.Contains(s.cfg.ReadTools, name) && !s.cfg.Network:
+		return core.EffectRead
+	}
+	return core.EffectExternal
+}
+
 var validTool = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
 func (s *server) wrap(t *sdk.Tool) (*tool, error) {
@@ -237,13 +263,7 @@ func (s *server) wrap(t *sdk.Tool) (*tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	effect := core.EffectExternal
-	switch {
-	case slices.Contains(s.cfg.ReadTools, t.Name):
-		effect = core.EffectRead
-	case slices.Contains(s.cfg.WriteTools, t.Name):
-		effect = core.EffectWriteSensitive
-	}
+	effect := s.effect(t.Name)
 	timeout := s.cfg.Timeout
 	if timeout == 0 {
 		timeout = defaultTimeout

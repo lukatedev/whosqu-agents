@@ -10,7 +10,7 @@ import (
 )
 
 func TestBuildArgs_IsolatesNetworkEnvironmentAndHostRoot(t *testing.T) {
-	args, err := buildArgs()
+	args, err := buildArgs(false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,5 +105,96 @@ func TestPinnedCommand_MismatchAndMissingPin(t *testing.T) {
 	defer release()
 	if slices.Contains(cmd.Args, "synthetic-secret") {
 		t.Fatalf("a secret appears in the launcher arguments: %v", cmd.Args)
+	}
+}
+
+func TestMCPSandbox_DefaultHasNoNetwork(t *testing.T) {
+	args, err := buildArgs(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(args, "--share-net") {
+		t.Fatalf("the default sandbox shares the network: %v", args)
+	}
+	for _, p := range networkFiles {
+		for i, a := range args {
+			if a == "--ro-bind" && args[i+2] == p {
+				t.Errorf("default sandbox binds network file %s", p)
+			}
+		}
+	}
+}
+
+func TestMCPSandbox_NetworkOptInSharesNetOnly(t *testing.T) {
+	plain, err := buildArgs(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := buildArgs(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv", "--share-net"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("network sandbox lacks %s: %v", want, args)
+		}
+	}
+	if share, unshare := slices.Index(args, "--share-net"), slices.Index(args, "--unshare-all"); share < unshare {
+		t.Error("--share-net must come after --unshare-all")
+	}
+	// Everything before the network block is identical to the default.
+	if !slices.Equal(args[:len(plain)], plain) {
+		t.Errorf("network opt-in changed the base arguments:\n%v\n%v", plain, args)
+	}
+	extra := args[len(plain):]
+	if extra[0] != "--share-net" {
+		t.Fatalf("unexpected first extra argument: %v", extra)
+	}
+	allowed := map[string]bool{}
+	for _, p := range networkFiles {
+		allowed[p] = true
+	}
+	for i := 1; i < len(extra); i += 3 {
+		if extra[i] != "--ro-bind" || !allowed[extra[i+2]] {
+			t.Errorf("unexpected extra mount: %v", extra[i:min(i+3, len(extra))])
+		}
+		if extra[i+1] == "/" || extra[i+2] == "/" {
+			t.Errorf("host root bound: %v", extra[i:i+3])
+		}
+	}
+	for i, a := range args {
+		if a == "--setenv" && args[i+1] != "PATH" && args[i+1] != "HOME" && args[i+1] != "TMPDIR" {
+			t.Errorf("host variable set: %v", args[i:i+3])
+		}
+	}
+}
+
+func TestMCPSandbox_NetworkSkipsSymlinkLeavingRoots(t *testing.T) {
+	if underAny("/home/x/resolv.conf", networkRoots) || underAny("/etcetera", networkRoots) {
+		t.Fatal("underAny accepts a path outside the roots")
+	}
+	if !underAny("/etc/ssl/certs", networkRoots) || !underAny("/run/systemd/resolve/stub-resolv.conf", networkRoots) {
+		t.Fatal("underAny rejects a legitimate target")
+	}
+}
+
+func TestMCPSandbox_CommandNetworkOption(t *testing.T) {
+	if err := Probe(context.Background()); err != nil {
+		t.Skipf("bubblewrap is not usable here: %v", err)
+	}
+	binary := filepath.Join(t.TempDir(), "tool")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	off, err := Command(t.Context(), binary, nil, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	on, err := Command(t.Context(), binary, nil, Options{Network: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(off.Args, "--share-net") || !slices.Contains(on.Args, "--share-net") {
+		t.Fatalf("network option not honoured: off=%v on=%v", off.Args, on.Args)
 	}
 }

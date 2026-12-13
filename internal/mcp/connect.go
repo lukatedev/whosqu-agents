@@ -167,7 +167,7 @@ func dial(ctx context.Context, tenant core.TenantID, s Server, secrets ext.Tenan
 		for path, pin := range s.Files {
 			pins[path] = pin
 		}
-		cmd, release, err := sandbox.PinnedCommand(s.Command, s.Args, pins, variables)
+		cmd, release, err := sandbox.PinnedCommandNet(s.Command, s.Args, pins, variables, s.Network)
 		if errors.Is(err, sandbox.ErrPinMismatch) {
 			return nil, fmt.Errorf("%w: %w", ErrBlocked, err)
 		}

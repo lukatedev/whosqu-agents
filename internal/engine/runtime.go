@@ -507,6 +507,10 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 			Profiles: profiles,
 			Secrets:  e.opts.Secrets,
 			Log:      rt.log,
+			NetworkAudit: func(ctx context.Context, server string) error {
+				return auditLog.Record(ctx, audit.Event{Identity: core.Identity{Tenant: tid}, Stage: "mcp_server_start",
+					Tool: "mcp:" + server, Decision: core.Allow, Reason: "network=true"})
+			},
 			CallerPhone: func(ctx context.Context, id core.Identity) string {
 				return rt.lookupVerifiedPhone(ctx, id.Principal)
 			},

@@ -26,8 +26,14 @@ var ErrPinMismatch = errors.New("sandbox file pin mismatch")
 // PinnedCommand runs a snapshot of each approved file. It passes explicit
 // variables via a descriptor so secret values do not appear in bwrap's args.
 // Call release after starting or discarding the returned command.
-func PinnedCommand(executable string, args []string, pins, variables map[string]string) (_ *exec.Cmd, release func(), err error) {
-	prefix, err := baseArgs(context.Background())
+func PinnedCommand(executable string, args []string, pins, variables map[string]string) (*exec.Cmd, func(), error) {
+	return PinnedCommandNet(executable, args, pins, variables, false)
+}
+
+// PinnedCommandNet is PinnedCommand with an explicit per-server network
+// opt-in; false keeps the helper without any network.
+func PinnedCommandNet(executable string, args []string, pins, variables map[string]string, network bool) (_ *exec.Cmd, release func(), err error) {
+	prefix, err := baseArgs(context.Background(), network)
 	if err != nil {
 		return nil, nil, err
 	}
