@@ -13,6 +13,7 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/memory"
 	"github.com/lukatedev/whosqu-agents/internal/outbound"
+	"github.com/lukatedev/whosqu-agents/internal/payments"
 	"github.com/lukatedev/whosqu-agents/internal/rag"
 	"github.com/lukatedev/whosqu-agents/internal/scheduler"
 	"github.com/lukatedev/whosqu-agents/internal/skills"
@@ -72,6 +73,8 @@ type Deps struct {
 	Outbound *Outbound
 	// Media enables find_media and send_media; nil leaves them out.
 	Media *Media
+	// Payments enables payment_proof_submit; nil leaves it out. It needs DB.
+	Payments *Payments
 }
 
 // Register adds the built-in tools to the registry of an agent.
@@ -131,6 +134,9 @@ func Tools(d Deps) ([]core.Tool, error) {
 		out = append(out, outboundTools(d)...)
 	}
 	out = append(out, mediaTools(d)...)
+	if d.Payments != nil && d.Payments.Config != nil && d.DB != nil {
+		out = append(out, paymentTools(d)...)
+	}
 	for i, tl := range out {
 		builtin := tl.(tool)
 		builtin.tenant = d.Tenant
@@ -165,6 +171,7 @@ var expected = []error{
 	rag.ErrNotFound, rag.ErrForbidden, rag.ErrInvalid,
 	scheduler.ErrInvalid, scheduler.ErrNotFound, scheduler.ErrRecursive, skills.ErrNotFound, errWeb, errInput,
 	core.ErrQuotaExceeded, core.ErrBudgetExceeded, core.ErrRateLimited, errOutbound, outbound.ErrDenied, outbound.ErrNotFound, outbound.ErrTooLarge, outbound.ErrType, outbound.ErrSender,
+	payments.ErrInvalid,
 }
 
 var errInput = errors.New("invalid input")

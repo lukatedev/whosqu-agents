@@ -29,6 +29,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/engine"
 	"github.com/lukatedev/whosqu-agents/internal/events"
 	"github.com/lukatedev/whosqu-agents/internal/handoff"
+	"github.com/lukatedev/whosqu-agents/internal/payments"
 	"github.com/lukatedev/whosqu-agents/internal/rag"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
 	"github.com/lukatedev/whosqu-agents/internal/store"
@@ -374,6 +375,10 @@ func (s *Server) handle(pattern, roles string, fn func(*http.Request) (any, erro
 		if res == nil {
 			res = map[string]bool{"ok": true}
 		}
+		if sr, ok := res.(statusResult); ok {
+			writeJSON(w, sr.code, sr.body)
+			return
+		}
 		writeJSON(w, http.StatusOK, res)
 	})
 }
@@ -616,7 +621,7 @@ func classifyError(err error) (int, string) {
 		return http.StatusNotFound, "not found"
 	case errors.Is(err, core.ErrPermissionDenied), errors.Is(err, engine.ErrPausedByStudio), errors.Is(err, rag.ErrForbidden):
 		return http.StatusForbidden, err.Error()
-	case errors.Is(err, core.ErrInvalidArgs), errors.Is(err, core.ErrInvalidIdentity), errors.Is(err, config.ErrInvalidID), errors.Is(err, rag.ErrInvalid), errors.Is(err, brainclient.ErrBadRequest):
+	case errors.Is(err, core.ErrInvalidArgs), errors.Is(err, core.ErrInvalidIdentity), errors.Is(err, config.ErrInvalidID), errors.Is(err, rag.ErrInvalid), errors.Is(err, brainclient.ErrBadRequest), errors.Is(err, payments.ErrInvalid):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, core.ErrConflict), errors.Is(err, engine.ErrLifecycleBusy), errors.Is(err, store.ErrTenantBusy):
 		return http.StatusConflict, err.Error()
@@ -699,6 +704,9 @@ func (s *Server) registerRoutes() {
 	// Approvals
 	s.handle("GET /v1/agents/{agent}/approvals", "studio,client", s.handleListApprovals)
 	s.handle("POST /v1/agents/{agent}/approvals/{approval}", "studio-unscoped", s.handleDecideApproval)
+
+	// Payment reconciliation: the engine never confirms a payment; only a person does.
+	s.registerPaymentRoutes()
 
 	// Knowledge base (AI-assisted upload keeps failed-eval docs as draft)
 	s.handle("GET /v1/agents/{agent}/kb", "studio", s.handleListKB)

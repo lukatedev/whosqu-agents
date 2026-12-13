@@ -37,6 +37,7 @@ type agentFile struct {
 	Plan     string                 `yaml:"plan"`
 	Lead     bool                   `yaml:"lead"`
 	Profiles map[string]profileFile `yaml:"profiles"`
+	Payments *paymentsFile          `yaml:"payments"`
 }
 
 type profileFile struct {
@@ -56,6 +57,8 @@ type profileFile struct {
 type Agent struct {
 	Tenant   core.Tenant
 	Profiles []core.Profile // sorted by id
+	// Payments is nil when agent.yaml has no payments block.
+	Payments *Payments
 }
 
 // LoadAgent reads and validates agents/<tenant>/agent.yaml through the tenant root.
@@ -106,6 +109,11 @@ func ParseAgent(id core.TenantID, data []byte) (Agent, error) {
 		a.Profiles = append(a.Profiles, p)
 	}
 	sort.Slice(a.Profiles, func(i, j int) bool { return a.Profiles[i].ID < a.Profiles[j].ID })
+	pay, err := buildPayments(f.Payments)
+	if err != nil {
+		return Agent{}, fmt.Errorf("agent.yaml: payments: %w", err)
+	}
+	a.Payments = pay
 	return a, nil
 }
 

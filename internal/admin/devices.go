@@ -43,6 +43,8 @@ var readRoutes = map[string]bool{
 	"GET /v1/agents/{agent}/usage":                                 true,
 	"GET /v1/agents/{agent}/report":                                true,
 	"GET /v1/agents/{agent}/approvals":                             true,
+	"GET /v1/agents/{agent}/payments":                              true,
+	"GET /v1/agents/{agent}/payments/{payment}":                    true,
 	"GET /v1/agents/{agent}/conversations":                         true,
 	"GET /v1/agents/{agent}/conversations/{conversation}/messages": true,
 	"GET /v1/devices":                                              true,
@@ -58,6 +60,8 @@ func requiredScope(pattern string) string {
 	case strings.HasPrefix(path, "/v1/devices/{id}/push"):
 		return devices.ScopePush
 	case method == http.MethodPost && strings.Contains(path, "/approvals/{approval}"):
+		return devices.ScopeApprovals
+	case method == http.MethodPost && strings.HasSuffix(path, "/payments/{payment}/decision"):
 		return devices.ScopeApprovals
 	case strings.Contains(path, "/handoffs"):
 		return devices.ScopeHandoff

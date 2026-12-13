@@ -287,6 +287,44 @@ func TestAgentMigration004_InboundDedup(t *testing.T) {
 	}
 }
 
+// TestAgentMigration005_Payments proves a review can only leave 'pending' with a
+// decision time, the status and priority sets are closed, and a confirmation
+// email is stored once.
+func TestAgentMigration005_Payments(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 5 || files[4].Name != "005_payments.sql" {
+		t.Fatalf("want migration 005, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files)
+	ins := `INSERT INTO payment_reviews (id, conversation_id, profile_id, principal_id, method, amount_minor, currency, paid_at, proof_ref, status, priority, decided_at, created_at)
+		VALUES (?, 'c', 'customer', 'p', 'nequi', ?, 'COP', 1, 'ref', ?, ?, ?, 1)`
+	if _, err := db.Exec(ins, "r1", 100, "pending", "normal", nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string][]any{
+		"zero amount":       {"r2", 0, "pending", "normal", nil},
+		"unknown status":    {"r3", 1, "approved", "normal", 1},
+		"unknown priority":  {"r4", 1, "pending", "urgent", nil},
+		"decided w/o time":  {"r5", 1, "confirmed", "normal", nil},
+		"pending with time": {"r6", 1, "pending", "normal", 1},
+	} {
+		if _, err := db.Exec(ins, args...); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+	conf := `INSERT INTO payment_confirmations (id, sender, trusted, received_at, amount_minor, currency, reference, raw_subject_hash, created_at) VALUES (?, 'bank@example.test', 1, 5, 100, 'COP', 'X1', 'h', 1)`
+	if _, err := db.Exec(conf, "k1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(conf, "k2"); err == nil {
+		t.Fatal("the same confirmation email was stored twice")
+	}
+}
+
 // TestAgentMigration002_ApprovalExecutionBackfillsLegacyRows proves the
 // execution column defaults to 0 and legacy execution tool names are flagged
 // only by the one-time backfill.

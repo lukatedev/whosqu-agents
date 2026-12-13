@@ -17,7 +17,7 @@ Send `Authorization: Bearer <credential>`. The scheme is case-insensitive and su
 
 ### Status and body conventions
 
-Success is HTTP 200. JSON handlers emit `Content-Type: application/json; charset=utf-8` and `X-Content-Type-Options: nosniff`. The API error envelope is:
+Success is HTTP 200, except payment confirmation ingest, which answers 202. JSON handlers emit `Content-Type: application/json; charset=utf-8` and `X-Content-Type-Options: nosniff`. The API error envelope is:
 
 ```json
 {"error":"not found"}
@@ -26,6 +26,7 @@ Success is HTTP 200. JSON handlers emit `Content-Type: application/json; charset
 | Status | Meaning |
 | --- | --- |
 | 200 | Success, including saved changes with optional `reload_error` when the live reload fails |
+| 202 | Accepted: payment confirmation ingest only |
 | 400 | Malformed JSON, validation failure or operation-specific bad input |
 | 401 | Missing, invalid, expired, disallowed or revoked credential, or generic device bootstrap rejection |
 | 403 | Host, role, capability, plan or operation denied |
@@ -390,6 +391,27 @@ GET returns pending rows. Clients receive secret-redacted args and summary; reda
 {"approvals":[{"id":"approval-demo","state":"pending","profile":"customer","channel":"","account":"","chat_id":"","principal":"contact-demo","tool":"sample","args":{},"args_hash":"sample","summary":"","execution":false,"expires_at":"2030-01-01T00:05:00Z"}]}
 ```
 
+## Payments
+
+The engine never confirms a payment. The agent's `payment_proof_submit` tool creates a `pending` review; only a person moves it to `confirmed` or `rejected`. A confirmation email from an exactly matching trusted sender raises a matching pending review to `priority: "high"` and nothing else. See docs/payments.md.
+
+| Method | Path | Roles | Device scope |
+| --- | --- | --- | --- |
+| GET | /v1/agents/{agent}/payments | studio,client | read |
+| GET | /v1/agents/{agent}/payments/{payment} | studio,client | read |
+| POST | /v1/agents/{agent}/payments/{payment}/decision | studio-unscoped | approvals |
+| POST | /v1/agents/{agent}/payments/confirmations | studio-unscoped | write |
+
+GET list returns `{"payments":[...]}`, high priority first, then newest first, at most 200. Optional query `status` (`pending`, `confirmed`, `rejected`) and `priority` (`normal`, `high`); any other value gives 400. An agent without a payments block returns an empty list. GET one returns the row, or 404 for an unknown id (including an id of another agent). Row fields: `id`, `status`, `priority`, `method`, `amount` (decimal string), `amount_minor` (integer, hundredths), `currency`, `reference`, `paid_at` (RFC 3339), `profile`, `principal`, `conversation_id`, `proof_ref`, `proof_name`, `proof_mime`, `confirmation_matched` (boolean), `created_at` (RFC 3339), and, once decided, `decided_at` (RFC 3339), `decided_by` (token or device id) and `note`. `reference`, `proof_name` and `note` are untrusted text. Additive note: for a client token or client device the row carries only `id`, `status`, `priority`, `method`, `amount`, `currency`, `reference`, `paid_at`, `created_at` and `decided_at`; the other fields are studio only.
+
+POST decision takes `{"decision":"confirmed"|"rejected","note":"optional, at most 500 bytes"}` and returns the decided row. Only an unscoped studio credential may decide (403 otherwise, clients are read-only). Any other decision value or unknown field gives 400, an unknown review gives 404, and a review that is no longer pending gives 409.
+
+POST confirmations takes `{"sender","received_at","amount","currency","reference","subject"}`: `sender` a plain address, `received_at` RFC 3339, `amount` a plain decimal (number or string, no separators or symbols), `currency` an ISO 4217 code, `reference` optional, `subject` optional and stored only as a hash. Every well-formed request answers 202 `{"accepted":true}` whether the sender is trusted, whether it matched a review, and whether it was a repeat; malformed input gives 400. An agent without a payments block gives 400.
+
+```json
+{"payments":[{"id":"pay_demo","status":"pending","priority":"high","method":"nequi","amount":"125000.00","amount_minor":12500000,"currency":"COP","reference":"TX-9981","paid_at":"2030-01-01T00:00:00Z","profile":"customer","principal":"contact-demo","conversation_id":"conv-demo","proof_ref":"media-demo","proof_name":"proof.png","proof_mime":"image/png","confirmation_matched":true,"created_at":"2030-01-01T12:00:00Z"}]}
+```
+
 ## Knowledge base
 
 | Method | Path | Roles | Device scope |
@@ -572,6 +594,8 @@ data: {"id":"demo-42","kind":"agent.status","agent":"shop","reason":"paused","at
 | agent.status | studio, lead, client | agent, reason paused or resumed on effective pause change |
 | channel.degraded | studio, lead, client | agent, channel, account, reason. Bridge codes are undecryptable_burst, hosted_lid_session, logged_out, recovered or unknown. |
 | budget.warning | studio, lead, BYOK client | agent, reason threshold_ followed by integer percent, ref with YYYY-MM-DD budget day (omitted for lead) |
+| payment.review | studio, client | agent, profile, conversation, reason submitted (a proof was queued) or confirmed or rejected (a person decided), ref with review ID |
+| payment.priority | studio, client | agent, profile, conversation, reason matched, ref with review ID of the review a trusted bank confirmation raised |
 | handoff.started | studio, client | agent, profile, conversation, reason admin, request, escalation or echo. Channel/account appear when supplied by the engine. |
 | handoff.message | studio, client | agent, profile (admin), conversation |
 | handoff.released | studio, client | agent, profile (admin), conversation, reason admin |
@@ -600,7 +624,7 @@ Use events to invalidate local state. Refetch the authoritative HTTP views on ga
 
 ## Push delivery and webhook authentication
 
-Push covers `approval.pending`, `handoff.started`, `handoff.message`, `channel.degraded` and `budget.warning`. Delivery targets active devices of the event tenant and unscoped studio devices. The target needs `push` and the same role/billing kind visibility as SSE. Sending is best effort and coalesces per device, kind and tenant for ten seconds. A 2xx is success. A 404 or 410 removes the registration. Network errors, 429 and 5xx can be retried up to three times with jitter and a receiver Retry-After capped at 30 seconds. HTTPS delivery checks resolved addresses and does not follow redirects.
+Push covers `approval.pending`, `handoff.started`, `handoff.message`, `channel.degraded`, `budget.warning`, `payment.review` and `payment.priority`. Delivery targets active devices of the event tenant and unscoped studio devices. The target needs `push` and the same role/billing kind visibility as SSE. Sending is best effort and coalesces per device, kind and tenant for ten seconds. A 2xx is success. A 404 or 410 removes the registration. Network errors, 429 and 5xx can be retried up to three times with jitter and a receiver Retry-After capped at 30 seconds. HTTPS delivery checks resolved addresses and does not follow redirects.
 
 UnifiedPush and webhook POST `application/json` with exactly these four always-present fields. `id` is an opaque push ID generated separately from SSE IDs. `at` is an RFC 3339 UTC time string (can include fractions).
 
@@ -608,6 +632,6 @@ UnifiedPush and webhook POST `application/json` with exactly these four always-p
 {"id":"push-demo","kind":"approval.pending","agent":"shop","at":"2030-01-01T00:00:00Z"}
 ```
 
-Ntfy POSTs plain UTF-8 text `Open Whosqu to view an update.` with `Title: Whosqu` and `Priority: 4` for approval pending or channel degraded, `2` for budget warning, and `3` otherwise.
+Ntfy POSTs plain UTF-8 text `Open Whosqu to view an update.` with `Title: Whosqu` and `Priority: 5` for payment priority, `4` for approval pending, channel degraded or payment review, `2` for budget warning, and `3` otherwise.
 
 Webhook adds `X-Whosqu-Signature: t=<seconds>,v1=<hex MAC>`. Hex-decode the returned registration secret to obtain the 32-byte HMAC key. Extract `t` as canonical base-10 signed integer Unix **seconds**, and require exactly 64 hex characters after `,v1=`. Compare the decoded MAC in constant time with HMAC-SHA256 over the exact bytes `ASCII(t) + "." + raw HTTP body`. Verify the original body bytes before parsing or reserializing JSON. The reference verifier requires a nonempty key and a nonnegative tolerance and rejects timestamps skewed past or future by more than that tolerance in whole seconds. The receiver chooses the tolerance. This check does not record replay state.

@@ -67,8 +67,10 @@ func (u UnifiedPush) Notify(ctx context.Context, target Target, event Event) err
 func (n Ntfy) Notify(ctx context.Context, target Target, event Event) error {
 	priority := "3"
 	switch event.Kind {
-	case "approval.pending", "channel.degraded":
+	case "approval.pending", "channel.degraded", "payment.review":
 		priority = "4"
+	case "payment.priority":
+		priority = "5"
 	case "budget.warning":
 		priority = "2"
 	}

@@ -43,6 +43,7 @@ type cfgPage struct {
 	Devices                        *devicesView
 	Keys                           *keysView
 	Approvals                      *approvalsView
+	Payments                       *paymentsView
 	Confirm                        *confirmView
 }
 
@@ -148,7 +149,7 @@ func splitTS(s string) template.HTML {
 var cfgFuncs = template.FuncMap{"fmtTS": fmtTS, "join": strings.Join, "splitTS": splitTS}
 
 var cfgTmpl = template.Must(template.New("cfg").Funcs(templateFuncs).Funcs(cfgFuncs).Parse(sharedPartials + cfgBase +
-	policyTemplates + whatsAppTemplates + devicesTemplates + keysTemplates + approvalsTemplates))
+	policyTemplates + whatsAppTemplates + devicesTemplates + keysTemplates + approvalsTemplates + paymentsTemplates))
 
 const cfgBase = `
 {{define "confirm"}}{{with .Confirm}}
@@ -200,6 +201,7 @@ const cfgBase = `
       {{else if .Devices}}{{template "cfg-devices" .}}
       {{else if .Keys}}{{template "cfg-keys" .}}
       {{else if .Approvals}}{{template "cfg-approvals" .}}
+      {{else if .Payments}}{{template "cfg-payments" .}}
       {{else if .Confirm}}{{template "confirm" .}}
       {{end}}
     </div>

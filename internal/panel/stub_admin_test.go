@@ -173,6 +173,17 @@ func (a *stubAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stubJSON(w, 200, map[string]bool{"ok": true})
+	case path == "/v1/agents/shop/payments" && r.Method == http.MethodGet:
+		stubJSON(w, 200, map[string]any{"payments": []map[string]any{
+			{"id": "pay_1", "status": "pending", "priority": "high", "method": "nequi", "amount": "125000.00", "currency": "COP", "reference": a.pick("<b>TX</b>", "TX-9981"), "paid_at": "2026-12-10T00:00:00Z", "profile": "sales", "proof_name": "proof.png", "proof_mime": "image/png", "confirmation_matched": true, "created_at": "2026-12-10T12:00:00Z"},
+			{"id": "pay_2", "status": "pending", "priority": "normal", "method": "nequi", "amount": "50000.00", "currency": "COP", "reference": "", "paid_at": "2026-12-10T00:00:00Z", "profile": "sales", "proof_name": "", "proof_mime": "application/pdf", "confirmation_matched": false, "created_at": "2026-12-10T13:00:00Z"},
+		}})
+	case strings.HasPrefix(path, "/v1/agents/shop/payments/") && strings.HasSuffix(path, "/decision") && r.Method == http.MethodPost:
+		if !unscoped {
+			stubErr(w, 403, "only an unscoped studio token may decide payments")
+			return
+		}
+		stubJSON(w, 200, map[string]bool{"ok": true})
 	case path == "/v1/devices" && r.Method == http.MethodGet:
 		a.devicesAPI(w, p)
 	case path == "/v1/devices/codes" && r.Method == http.MethodPost:

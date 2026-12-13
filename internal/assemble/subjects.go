@@ -16,6 +16,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/internal/media"
 	"github.com/lukatedev/whosqu-agents/internal/memory"
+	"github.com/lukatedev/whosqu-agents/internal/payments"
 	"github.com/lukatedev/whosqu-agents/internal/router"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
@@ -220,6 +221,7 @@ func (r *SubjectRegistry) handlers(tenant core.TenantID) []ext.SubjectHandler {
 	out = append(out, extra...)
 	out = append(out,
 		&coreTablesHandler{engineDB: r.engineDB},
+		&paymentsSubjectHandler{},
 		&memorySubjectHandler{},
 		&conversationsSubjectHandler{},
 		&filesSubjectHandler{home: r.home, outDirs: r.outDirs, mergedKey: r.mergedKey},
@@ -360,6 +362,46 @@ func (h *coreTablesHandler) Merge(ctx context.Context, tenant core.TenantID, db 
 	}
 	_, err := db.ExecContext(ctx, `UPDATE memory_proposals SET decided_by = ? WHERE decided_by = ?`, string(to), string(from))
 	return err
+}
+
+// paymentsSubjectHandler exports and erases the payment reviews of the subject
+// (and the bank confirmations matched to them). Erasure is recorded in the
+// privacy ledger by SubjectRegistry.Erase like every other table.
+type paymentsSubjectHandler struct{}
+
+func (paymentsSubjectHandler) Name() string { return "payments" }
+
+func (paymentsSubjectHandler) Export(ctx context.Context, _ core.TenantID, db *sql.DB, p core.PrincipalID) (any, error) {
+	rows, err := payments.SubjectRows(ctx, db, p)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil // no section: agents without payments export what they always did
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		m := map[string]any{
+			"id": r.ID, "conversation_id": r.Conversation, "profile_id": r.Profile, "method": r.Method,
+			"amount": payments.FormatAmount(r.AmountMinor), "currency": r.Currency, "reference": r.Reference,
+			"paid_at": r.PaidAt.UnixMilli(), "proof_ref": r.ProofRef, "proof_name": r.ProofName, "proof_mime": r.ProofMIME,
+			"status": r.Status, "priority": r.Priority, "created_at": r.CreatedAt.UnixMilli(),
+			"decided_by": r.DecidedBy, "note": r.Note,
+		}
+		if r.DecidedAt != nil {
+			m["decided_at"] = r.DecidedAt.UnixMilli()
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func (paymentsSubjectHandler) Erase(ctx context.Context, _ core.TenantID, db *sql.DB, p core.PrincipalID) error {
+	return payments.EraseSubject(ctx, db, p)
+}
+
+func (paymentsSubjectHandler) Merge(ctx context.Context, _ core.TenantID, db *sql.DB, from, to core.PrincipalID) error {
+	return payments.MergeSubject(ctx, db, from, to)
 }
 
 // memorySubjectHandler exports and erases semantic & episodic memories via memory.DB.

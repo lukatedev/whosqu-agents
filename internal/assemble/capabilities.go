@@ -47,6 +47,7 @@ var CompiledToolNames = []string{
 	"memory_save",
 	"memory_search",
 	"memory_undo",
+	"payment_proof_submit",
 	"schedule_task",
 	"send_file",
 	"send_media",

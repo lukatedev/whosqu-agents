@@ -103,6 +103,7 @@ var newPOSTs = []struct {
 	{"/panel/agents/shop/keys", url.Values{"action": {"save"}, "provider": {"gemini"}, "key": {"k"}}},
 	{"/panel/agents/shop/keys/gemini/remove", url.Values{"confirm": {"yes"}}},
 	{"/panel/agents/shop/approvals", url.Values{"action": {"approve"}, "id": {"ap_1"}}},
+	{"/panel/agents/shop/payments", url.Values{"decision": {"confirmed"}, "id": {"pay_1"}}},
 }
 
 func TestScreens_RefuseMissingCSRFAndCrossOriginOnEveryPOST(t *testing.T) {
@@ -464,6 +465,31 @@ func TestApprovals_ExecutionToolsHaveNoButtons(t *testing.T) {
 	w = h.post("demo-studio", "/panel/agents/shop/approvals", url.Values{"action": {"deny"}, "id": {"ap_1"}})
 	if w.Code != http.StatusSeeOther || !strings.Contains(h.stub.body("POST /v1/agents/shop/approvals/ap_1"), `"approve":false`) {
 		t.Fatalf("deny: %d", w.Code)
+	}
+}
+
+func TestPayments_ListShowsPriorityAndOnlyUnscopedStudioDecides(t *testing.T) {
+	h := newHarness(t, false)
+	body := h.get("demo-studio", "/panel/agents/shop/payments").Body.String()
+	mustContain(t, "queue", body, "125000.00 COP", "High: bank email matched", "Normal", "TX-9981", `name="decision" value="confirmed"`, `name="decision" value="rejected"`)
+	if n := strings.Count(body, `name="decision" value="confirmed"`); n != 2 {
+		t.Fatalf("one decision form per row: %d", n)
+	}
+	if w := h.get("demo-client-hosted", "/panel/agents/shop/payments"); w.Code != http.StatusOK ||
+		strings.Contains(w.Body.String(), `value="confirmed"`) || !strings.Contains(w.Body.String(), "Read-only") {
+		t.Fatalf("client view: %d", w.Code)
+	}
+	w := h.post("demo-studio", "/panel/agents/shop/payments", url.Values{"decision": {"confirmed"}, "id": {"pay_1"}, "note": {"seen"}})
+	if w.Code != http.StatusSeeOther || !strings.Contains(h.stub.body("POST /v1/agents/shop/payments/pay_1/decision"), `"decision":"confirmed"`) {
+		t.Fatalf("confirm: %d", w.Code)
+	}
+	for _, bad := range []url.Values{{"decision": {"approved"}, "id": {"pay_1"}}, {"decision": {"confirmed"}, "id": {"../x"}}} {
+		if w := h.post("demo-studio", "/panel/agents/shop/payments", bad); w.Code != http.StatusBadRequest {
+			t.Fatalf("%v: %d, want 400", bad, w.Code)
+		}
+	}
+	if w := h.post("demo-client-hosted", "/panel/agents/shop/payments", url.Values{"decision": {"confirmed"}, "id": {"pay_1"}}); w.Code != http.StatusForbidden {
+		t.Fatalf("client decision: %d, want 403", w.Code)
 	}
 }
 

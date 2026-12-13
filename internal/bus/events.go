@@ -29,6 +29,12 @@ const (
 	AgentStatus      = "agent.status"
 	BudgetWarning    = "budget.warning"
 	PolicyDenied     = "policy.denied"
+
+	// PaymentReview is published when a payment proof is queued for human
+	// review; PaymentPriority when a trusted bank confirmation raised a pending
+	// review to high priority. Ref is the review id. Neither carries content.
+	PaymentReview   = "payment.review"
+	PaymentPriority = "payment.priority"
 )
 
 // Event is an in-process notification. It is not durable and carries no content:

@@ -462,6 +462,15 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 			Send: rt.send,
 		},
 	}
+	if tCfg.Payments != nil {
+		deps.Payments = &builtin.Payments{
+			Config: tCfg.Payments,
+			Publish: func(_ context.Context, id core.Identity, kind, ref string) {
+				id.Tenant = tid
+				e.events.Publish(bus.Event{Kind: kind, Identity: id, Conversation: string(id.Conversation), Reason: "submitted", Ref: ref})
+			},
+		}
+	}
 	if err := assemble.RegisterBuiltinTools(reg, deps, rtCfg.DisableSearchFallback()); err != nil {
 		return nil, fmt.Errorf("engine: tools %s: %w", tid, err)
 	}
