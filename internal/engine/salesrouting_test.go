@@ -242,3 +242,54 @@ func TestUrgent_EscalationGetsHighPriorityHandoff(t *testing.T) {
 		t.Fatalf("handoff.started = %+v", started)
 	}
 }
+
+func TestBusinessHours_ClosedNoticeAsksNeedNameContactAndGivesHours(t *testing.T) {
+	env := salesRuntime(t)
+	env.writeHours(t)
+	got := env.rt.closedNotice(time.Now())
+	for _, want := range []string{"out of hours", "Business hours:", "09:00-18:00", "what they need", "name", "contact", "escalate_human"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("closed notice lacks %q: %q", want, got)
+		}
+	}
+}
+
+func TestBusinessHours_HoursSummaryGroupsDays(t *testing.T) {
+	day := config.DayHours{Open: "08:00", Close: "19:00"}
+	w := config.WeekHours{Monday: day, Tuesday: day, Wednesday: day, Thursday: day, Friday: day, Saturday: day}
+	if got := hoursSummary(w); got != "Monday-Saturday 08:00-19:00" {
+		t.Fatalf("summary = %q", got)
+	}
+}
+
+func TestBusinessHours_ClosedBackstopCreatesOneOutOfHoursHandoff(t *testing.T) {
+	env := salesRuntime(t)
+	env.writeHours(t)
+	env.inbound(t, "p-1", "hola, quiero una pizza grande")
+	if _, _, found := env.handoffRow(t); found {
+		t.Fatal("the first closed message must only be answered, not handed off")
+	}
+	env.inbound(t, "p-2", "soy Ana, mi cel es 3001234567")
+	prio, ooh, found := env.handoffRow(t)
+	if !found || !ooh || prio != "normal" {
+		t.Fatalf("handoff: found=%v out_of_hours=%v priority=%q", found, ooh, prio)
+	}
+	env.inbound(t, "p-3", "gracias")
+	started := env.log.of(bus.HandoffStarted)
+	if len(started) != 1 || !strings.Contains(started[0].Reason, "out_of_hours") {
+		t.Fatalf("handoff.started = %+v", started)
+	}
+	var n int
+	if err := env.rt.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM handoffs").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("handoff rows = %d err=%v", n, err)
+	}
+}
+
+func TestBusinessHours_OpenNoBackstopHandoff(t *testing.T) {
+	env := salesRuntime(t)
+	env.inbound(t, "p-1", "hola")
+	env.inbound(t, "p-2", "una pizza")
+	if _, _, found := env.handoffRow(t); found {
+		t.Fatal("an open business must not create a handoff")
+	}
+}

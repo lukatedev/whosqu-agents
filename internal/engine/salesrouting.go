@@ -3,9 +3,11 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/bus"
@@ -66,9 +68,101 @@ func (rt *runtime) closedNotice(now time.Time) string {
 	if !closed {
 		return ""
 	}
-	return fmt.Sprintf("The business is closed right now. It reopens on %s (agent time zone). Keep answering normally, "+
-		"but if the customer needs a person, say that the team will follow up when the business reopens; "+
-		"do not promise an immediate human reply.", reopen.In(rt.loc).Format("Monday 2006-01-02 15:04 MST"))
+	hours := ""
+	if b, err := rt.e.opts.Home.Business(rt.tenant); err == nil {
+		if s := hoursSummary(b.Hours); s != "" {
+			hours = " Business hours: " + s + " (agent time zone)."
+		}
+	}
+	return fmt.Sprintf("The business is closed right now (out of hours). It reopens on %s (agent time zone).%s "+
+		"In your first reply to the customer, say clearly that the business is out of hours, give the opening hours and "+
+		"ask what they need. Also ask for their name and how to contact them (phone or the best channel and time). "+
+		"Keep answering what you can normally. Once you have the need, name and contact, call escalate_human with a reason "+
+		"that includes the need, the name and the contact, so the team sees it when the business reopens. "+
+		"Do not promise an immediate human reply: say the team will follow up when the business reopens.",
+		reopen.In(rt.loc).Format("Monday 2006-01-02 15:04 MST"), hours)
+}
+
+// hoursSummary renders the weekly hours as "Monday-Saturday 08:00-19:00",
+// grouping consecutive days with the same range. Closed days are omitted.
+func hoursSummary(w config.WeekHours) string {
+	names := []string{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"}
+	days := []config.DayHours{w.Monday, w.Tuesday, w.Wednesday, w.Thursday, w.Friday, w.Saturday, w.Sunday}
+	var parts []string
+	for i := 0; i < len(days); {
+		if days[i].Open == "" || days[i].Close == "" {
+			i++
+			continue
+		}
+		j := i
+		for j+1 < len(days) && days[j+1] == days[i] {
+			j++
+		}
+		label := names[i]
+		if j > i {
+			label += "-" + names[j]
+		}
+		parts = append(parts, fmt.Sprintf("%s %s-%s", label, days[i].Open, days[i].Close))
+		i = j + 1
+	}
+	return strings.Join(parts, ", ")
+}
+
+// ensureOutOfHoursHandoff guarantees an out_of_hours handoff once the customer
+// has answered the out-of-hours questions, even when the model did not call
+// escalate_human. The first customer message is only answered (the agent asks
+// the need, name and contact); the handoff, which pauses the bot, is created
+// from the second customer message on, carrying what the customer wrote.
+// An active handoff means it already exists: no duplicates per message.
+func (rt *runtime) ensureOutOfHoursHandoff(ctx context.Context, id core.Identity, msg core.InboundMessage) {
+	if id.EffectiveTrust() >= core.TrustStaff || id.Conversation == "" || msg.GroupID != "" {
+		return
+	}
+	if closed, _ := rt.businessClosed(rt.now()); !closed {
+		return
+	}
+	if active, err := rt.handoff.Active(ctx, id.Conversation); err != nil || active {
+		return
+	}
+	texts := rt.customerTexts(ctx, id.Conversation)
+	if len(texts) < 2 {
+		return
+	}
+	if len(texts) > 5 {
+		texts = texts[len(texts)-5:]
+	}
+	summary := strings.Join(texts, " | ")
+	if r := []rune(summary); len(r) > 600 {
+		summary = string(r[:600]) + "..."
+	}
+	if err := (&runtimeEscalator{rt: rt}).Escalate(ctx, id, "fuera de horario: el cliente espera seguimiento", summary); err != nil {
+		rt.log.Warn("out-of-hours handoff failed", "conversation", id.Conversation, "error", rt.e.redact(err))
+	}
+}
+
+// customerTexts returns the text of the customer messages of a conversation, oldest first.
+func (rt *runtime) customerTexts(ctx context.Context, conv core.ConversationID) []string {
+	rows, err := rt.db.QueryContext(ctx, `SELECT parts_json FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY seq`, string(conv))
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var raw string
+		var parts []core.Part
+		if rows.Scan(&raw) != nil || json.Unmarshal([]byte(raw), &parts) != nil {
+			continue
+		}
+		var b strings.Builder
+		for _, p := range parts {
+			b.WriteString(p.Text)
+		}
+		if t := strings.TrimSpace(b.String()); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // contactIsVIP reports the VIP flag of a contact; errors read as not VIP.

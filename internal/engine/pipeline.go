@@ -559,6 +559,7 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 	replyText := extractAssistantText(res.Reply)
 	if strings.TrimSpace(replyText) != "" {
 		rt.ensureClaimedEscalation(ctx, id, msg, replyText)
+		rt.ensureOutOfHoursHandoff(ctx, id, msg)
 		// Run Reply hooks FAIL-CLOSED: if any Reply hook returns an error,
 		// fail the turn and NEVER send the unverified reply!
 		for _, rh := range rt.e.opts.ReplyHooks {
