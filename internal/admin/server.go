@@ -29,6 +29,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/engine"
 	"github.com/lukatedev/whosqu-agents/internal/events"
 	"github.com/lukatedev/whosqu-agents/internal/handoff"
+	"github.com/lukatedev/whosqu-agents/internal/orders"
 	"github.com/lukatedev/whosqu-agents/internal/payments"
 	"github.com/lukatedev/whosqu-agents/internal/rag"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
@@ -621,7 +622,7 @@ func classifyError(err error) (int, string) {
 		return http.StatusNotFound, "not found"
 	case errors.Is(err, core.ErrPermissionDenied), errors.Is(err, engine.ErrPausedByStudio), errors.Is(err, rag.ErrForbidden):
 		return http.StatusForbidden, err.Error()
-	case errors.Is(err, core.ErrInvalidArgs), errors.Is(err, core.ErrInvalidIdentity), errors.Is(err, config.ErrInvalidID), errors.Is(err, rag.ErrInvalid), errors.Is(err, brainclient.ErrBadRequest), errors.Is(err, payments.ErrInvalid):
+	case errors.Is(err, core.ErrInvalidArgs), errors.Is(err, core.ErrInvalidIdentity), errors.Is(err, config.ErrInvalidID), errors.Is(err, rag.ErrInvalid), errors.Is(err, brainclient.ErrBadRequest), errors.Is(err, payments.ErrInvalid), errors.Is(err, orders.ErrInvalid):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, core.ErrConflict), errors.Is(err, engine.ErrLifecycleBusy), errors.Is(err, store.ErrTenantBusy):
 		return http.StatusConflict, err.Error()
@@ -707,6 +708,7 @@ func (s *Server) registerRoutes() {
 
 	// Payment reconciliation: the engine never confirms a payment; only a person does.
 	s.registerPaymentRoutes()
+	s.registerOrderRoutes()
 
 	// Knowledge base (AI-assisted upload keeps failed-eval docs as draft)
 	s.handle("GET /v1/agents/{agent}/kb", "studio", s.handleListKB)

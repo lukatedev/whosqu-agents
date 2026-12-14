@@ -412,6 +412,25 @@ POST confirmations takes `{"sender","received_at","amount","currency","reference
 {"payments":[{"id":"pay_demo","status":"pending","priority":"high","method":"nequi","amount":"125000.00","amount_minor":12500000,"currency":"COP","reference":"TX-9981","paid_at":"2030-01-01T00:00:00Z","profile":"customer","principal":"contact-demo","conversation_id":"conv-demo","proof_ref":"media-demo","proof_name":"proof.png","proof_mime":"image/png","confirmation_matched":true,"created_at":"2030-01-01T12:00:00Z"}]}
 ```
 
+## Orders and appointments
+
+Additive in v0.0.2. A customer builds a draft order with the agent's `order_draft_create` tool; unit prices come from the agent's catalog files, never from the model. Appointments are requested with `appointment_request` (inside business hours, no overlap with a requested or confirmed one). People move both along fixed state machines through the PUT routes below.
+
+| Method | Path | Roles | Device scope |
+| --- | --- | --- | --- |
+| GET | /v1/agents/{agent}/orders | studio,client | read |
+| GET | /v1/agents/{agent}/appointments | studio,client | read |
+| PUT | /v1/agents/{agent}/orders/{order}/status | studio,client | write |
+| PUT | /v1/agents/{agent}/appointments/{appointment}/status | studio,client | write |
+
+GET orders returns `{"orders":[...]}`, newest first, at most 200; optional query `status` (`draft`, `confirmed`, `paid`, `shipped`, `delivered`, `cancelled`), any other value gives 400. Row fields: `id`, `status`, `items` (array of `sku`, `variant`, `name`, `qty`, `unit_price` in minor units, hundredths), `total` (decimal string), `total_minor`, `currency`, `notes` (untrusted customer text), `created_at`, `updated_at` (RFC 3339) and, for studio only, `conversation_id` and `contact_id`. GET appointments returns `{"appointments":[...]}` by start time, at most 200; optional `status` (`requested`, `confirmed`, `cancelled`, `done`). Row fields: `id`, `status`, `service`, `starts_at`, `ends_at`, `notes`, `created_at`, `updated_at` and, for studio only, `conversation_id` and `contact_id`.
+
+PUT status takes `{"status":"..."}` and returns the updated row. A client token may only set `cancelled` (on its own agent); any other target gives 403 and needs a studio token. Allowed order moves: `draft` to `confirmed` or `cancelled`; `confirmed` to `paid`, `shipped` or `cancelled`; `paid` to `shipped` or `cancelled`; `shipped` to `delivered`. Allowed appointment moves: `requested` to `confirmed` or `cancelled`; `confirmed` to `cancelled` or `done` (confirming needs a start time in the future). Any other move, or an unknown status, gives 400; an unknown id (including an id of another agent) gives 404. The bus events `order.created`, `order.status` and `appointment.requested` carry ids and a status code only and reach studio and client event streams.
+
+```json
+{"orders":[{"id":"ord_demo","status":"draft","items":[{"sku":"DEMO-1","variant":"M","name":"Demo shirt","qty":2,"unit_price":4500000}],"total":"90000.00","total_minor":9000000,"currency":"COP","notes":"","created_at":"2030-01-01T12:00:00Z","updated_at":"2030-01-01T12:00:00Z"}]}
+```
+
 ## Knowledge base
 
 | Method | Path | Roles | Device scope |
@@ -603,6 +622,9 @@ data: {"id":"demo-42","kind":"agent.status","agent":"shop","reason":"paused","at
 | payment.review | studio, client | agent, profile, conversation, reason submitted (a proof was queued) or confirmed or rejected (a person decided), ref with review ID |
 | payment.priority | studio, client | agent, profile, conversation, reason matched, ref with review ID of the review a trusted bank confirmation raised |
 | customer.priority | studio, client | agent, profile, conversation, channel, account, reason `vip` or `urgent`; never message text, names or the matched keyword |
+| order.created | studio, client | agent, conversation, reason `draft`, ref with order ID; never items, amounts or names |
+| order.status | studio, client | agent, conversation, reason the new status, ref with order ID |
+| appointment.requested | studio, client | agent, conversation, reason `requested`, ref with appointment ID |
 | handoff.started | studio, client | agent, profile, conversation, reason admin, request, escalation or echo; request and escalation may add `,priority_high` and `,out_of_hours` (a handoff out of hours notifies at the normal handoff priority, with the note in the operator alert). Channel/account appear when supplied by the engine. |
 | handoff.message | studio, client | agent, profile (admin), conversation |
 | handoff.released | studio, client | agent, profile (admin), conversation, reason admin |

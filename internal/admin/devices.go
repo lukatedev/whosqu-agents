@@ -45,6 +45,8 @@ var readRoutes = map[string]bool{
 	"GET /v1/agents/{agent}/approvals":                             true,
 	"GET /v1/agents/{agent}/payments":                              true,
 	"GET /v1/agents/{agent}/payments/{payment}":                    true,
+	"GET /v1/agents/{agent}/orders":                                true,
+	"GET /v1/agents/{agent}/appointments":                          true,
 	"GET /v1/agents/{agent}/conversations":                         true,
 	"GET /v1/agents/{agent}/conversations/{conversation}/messages": true,
 	"GET /v1/devices":                                              true,

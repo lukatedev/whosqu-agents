@@ -401,3 +401,52 @@ func TestAgentMigration006_VIPAndHandoffPriority(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentMigration007_OrdersAndAppointments proves the order and appointment
+// value sets are closed and an appointment must end after it starts.
+func TestAgentMigration007_OrdersAndAppointments(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 7 || files[6].Name != "007_orders_appointments.sql" {
+		t.Fatalf("want migration 007, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files[:6])
+	applyAll(t, db, files[6:])
+	ok := []string{
+		"INSERT INTO orders (id, conversation_id, contact_id, items, currency, created_at, updated_at) VALUES ('o1', 'c1', 'p1', '[]', 'COP', 1, 1)",
+		"INSERT INTO appointments (id, conversation_id, contact_id, service, starts_at, ends_at, created_at, updated_at) VALUES ('a1', 'c1', 'p1', 'corte', 10, 20, 1, 1)",
+	}
+	for _, q := range ok {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var status string
+	if err := db.QueryRow("SELECT status FROM orders WHERE id = 'o1'").Scan(&status); err != nil || status != "draft" {
+		t.Fatalf("order default status %q %v", status, err)
+	}
+	if err := db.QueryRow("SELECT status FROM appointments WHERE id = 'a1'").Scan(&status); err != nil || status != "requested" {
+		t.Fatalf("appointment default status %q %v", status, err)
+	}
+	for name, q := range map[string]string{
+		"order status":      "UPDATE orders SET status = 'refunded'",
+		"order items json":  "UPDATE orders SET items = 'not json'",
+		"negative total":    "UPDATE orders SET total_minor = -1",
+		"currency length":   "UPDATE orders SET currency = 'PESOS'",
+		"appt status":       "UPDATE appointments SET status = 'maybe'",
+		"appt ends earlier": "UPDATE appointments SET ends_at = 5",
+	} {
+		if _, err := db.Exec(q); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+	for _, idx := range []string{"orders_contact", "orders_status", "appointments_contact", "appointments_slot"} {
+		var n int
+		if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?", idx).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("index %s missing", idx)
+		}
+	}
+}

@@ -45,6 +45,14 @@ const (
 	// base draft from a human handoff. Ref is the draft document id and Reason
 	// is "takeover"; it carries ids only, never question or answer text.
 	KnowledgeProposal = "knowledge.proposal"
+
+	// OrderCreated is published when a customer starts a draft order and
+	// OrderStatus on every status change; AppointmentRequested when a customer
+	// asks for an appointment. Ref is the order or appointment id and Reason the
+	// new status code; none carries items, amounts, names or notes.
+	OrderCreated         = "order.created"
+	OrderStatus          = "order.status"
+	AppointmentRequested = "appointment.requested"
 )
 
 // Event is an in-process notification. It is not durable and carries no content:

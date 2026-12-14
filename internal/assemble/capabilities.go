@@ -28,6 +28,9 @@ import (
 
 // CompiledToolNames lists all generic built-in tools compiled into the open-core engine.
 var CompiledToolNames = []string{
+	"appointment_cancel",
+	"appointment_confirm",
+	"appointment_request",
 	"ask_user",
 	"cancel_task",
 	"chat_import_mark",
@@ -47,6 +50,10 @@ var CompiledToolNames = []string{
 	"memory_save",
 	"memory_search",
 	"memory_undo",
+	"order_confirm",
+	"order_draft_create",
+	"order_draft_update",
+	"order_status",
 	"owner_business_summary",
 	"owner_pending_items",
 	"payment_proof_submit",
@@ -54,6 +61,7 @@ var CompiledToolNames = []string{
 	"send_file",
 	"send_media",
 	"send_message",
+	"suggest_related",
 	"web_fetch",
 	"web_search",
 }

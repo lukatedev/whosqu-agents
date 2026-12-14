@@ -16,6 +16,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/internal/media"
 	"github.com/lukatedev/whosqu-agents/internal/memory"
+	"github.com/lukatedev/whosqu-agents/internal/orders"
 	"github.com/lukatedev/whosqu-agents/internal/payments"
 	"github.com/lukatedev/whosqu-agents/internal/router"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
@@ -222,6 +223,7 @@ func (r *SubjectRegistry) handlers(tenant core.TenantID) []ext.SubjectHandler {
 	out = append(out,
 		&coreTablesHandler{engineDB: r.engineDB},
 		&paymentsSubjectHandler{},
+		&ordersSubjectHandler{},
 		&memorySubjectHandler{},
 		&conversationsSubjectHandler{},
 		&filesSubjectHandler{home: r.home, outDirs: r.outDirs, mergedKey: r.mergedKey},
@@ -414,6 +416,47 @@ func (paymentsSubjectHandler) Erase(ctx context.Context, _ core.TenantID, db *sq
 
 func (paymentsSubjectHandler) Merge(ctx context.Context, _ core.TenantID, db *sql.DB, from, to core.PrincipalID) error {
 	return payments.MergeSubject(ctx, db, from, to)
+}
+
+// ordersSubjectHandler exports and erases the orders and appointments of the
+// subject. Erasure is recorded in the privacy ledger by SubjectRegistry.Erase.
+type ordersSubjectHandler struct{}
+
+func (ordersSubjectHandler) Name() string { return "orders" }
+
+func (ordersSubjectHandler) Export(ctx context.Context, _ core.TenantID, db *sql.DB, p core.PrincipalID) (any, error) {
+	os, as, err := orders.SubjectData(ctx, db, p)
+	if err != nil {
+		return nil, err
+	}
+	if len(os) == 0 && len(as) == 0 {
+		return nil, nil // no section: agents without orders export what they always did
+	}
+	outO := make([]map[string]any, 0, len(os))
+	for _, o := range os {
+		outO = append(outO, map[string]any{
+			"id": o.ID, "conversation_id": o.Conversation, "status": o.Status, "items": o.Items,
+			"total": payments.FormatAmount(o.Total), "currency": o.Currency, "notes": o.Notes,
+			"created_at": o.CreatedAt.UnixMilli(), "updated_at": o.UpdatedAt.UnixMilli(),
+		})
+	}
+	outA := make([]map[string]any, 0, len(as))
+	for _, a := range as {
+		outA = append(outA, map[string]any{
+			"id": a.ID, "conversation_id": a.Conversation, "service": a.Service, "starts_at": a.StartsAt.UnixMilli(),
+			"ends_at": a.EndsAt.UnixMilli(), "status": a.Status, "notes": a.Notes,
+			"created_at": a.CreatedAt.UnixMilli(), "updated_at": a.UpdatedAt.UnixMilli(),
+		})
+	}
+	return map[string]any{"orders": outO, "appointments": outA}, nil
+}
+
+func (ordersSubjectHandler) Erase(ctx context.Context, _ core.TenantID, db *sql.DB, p core.PrincipalID) error {
+	return orders.EraseSubject(ctx, db, p)
+}
+
+func (ordersSubjectHandler) Merge(ctx context.Context, _ core.TenantID, db *sql.DB, from, to core.PrincipalID) error {
+	return orders.MergeSubject(ctx, db, from, to)
 }
 
 // memorySubjectHandler exports and erases semantic & episodic memories via memory.DB.

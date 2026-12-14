@@ -328,6 +328,7 @@ func (rt *runtime) newSandbox(ctx context.Context, db *sql.DB, real bool) (*simS
 	if rt.tCfg.Payments != nil {
 		deps.Payments = &builtin.Payments{Config: rt.tCfg.Payments, Publish: func(context.Context, core.Identity, string, string) {}}
 	}
+	deps.Orders = ordersDeps(rt.e.opts.Home, tid, rt.rtCfg.PriceGuard.Sources, "", nil)
 	reg := tools.New()
 	if err := assemble.RegisterBuiltinTools(reg, deps, rt.rtCfg.DisableSearchFallback()); err != nil {
 		return nil, err

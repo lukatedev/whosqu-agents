@@ -368,6 +368,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		OutputRule: replyguard.OutputRule,
 		Location:   loc,
 		Closed:     rt.closedNotice,
+		Hint:       orderHint(db),
 		IdleReset:  rtCfg.Memory.IdleReset,
 		DailyReset: rtCfg.Memory.DailyReset,
 		ResetHour:  rtCfg.Memory.ResetHour,
@@ -475,6 +476,11 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 			},
 		}
 	}
+	orderCurrency := ""
+	if tCfg.Payments != nil {
+		orderCurrency = tCfg.Payments.Currency
+	}
+	deps.Orders = ordersDeps(e.opts.Home, tid, rtCfg.PriceGuard.Sources, orderCurrency, e.publishOrderEvent(tid))
 	if err := assemble.RegisterBuiltinTools(reg, deps, rtCfg.DisableSearchFallback()); err != nil {
 		return nil, fmt.Errorf("engine: tools %s: %w", tid, err)
 	}

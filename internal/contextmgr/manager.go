@@ -95,6 +95,10 @@ type Config struct {
 	// Closed returns a one-line notice when the business is closed at now, or
 	// "" when it is open. It is added to the per-turn system context.
 	Closed func(now time.Time) string
+	// Hint returns an optional one-line notice for this identity (for example
+	// that a draft order is open), or "". It is engine-written text, never
+	// customer content. Errors are not fatal: no hint is added.
+	Hint func(ctx context.Context, id core.Identity) string
 }
 
 type manager struct {
@@ -571,6 +575,11 @@ func (m *manager) Build(ctx context.Context, id core.Identity, maxTokens int) (P
 	}
 	if m.cfg.Closed != nil {
 		if line := strings.TrimSpace(m.cfg.Closed(m.cfg.Now())); line != "" {
+			dynamicParts = append(dynamicParts, line)
+		}
+	}
+	if m.cfg.Hint != nil {
+		if line := strings.TrimSpace(m.cfg.Hint(ctx, id)); line != "" {
 			dynamicParts = append(dynamicParts, line)
 		}
 	}

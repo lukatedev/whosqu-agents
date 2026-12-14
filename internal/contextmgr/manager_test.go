@@ -238,3 +238,46 @@ func TestBusinessHours_ClosedAddsContextLine(t *testing.T) {
 		}
 	}
 }
+
+func TestOrders_ContextHintOnlyWhenHintReturnsALine(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "agent.db"), migrations.KindAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	tenant := core.TenantID("shop-hint")
+	prof := core.Profile{ID: "public", TenantID: tenant, Kind: core.ProfilePublic}
+	conv, err := session.NewStore(db).Conversation(ctx, core.InboundMessage{Channel: "fake", Account: "a", ChatID: "c"}, prof.ID, "cust-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := core.NewIdentity(tenant, prof, "cust-1", core.TrustCustomer, core.OriginDirect, conv, "turn-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const line = "This customer has an open draft order."
+	for name, c := range map[string]struct {
+		hint func(context.Context, core.Identity) string
+		want bool
+	}{
+		"draft open": {func(context.Context, core.Identity) string { return line }, true},
+		"no draft":   {func(context.Context, core.Identity) string { return "" }, false},
+		"unset":      {nil, false},
+	} {
+		mgr, err := contextmgr.New(contextmgr.Config{DB: db, Tenant: tenant, Hint: c.hint})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Append(ctx, id, core.Message{Role: core.RoleUser, Parts: []core.Part{{Text: "hola", Trust: core.TrustCustomer}}}, false); err != nil {
+			t.Fatal(err)
+		}
+		p, err := mgr.Build(ctx, id, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(p.SystemDynamic, line); got != c.want {
+			t.Errorf("%s: hint present=%v, want %v", name, got, c.want)
+		}
+	}
+}

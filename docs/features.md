@@ -82,3 +82,23 @@ Tests (`internal/scheduler/takeover_test.go`, `internal/bus/events_test.go`):
 - `TestTakeoverLearning_IdempotentOnJobRetry`
 
 Open: streaming `bus.KnowledgeProposal` over admin SSE (`GET /v1/events`) requires adding `bus.KnowledgeProposal` to the allowlist in `internal/admin/events.go` (deferred while `internal/admin` is edited concurrently).
+
+## Orders and appointments (plan phase 5)
+
+Structured orders and appointments for the business agent (migration 007, package `internal/orders`). Prices never come from the model: `orders.ParseCatalog` reads the agent's price list files (the same `price_guard.sources` markdown tables: code, product, price, plus optional variant, category and tags columns), and `order_draft_create` copies each unit price from it. With a catalog, an unknown SKU or variant is refused and a SKU with variants needs one; without a catalog, lines carry no price and a person quotes the order. Amounts are minor units (hundredths).
+
+| Tool | Trust, effect | Behaviour |
+| --- | --- | --- |
+| `order_draft_create(items, notes)` | customer, write internal | New draft owned by the invoking principal (at most 5 open drafts). |
+| `order_draft_update(order_id, items, notes, cancel)` | customer, write internal | Edits or cancels the caller's own drafts only. |
+| `order_status(order_id?)` | customer, read | The caller's own orders; another contact's id is "not found", like an unknown id. Staff and above see every order. |
+| `order_confirm(order_id)` | staff, write sensitive | Draft to confirmed; a tainted turn needs HITL. A customer cannot confirm: people confirm in chat or through the admin API. |
+| `appointment_request(service, starts_at, duration_minutes, notes)` | customer, write internal | Needs a future time inside business hours (`config.IsOpen`, sampled every 15 minutes) with no overlap with a requested or confirmed appointment; at most 3 upcoming per customer. |
+| `appointment_confirm`, `appointment_cancel` | staff, write sensitive | State machine moves. |
+| `suggest_related(sku)` | customer, read | Up to 3 catalog products sharing tags or category. |
+
+State machines: orders draft to confirmed or cancelled; confirmed to paid, shipped or cancelled; paid to shipped or cancelled; shipped to delivered. Appointments requested to confirmed or cancelled; confirmed to cancelled or done. When a customer has an open draft, the turn context gets one line inviting a single related-product offer with `suggest_related`. Events `order.created`, `order.status`, `appointment.requested` carry ids only. Admin routes are documented in docs/api-v0.0.2.md. Subject export includes an `orders` section (orders and appointments), and erasure and contact merge cover both tables.
+
+Tests: `TestOrders_*` and `TestAppointments_*` in `internal/orders`, `internal/tools/builtin`, `internal/admin` and `internal/assemble`; `TestAgentMigration007_OrdersAndAppointments`.
+
+Open: the order tools are not yet in the template tool allowlists (an agent profile must list them); order_confirm by a customer through HITL is not offered.
