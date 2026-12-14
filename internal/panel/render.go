@@ -180,6 +180,7 @@ const sharedPartials = `
   <a class="tab" href="/panel/agents/{{.AgentID}}/keys"{{if eq .ActiveTab "keys"}} aria-current="page"{{end}}>Provider keys</a>
   <a class="tab" href="/panel/agents/{{.AgentID}}/approvals"{{if eq .ActiveTab "approvals"}} aria-current="page"{{end}}>Approvals</a>
   <a class="tab" href="/panel/agents/{{.AgentID}}/payments"{{if eq .ActiveTab "payments"}} aria-current="page"{{end}}>Payments</a>
+  <a class="tab" href="/panel/agents/{{.AgentID}}/simulate"{{if eq .ActiveTab "simulate"}} aria-current="page"{{end}} lang="es">Prueba tu agente</a>
   {{end}}
   {{if .Studio}}
   <a class="tab" href="/panel/agents/{{.AgentID}}/logs"{{if eq .ActiveTab "logs"}} aria-current="page"{{end}}>Logs</a>

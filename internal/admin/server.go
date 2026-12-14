@@ -741,4 +741,7 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /v1/agents/onboard", "studio-unscoped", s.handleCreateAgent)
 	s.handle("POST /v1/agents/{agent}/onboarding/client-token", "studio-unscoped", s.handleMintClientToken)
 	s.handle("POST /v1/agents/{agent}/ask", "studio-unscoped", s.handleAsk)
+
+	// Sandboxed "try your agent" conversation (no sends, no writes to real data).
+	s.handle("POST /v1/agents/{agent}/simulate", "studio,client", s.handleSimulate)
 }

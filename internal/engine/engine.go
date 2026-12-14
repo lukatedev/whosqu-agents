@@ -214,6 +214,8 @@ type Engine struct {
 
 	statusMu sync.Mutex
 	chanErr  map[channelKey]string
+
+	sim simulator
 }
 
 // New initializes the engine, locks $WHOSQU_HOME, opens engine.db, loads

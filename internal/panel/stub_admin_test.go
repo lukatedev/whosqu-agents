@@ -161,6 +161,15 @@ func (a *stubAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.pairAPI(w, r, unscoped)
 	case strings.HasPrefix(path, "/v1/agents/shop/keys"):
 		a.keysAPI(w, r, p, body)
+	case path == "/v1/agents/shop/simulate" && r.Method == http.MethodPost:
+		if p.role == "client" && strings.Contains(body, `"model":"real"`) {
+			stubErr(w, 403, "the real model is available to studio tokens only")
+			return
+		}
+		stubJSON(w, 200, map[string]any{"profile": "sales", "model": "fake", "turns": []map[string]any{{
+			"message": "hola", "reply": a.pick(hostileName, "[Modelo de prueba] Recibí tu mensaje: hola"), "status": "ok",
+			"tool_calls": []map[string]string{{"name": "memory_propose", "effect": "write_internal", "outcome": "simulated"}},
+		}}})
 	case path == "/v1/agents/shop/approvals" && r.Method == http.MethodGet:
 		stubJSON(w, 200, map[string]any{"approvals": []map[string]any{
 			{"id": "ap_1", "profile": "sales", "channel": "whatsapp", "tool": "send_file", "summary": "file=quote.pdf", "execution": false, "expires_at": "2026-12-11T12:00:00Z"},

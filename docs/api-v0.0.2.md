@@ -552,6 +552,7 @@ All five routes return 403 `keys are managed by the provider` for a hosted clien
 | POST | /v1/agents/onboard | studio-unscoped | write |
 | POST | /v1/agents/{agent}/onboarding/client-token | studio-unscoped | write |
 | POST | /v1/agents/{agent}/ask | studio-unscoped | write |
+| POST | /v1/agents/{agent}/simulate | studio,client | write |
 
 Onboard uses the create request and response described above. **Client token** takes optional `name`, defaulting to `client-` plus the tenant ID. The trimmed name must be 1–120 bytes. The resulting principal has role client and tenant scope. Token creation errors are surfaced as 400. The response always includes the new bearer and its record, which has optional `revoked_at` and an always-populated `tenant_id` on this route. Both time fields are RFC 3339.
 
@@ -562,6 +563,8 @@ Onboard uses the create request and response described above. **Client token** t
 ```json
 {"record":{"id":"record-demo","name":"Client app","role":"client","scope":"tenant","tenant_id":"shop","created_at":"2030-01-01T00:00:00Z"},"token":"<static bearer credential>"}
 ```
+
+**Simulate** (roles studio and client; a client token only on its own agent) runs a sandboxed conversation: `{"messages":[{"text":"..."}],"profile":"<id>","model":"fake"|"real"}`. `messages` has 1 to 10 entries of 1 to 2000 characters; `profile` is optional and must be a public or customer profile of the agent (else 400, identical for unknown and non-customer-facing ids); `model` defaults to `fake` (offline, no cost) and `real` is for studio tokens only (a client gets 403) and is billed to the agent budget through the normal gateway. Unknown body fields (identity, trust, principal) give 400. At most 12 calls a minute per agent (429). The turns run on a throwaway database: nothing reaches conversations, contacts, memory, payments, handoffs or the outbox, and only one `simulation` audit row is written. The identity is a synthetic principal minted by the engine (untrusted for public profiles, customer for customer profiles). Tools with an effect other than `read` are never executed. Response: `{"profile","model","cost_micro_usd","turns":[{"message","reply","status","tool_calls":[{"name","effect","outcome"}]}]}` where `outcome` is `ran` (read tool, against the empty sandbox), `simulated` (allowed but not executed) or `blocked` (policy, trust, approval or unknown tool). No engine or an engine without simulator gives 503.
 
 **Ask** requires nonempty `profile` and nonblank `message` (400); `sender` is optional. Runs a turn without external delivery. No engine gives 503. An unknown profile gives 404; upstream rate limiting or retryable failures surface as 429 or 503 through the common classifier. `status` is `ok`, `handoff` or `pending_approval`. `approval_id` and `tool_results` are optional. `tool_calls` is a string array or null. Usage counts are integers, with optional `cached_tokens` and `thinking_tokens`. `output_tokens` excludes thinking tokens. Each tool result has string `call_id`, `name`, `content`, `trust` and optional boolean `is_error`.
 

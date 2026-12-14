@@ -109,6 +109,7 @@ func TestF095RouteIsolation(t *testing.T) {
 		"POST /v1/agents/onboard":                                      "studio-unscoped",
 		"POST /v1/agents/{agent}/onboarding/client-token":              "studio-unscoped",
 		"POST /v1/agents/{agent}/ask":                                  "studio-unscoped",
+		"POST /v1/agents/{agent}/simulate":                             "studio,client",
 		"GET /v1/agents/{agent}/whatsapp":                              "studio-unscoped",
 		"PUT /v1/agents/{agent}/whatsapp":                              "studio-unscoped",
 		"POST /v1/devices/codes":                                       "studio-unscoped",

@@ -181,6 +181,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /panel/agents/{agent}/approvals", s.approvalsSubmit)
 	s.mux.HandleFunc("GET /panel/agents/{agent}/payments", s.paymentsPage)
 	s.mux.HandleFunc("POST /panel/agents/{agent}/payments", s.paymentsSubmit)
+	s.mux.HandleFunc("GET /panel/agents/{agent}/simulate", s.simulatePage)
+	s.mux.HandleFunc("POST /panel/agents/{agent}/simulate", s.simulateSubmit)
 	s.mux.HandleFunc("GET /panel/devices", s.devicesPage)
 	s.mux.HandleFunc("POST /panel/devices", s.devicesSubmit)
 	s.mux.HandleFunc("GET /panel/devices/{id}/revoke", s.deviceRevokePage)

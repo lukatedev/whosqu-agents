@@ -104,6 +104,7 @@ var newPOSTs = []struct {
 	{"/panel/agents/shop/keys/gemini/remove", url.Values{"confirm": {"yes"}}},
 	{"/panel/agents/shop/approvals", url.Values{"action": {"approve"}, "id": {"ap_1"}}},
 	{"/panel/agents/shop/payments", url.Values{"decision": {"confirmed"}, "id": {"pay_1"}}},
+	{"/panel/agents/shop/simulate", url.Values{"profile": {"sales"}, "messages": {"hola"}}},
 }
 
 func TestScreens_RefuseMissingCSRFAndCrossOriginOnEveryPOST(t *testing.T) {
@@ -140,7 +141,7 @@ func TestScreens_UnscopedScreensRefuseScopedStudioAndClients(t *testing.T) {
 			}
 		}
 		for _, tc := range newPOSTs {
-			if strings.Contains(tc.path, "keys") || strings.Contains(tc.path, "revoke") {
+			if strings.Contains(tc.path, "keys") || strings.Contains(tc.path, "revoke") || strings.Contains(tc.path, "simulate") {
 				continue
 			}
 			if w := h.post(token, tc.path, tc.form); w.Code != http.StatusForbidden {
