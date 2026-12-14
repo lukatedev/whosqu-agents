@@ -48,6 +48,7 @@ type agentFile struct {
 	Briefing                *briefingFile          `yaml:"briefing"`
 	Reviews                 *reviewsFile           `yaml:"reviews"`
 	Analyst                 *analystFile           `yaml:"analyst"`
+	CatalogAutotag          *catalogAutotagFile    `yaml:"catalog_autotag"`
 }
 
 type profileFile struct {
@@ -83,6 +84,8 @@ type Agent struct {
 	Reviews Reviews
 	// Analyst is the daily background sales report; disabled by default.
 	Analyst Analyst
+	// CatalogAutotag is the model tagging of catalog images; disabled by default.
+	CatalogAutotag CatalogAutotag
 }
 
 // LoadAgent reads and validates agents/<tenant>/agent.yaml through the tenant root.
@@ -167,6 +170,7 @@ func ParseAgent(id core.TenantID, data []byte) (Agent, error) {
 		return Agent{}, fmt.Errorf("agent.yaml: analyst: %w", err)
 	}
 	a.Analyst = an
+	a.CatalogAutotag = buildCatalogAutotag(f.CatalogAutotag)
 	return a, nil
 }
 

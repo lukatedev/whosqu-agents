@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/lukatedev/whosqu-agents/internal/catmedia"
 	"github.com/lukatedev/whosqu-agents/internal/media/storage"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
@@ -98,6 +99,9 @@ func ContactDir(principal core.PrincipalID) string {
 
 var storedName = regexp.MustCompile(`^[0-9a-f]{64}\.[a-z0-9]{2,5}$`)
 
+// catalogImage is a catalog image file name; the index and other files do not match.
+var catalogImage = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(jpg|jpeg|png|webp)$`)
+
 // Reader returns the confined reader a gateway uses to load stored attachments
 // for the model. Only files that Prepare stored for the calling identity's own
 // principal are readable: the path must be exactly ContactDir/<hash>.<ext>,
@@ -106,7 +110,11 @@ func Reader(home storage.Home) func(context.Context, core.Identity, core.Attachm
 	return func(_ context.Context, id core.Identity, att core.Attachment, limit int64) ([]byte, error) {
 		dirPath := ContactDir(id.Principal)
 		name := path.Base(att.Path)
-		if !id.Valid() || home == nil || att.Path != path.Join(dirPath, name) || !storedName.MatchString(name) {
+		// The catalog autotagger (a scheduler job) may read one image of the
+		// tenant's own media directory; nobody else can name that directory.
+		if id.Valid() && home != nil && id.Origin == core.OriginJob && att.Path == path.Join(catmedia.Dir, name) && catalogImage.MatchString(name) {
+			dirPath = catmedia.Dir
+		} else if !id.Valid() || home == nil || att.Path != path.Join(dirPath, name) || !storedName.MatchString(name) {
 			return nil, core.ErrPermissionDenied
 		}
 		tenant, err := home.TenantSubRoot(id.Tenant, ".")

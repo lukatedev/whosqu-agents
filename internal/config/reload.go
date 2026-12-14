@@ -49,6 +49,8 @@ type TenantConfig struct {
 	Reviews Reviews
 	// Analyst is the daily background sales report; disabled by default.
 	Analyst Analyst
+	// CatalogAutotag is the model tagging of catalog images; disabled by default.
+	CatalogAutotag CatalogAutotag
 	// Language and ReplyInCustomerLanguage drive the reply-language prompt line.
 	Language                string
 	ReplyInCustomerLanguage bool
@@ -173,7 +175,7 @@ func (l *Loader) loadTenant(id core.TenantID) (TenantConfig, error) {
 	if err != nil {
 		return TenantConfig{}, err
 	}
-	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Briefing: a.Briefing, Reviews: a.Reviews, Analyst: a.Analyst, Language: a.Language, ReplyInCustomerLanguage: a.ReplyInCustomerLanguage, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
+	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Briefing: a.Briefing, Reviews: a.Reviews, Analyst: a.Analyst, CatalogAutotag: a.CatalogAutotag, Language: a.Language, ReplyInCustomerLanguage: a.ReplyInCustomerLanguage, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
 	for _, p := range a.Profiles {
 		in, err := l.home.Instructions(id, p.ID)
 		if err != nil {

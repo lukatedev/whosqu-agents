@@ -74,7 +74,13 @@ type Item struct {
 	Product string `yaml:"product" json:"product"`
 	// Keywords help to find the item (a color, a reference).
 	Keywords []string `yaml:"keywords,omitempty" json:"keywords,omitempty"`
-	Kind     Kind     `yaml:"kind" json:"kind"`
+	// Tags describe what the item shows (for example "blue", "backpack"). The
+	// owner may declare them; the opt-in autotagger fills them for untagged images.
+	Tags []string `yaml:"tags,omitempty" json:"tags,omitempty"`
+	// TagsHash is the SHA-256 of the file the autotagger described. It is empty for
+	// owner-declared tags, which the autotagger never overwrites.
+	TagsHash string `yaml:"tags_hash,omitempty" json:"-"`
+	Kind     Kind   `yaml:"kind" json:"kind"`
 	// File is a file name inside the media directory (image, video, pdf).
 	File string `yaml:"file,omitempty" json:"file,omitempty"`
 	// URL is the address of a link item.
@@ -165,6 +171,14 @@ func (it Item) validate() error {
 	if strings.TrimSpace(it.Product) == "" || len(it.Product) > 200 || len(it.Caption) > 300 || len(it.Keywords) > 20 {
 		return errors.New("product, caption or keywords out of bounds")
 	}
+	if len(it.Tags) > maxTags*2 || len(it.TagsHash) > 64 {
+		return errors.New("tags out of bounds")
+	}
+	for _, tag := range it.Tags {
+		if len(tag) > 80 || strings.ContainsFunc(tag, unicode.IsControl) {
+			return errors.New("tags out of bounds")
+		}
+	}
 	switch it.Kind {
 	case Image, Video, PDF:
 		if it.URL != "" || it.File == "" || it.File == "." || it.File == IndexFile || it.File != filepath.Base(it.File) || !filepath.IsLocal(it.File) || strings.ContainsAny(it.File, "\\\x00") {
@@ -201,6 +215,7 @@ func (l *Library) Items() []Item {
 	out := slices.Clone(l.items)
 	for i := range out {
 		out[i].Keywords = slices.Clone(out[i].Keywords)
+		out[i].Tags = slices.Clone(out[i].Tags)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Product != out[j].Product {
@@ -216,6 +231,7 @@ func (l *Library) Get(id string) (Item, bool) {
 	for _, it := range l.items {
 		if it.ID == strings.TrimSpace(id) {
 			it.Keywords = slices.Clone(it.Keywords)
+			it.Tags = slices.Clone(it.Tags)
 			return it, true
 		}
 	}
@@ -245,7 +261,7 @@ func tokens(s string) []string {
 var stop = map[string]bool{"de": true, "la": true, "el": true, "los": true, "las": true, "un": true, "una": true, "para": true, "del": true,
 	"foto": true, "imagen": true, "imagene": true, "video": true, "con": true, "en": true, "y": true, "me": true, "su": true}
 
-// Find returns the items that best match a product name, reference or words
+// Find returns the items that best match a product name, reference, tag or words
 // from the customer: those that share the most words with the query (stop words
 // and one-letter words ignored). An empty result means the product has no media.
 func (l *Library) Find(query string) []Item {
@@ -262,7 +278,7 @@ func (l *Library) Find(query string) []Item {
 	scores := make([]int, len(l.items))
 	for i, it := range l.items {
 		hay := map[string]bool{}
-		for _, w := range tokens(it.Product + " " + it.ID + " " + strings.Join(it.Keywords, " ") + " " + it.Caption) {
+		for _, w := range tokens(it.Product + " " + it.ID + " " + strings.Join(it.Keywords, " ") + " " + strings.Join(it.Tags, " ") + " " + it.Caption) {
 			hay[w] = true
 		}
 		for _, w := range words {
@@ -279,6 +295,7 @@ func (l *Library) Find(query string) []Item {
 	for i, it := range l.items {
 		if scores[i] == best {
 			it.Keywords = slices.Clone(it.Keywords)
+			it.Tags = slices.Clone(it.Tags)
 			out = append(out, it)
 		}
 	}

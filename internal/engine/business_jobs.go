@@ -8,6 +8,7 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/audit"
+	"github.com/lukatedev/whosqu-agents/internal/catmedia"
 	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/plan"
@@ -118,6 +119,38 @@ func (rt *runtime) registerBusinessJobs(ctx context.Context, sched *scheduler.DB
 		}
 	} else {
 		sched.Register(scheduler.KindSalesAnalyst, noop)
+	}
+
+	if tCfg.CatalogAutotag.Enabled {
+		prices := rtCfg.MergedPrices()
+		h, err := scheduler.CatalogTagHandler(scheduler.CatalogTagConfig{
+			Tenant: rt.tenant,
+			Policy: tCfg.CatalogAutotag,
+			Run: func(ctx context.Context, id core.Identity) (catmedia.TagReport, error) {
+				var models []string
+				if pc, ok := tCfg.Profiles[id.Profile]; ok {
+					models = pc.Profile.Models
+				}
+				return catmedia.Tagger{
+					Home: rt.e.opts.Home, Tenant: rt.tenant, Gateway: rt.gateway, Identity: id, Models: models,
+					Priced: func(m string) bool { _, ok := prices[m]; return ok },
+					Log:    rt.log,
+				}.Run(ctx)
+			},
+			Audit: auditLog,
+			Now:   rt.now,
+		})
+		if err != nil {
+			rt.log.Warn("catalog tagging handler unavailable", "error", rt.e.redact(err))
+			sched.Register(scheduler.KindCatalogTag, scheduler.PermanentFailureHandler(err))
+		} else {
+			sched.Register(scheduler.KindCatalogTag, h)
+			if cerr := sched.EnsureNamed(ctx, rt.systemIdentity(), scheduler.KindCatalogTag, "hourly", "17 * * * *", tCfg.Tenant.Timezone, json.RawMessage(`{}`)); cerr != nil {
+				rt.log.Warn("catalog tagging job schedule failed", "error", rt.e.redact(cerr))
+			}
+		}
+	} else {
+		sched.Register(scheduler.KindCatalogTag, noop)
 	}
 
 	if tCfg.Reviews.Enabled {

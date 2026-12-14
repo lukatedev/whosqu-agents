@@ -60,7 +60,8 @@ func findMediaTool(d Deps) core.Tool {
 		Query string `json:"query"`
 	}
 	return define("find_media", "List the photos, videos, PDFs and links (for example a Canva design) the shop has for a product. "+
-		"Search by product name, reference or color. Returns ids to use with send_media.", core.EffectRead, core.TrustUntrusted, true, true,
+		"Search by product name, reference or color. When the customer sent a photo, look at it, describe what it shows in a few words "+
+		"(object, color, style) and search with those words. Returns ids to use with send_media.", core.EffectRead, core.TrustUntrusted, true, true,
 		object([]string{"query"}, map[string]any{"query": str("Product name, reference or color")}),
 		func(_ context.Context, _ core.Identity, a args) (answer, error) {
 			lib, err := d.Media.Library()
@@ -88,7 +89,7 @@ func sendMediaTool(d Deps) core.Tool {
 	t := tool{def: core.ToolDef{
 		Name: "send_media", Permission: "send_media", Effect: core.EffectWriteInternal, MinTrust: core.TrustUntrusted,
 		Description: "Send the customer the photos, videos, PDF or links the shop has for a product, in this conversation. " +
-			"Give the id from find_media, or a query (product name or reference) to send up to 3 items. " +
+			"Give the id from find_media, or a query (product name, reference or a few words describing the customer's photo) to send up to 3 items. " +
 			"Only files the shop uploaded for its catalog can be sent.",
 		Schema: object(nil, map[string]any{
 			"id":    str("Media id from find_media"),

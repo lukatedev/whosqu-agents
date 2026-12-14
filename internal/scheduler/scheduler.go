@@ -24,6 +24,7 @@ const (
 	KindBriefing         = "briefing"          // daily owner briefing
 	KindReviewRequest    = "review_request"    // post-sale review requests
 	KindSalesAnalyst     = "sales_analyst"     // daily deterministic sales report
+	KindCatalogTag       = "catalog_tag"       // model tags for untagged catalog images
 )
 
 var (
