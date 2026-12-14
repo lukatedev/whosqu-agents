@@ -40,6 +40,11 @@ const (
 	// contact or was detected urgent. Reason is "vip" or "urgent"; it carries
 	// ids only, never message text, names or the matched keyword.
 	CustomerPriority = "customer.priority"
+
+	// KnowledgeProposal is published when takeover learning creates a knowledge
+	// base draft from a human handoff. Ref is the draft document id and Reason
+	// is "takeover"; it carries ids only, never question or answer text.
+	KnowledgeProposal = "knowledge.proposal"
 )
 
 // Event is an in-process notification. It is not durable and carries no content:

@@ -563,8 +563,21 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	}
 	rt.loop = loopRunner
 
-	// Register scheduler handlers: reminder, retention, backfill, agent_prompt.
+	// Register scheduler handlers: reminder, retention, takeover_learning, follow_up, agent_prompt.
 	sched.Register(scheduler.KindReminder, rt.runReminderJob)
+	if tlHandler, err := scheduler.TakeoverLearningHandler(scheduler.TakeoverLearningConfig{
+		DB:     db,
+		Tenant: tid,
+		Audit:  auditLog,
+		Events: &e.events,
+		Now:    rt.now,
+	}); err != nil {
+		rt.log.Error("takeover learning handler unavailable; takeover jobs will be parked as dead", "error", e.redact(err))
+		sched.Register(scheduler.KindTakeoverLearning, scheduler.PermanentFailureHandler(err))
+	} else {
+		sched.Register(scheduler.KindTakeoverLearning, tlHandler)
+		handoffDB.SetOnRelease(sched.Wake)
+	}
 	sched.Register(scheduler.KindRetention, func(ctx context.Context, _ core.Identity, _ scheduler.Job) error {
 		if _, err := memDB.PurgeTrash(ctx); err != nil {
 			return err

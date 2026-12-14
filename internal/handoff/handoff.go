@@ -16,6 +16,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/contextmgr"
 	"github.com/lukatedev/whosqu-agents/internal/outbox"
+	"github.com/lukatedev/whosqu-agents/internal/scheduler"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
@@ -80,15 +81,20 @@ type Route func(ctx context.Context, q Querier, msg core.OutboundMessage, princi
 
 // DB is the handoff state of one tenant.
 type DB struct {
-	db     *sql.DB
-	tenant core.TenantID
-	audit  audit.Logger
-	now    func() time.Time
-	route  Route
+	db        *sql.DB
+	tenant    core.TenantID
+	audit     audit.Logger
+	now       func() time.Time
+	route     Route
+	onRelease func()
 }
 
 // SetRoute installs the reply route; nil keeps replies on the conversation's channel.
 func (d *DB) SetRoute(r Route) { d.route = r }
+
+// SetOnRelease installs a hook invoked after a handoff is returned to the bot
+// (for example to wake the tenant scheduler so takeover learning runs promptly).
+func (d *DB) SetOnRelease(fn func()) { d.onRelease = fn }
 
 // New returns the handoffs store of tenant over db using a mandatory audit logger.
 func New(db *sql.DB, tenant core.TenantID, logger audit.Logger) (*DB, error) {
@@ -372,22 +378,48 @@ func (d *DB) RecordHumanMessage(ctx context.Context, conv core.ConversationID, k
 	return true, tx.Commit()
 }
 
-// Release returns the conversation to the bot.
+// Release returns the conversation to the bot and enqueues a takeover learning
+// job to extract untrusted knowledge draft proposals from the handoff window.
 func (d *DB) Release(ctx context.Context, by core.Identity, conv core.ConversationID, note string) error {
 	if by.Tenant != "" && by.Tenant != d.tenant {
 		return core.ErrInvalidIdentity
 	}
-	res, err := d.db.ExecContext(ctx, "DELETE FROM handoffs WHERE conversation_id = ?", string(conv))
+	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("handoff: release: %w", err)
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		if err == nil {
-			if err = d.known(ctx, conv); err == nil {
-				err = ErrNotActive
-			}
+	defer tx.Rollback()
+
+	var startedAt int64
+	var profileID string
+	err = tx.QueryRowContext(ctx, `SELECT h.started_at, c.profile_id
+		FROM handoffs h JOIN conversations c ON c.id = h.conversation_id
+		WHERE h.conversation_id = ?`, string(conv)).Scan(&startedAt, &profileID)
+	if errors.Is(err, sql.ErrNoRows) {
+		if err = d.known(ctx, conv); err == nil {
+			err = ErrNotActive
 		}
 		return err
+	}
+	if err != nil {
+		return fmt.Errorf("handoff: release: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM handoffs WHERE conversation_id = ?", string(conv)); err != nil {
+		return fmt.Errorf("handoff: release: %w", err)
+	}
+	releasedAt := d.now().UnixMilli()
+	if releasedAt < startedAt {
+		releasedAt = startedAt
+	}
+	if err := scheduler.EnqueueTakeoverLearningTx(ctx, tx, conv, core.ProfileID(profileID), startedAt, releasedAt); err != nil {
+		return fmt.Errorf("handoff: release: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("handoff: release: %w", err)
+	}
+	if d.onRelease != nil {
+		d.onRelease()
 	}
 	return d.record(ctx, by, join("conversation "+string(conv)+": returned to the bot", note))
 }

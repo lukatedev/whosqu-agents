@@ -4,7 +4,8 @@ import "testing"
 
 func TestEvents_StreamKindsAreDistinctAndRefIsCarried(t *testing.T) {
 	kinds := []string{TurnDone, TurnFailed, ChannelDegraded, HandoffStarted, HandoffMessage, HandoffReleased, MessageEcho,
-		MessageInbound, MessageOutbound, ApprovalPending, ApprovalResolved, AgentStatus, BudgetWarning, PolicyDenied}
+		MessageInbound, MessageOutbound, ApprovalPending, ApprovalResolved, AgentStatus, BudgetWarning, PolicyDenied,
+		PaymentReview, PaymentPriority, CustomerPriority, KnowledgeProposal}
 	seen := map[string]bool{}
 	for _, k := range kinds {
 		if k == "" || seen[k] {

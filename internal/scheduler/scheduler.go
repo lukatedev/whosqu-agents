@@ -18,8 +18,9 @@ const (
 	KindConsolidation    = "consolidation"     // one conversation, after it goes idle
 	KindConsolidationAll = "consolidation_all" // schedule mode
 	KindRetention        = "retention"
-	KindAgentPrompt      = "agent_prompt" // configured job running an agent turn
-	KindFollowUp         = "follow_up"    // automatic follow-up of silent conversations
+	KindAgentPrompt      = "agent_prompt"      // configured job running an agent turn
+	KindFollowUp         = "follow_up"         // automatic follow-up of silent conversations
+	KindTakeoverLearning = "takeover_learning" // extract knowledge drafts from a released handoff
 )
 
 var (

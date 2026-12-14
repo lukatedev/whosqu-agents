@@ -497,13 +497,13 @@ func (s *DB) IngestInbox(ctx context.Context, id core.Identity, collections ...s
 	return out, errors.Join(append(failed, err)...)
 }
 
-const documents = `SELECT d.id, c.name, d.title, d.sha256, d.status, IFNULL(d.report_json, '')
+const documents = `SELECT d.id, c.name, d.title, d.sha256, d.status, IFNULL(json_extract(d.meta_json, '$.source'), ''), IFNULL(d.report_json, '')
 	FROM kb_documents d JOIN kb_collections c ON c.id = d.collection_id`
 
 func (s *DB) document(ctx context.Context, where string, args ...any) (Document, error) {
 	var d Document
 	err := s.cfg.DB.QueryRowContext(ctx, documents+" WHERE "+where, args...).
-		Scan(&d.ID, &d.Collection, &d.Title, &d.SHA256, &d.Status, &d.Report)
+		Scan(&d.ID, &d.Collection, &d.Title, &d.SHA256, &d.Status, &d.Source, &d.Report)
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, ErrNotFound
 	}
@@ -527,7 +527,7 @@ func (s *DB) Documents(ctx context.Context, id core.Identity) ([]Document, error
 	var out []Document
 	for rows.Next() {
 		var d Document
-		if err := rows.Scan(&d.ID, &d.Collection, &d.Title, &d.SHA256, &d.Status, &d.Report); err != nil {
+		if err := rows.Scan(&d.ID, &d.Collection, &d.Title, &d.SHA256, &d.Status, &d.Source, &d.Report); err != nil {
 			return nil, fmt.Errorf("rag: documents: %w", err)
 		}
 		out = append(out, d)

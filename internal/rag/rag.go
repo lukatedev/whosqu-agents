@@ -36,13 +36,14 @@ type IngestRequest struct {
 	AIAssisted bool
 }
 
-// Document is an ingested file.
+// Document is an ingested file or knowledge draft proposal.
 type Document struct {
 	ID         string `json:"id"`
 	Collection string `json:"collection"`
 	Title      string `json:"title"`
 	SHA256     string `json:"sha256"`
 	Status     Status `json:"status"`
+	Source     string `json:"source,omitempty"`
 	Report     string `json:"report,omitempty"` // JSON evaluation report
 }
 

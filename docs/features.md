@@ -2,6 +2,17 @@
 
 A feature is done only when a test names it.
 
+## Agent simulator "Prueba tu agente" (plan 7.3)
+
+`POST /v1/agents/{agent}/simulate` (studio and client roles) and the panel page `/panel/agents/{agent}/simulate` run a sandboxed conversation of up to 10 messages. `Engine.Simulate` builds a throwaway pipeline (temp database deleted afterwards, same loop, hooks and policy as live traffic, fake channel, no outbox). The identity is a synthetic principal minted by the engine; only public and customer profiles can be tried. Every tool with an effect other than read is reported as `simulated` and never executed; tools refused by policy, trust or Rule-of-Two are reported as `blocked`; read tools run against the empty sandbox plus the read-only knowledge base. The `fake` model is offline and free; `real` is studio-only and spends the agent budget through the normal gateway. Limits: 10 messages, 2000 characters each, 12 calls a minute per agent. One `simulation` audit row per call.
+
+Tests:
+- `TestSimulator_NoPersistenceNoOutbox`, `TestSimulator_WriteToolsAreSimulatedNotExecuted`, `TestSimulator_IdentityFromInvocation`, `TestSimulator_LimitsEnforced` (`internal/engine/simulate_test.go`)
+- `TestSimulator_RoleIsolation`, `TestSimulator_BodyCannotChooseIdentity`, `TestSimulator_LimitsEnforced` (`internal/admin/simulate_test.go`), route table in `TestF095RouteIsolation`
+- `TestSimulatorPanel_CSRFRequiredAndNoAdminCallWithoutIt`, `TestSimulatorPanel_ClientNeverSendsRealModelAndPageIsSpanish`, `TestSimulatorPanel_HostileReplyIsEscapedAndInputIsBounded` (`internal/panel/simulate_screen_test.go`)
+
+Not covered: MCP and extension tools are not registered in the sandbox; the delegate (subagent) tool is absent; the read tools see no memory, contacts or conversations of the real agent.
+
 ## Owner executive assistant (plan 7.3)
 
 Read-only tools the owner calls from the owner chat on WhatsApp. Both are `EffectRead`, `MinTrust` owner, denied to subagents and jobs, and read only the agent database of the invoking tenant. The closed schema has no tenant, agent or contact selector. Output holds ids, counts, ages and amounts: no contact names or phone numbers. A profile must list the tool in `tools` to use it, so only owner profiles get it by convention; `whosqu doctor` rejects them on public profiles.
@@ -42,3 +53,32 @@ Tests:
 - `TestVIP_FlagRoleIsolation` (`internal/admin/vip_test.go`), `TestAgentMigration006_VIPAndHandoffPriority` (`internal/store/migrations/migrations_test.go`)
 
 Open: urgency is judged per inbound message; a later escalation in a conversation whose urgent message came in an earlier turn is not raised unless the contact is VIP.
+
+
+## Ley 1581 via WhatsApp (plan 7.3)
+
+Deterministic direct-chat commands (no model call) let a customer exercise Ley 1581 data rights from WhatsApp. `router.DetectDataRight` matches Spanish phrases accent- and case-insensitively for opt-out (`no quiero recibir mas mensajes`, `darme de baja`, `STOP`, `BAJA`), access (`que datos tienen de mi`, `mis datos`), deletion (`borren mis datos`, `eliminar mis datos`, `suprimir mis datos`) and confirmation (`CONFIRMAR`), ignoring group chats and poll votes. `assemble.DataRightsHandler` runs strictly on `id.Principal` from the invocation (never from message text) and audits every outcome under stage `ley1581` without message content:
+- Opt-out records `ledger.OptOut`, applies `router.DB.SetOptOut`, and returns a fixed Colombian Spanish confirmation without `usted`.
+- Access summarizes held data as categories and counts only (no raw content), states that the full export is delivered by the business, and opens an operator `support_requests` record.
+- Deletion stores a 10-minute confirmation bound to `(tenant, principal, channel, account, chat_id)` in `agent_state` and replies with `Para confirmar la eliminación escriba CONFIRMAR en los próximos 10 minutos.`. Confirmations from another chat/channel or after expiry are rejected and audited as `deny`. Valid confirmation runs `SubjectRegistry.Erase` (with `ledger.Erase`); contacts in active human handoff or with pending payments are still erased and an anonymized notice is raised for the operator.
+
+Tests:
+- `TestLey1581WA_DetectCommandsAccentAndCaseInsensitive`, `TestLey1581WA_CopyNeverUsesUsted` (`internal/router/ley1581_test.go`)
+- `TestLey1581WA_OptOutImmediateAndLedgered`, `TestLey1581WA_AccessNoRawContentAndRaisesRequest`, `TestLey1581WA_DeletionRequiresConfirmationWithinWindow`, `TestLey1581WA_DeletionConfirmationRejectedOtherChatOrExpired`, `TestLey1581WA_DeletionWithHandoffAndPendingPaymentNotifiesOperator`, `TestLey1581WA_GroupsIgnored`, `TestLey1581WA_IdentityNeverFromText`, `TestLey1581WA_AuditedWithoutMessageContent` (`internal/assemble/ley1581_wa_test.go`)
+
+Open: wiring `assemble.DataRightsHandler` into `internal/engine/pipeline.go` (before `rt.optOut` and in `mergeable`) was deferred while `internal/engine` is edited concurrently.
+
+## Takeover learning (plan 7.3)
+
+When a human operator returns a handoff conversation to the bot (`handoff.DB.Release`), a tainted one-shot scheduler job (`scheduler.KindTakeoverLearning`, `takeover_learning`) is atomically enqueued in the tenant `jobs` table for that handoff window `(conversation, started_at, released_at)`. The job handler (`scheduler.TakeoverLearningHandler`, wired in `internal/engine/runtime.go`) deterministically pairs customer messages with the next human operator reply (`handoff:` or `echo:` assistant messages on a `handoff` turn, ignoring bot replies) without calling any model. It strips secrets, emails, phone numbers (including bare 10-digit Colombian mobiles), card numbers (13-19 digits, optional spaces or dashes, `[CARD]`), document IDs (cue-prefixed, bare 6-10 digit runs, NITs with check digit), and amounts linked to a person (`scheduler.RedactTakeoverPII`, reusing `audit.Redact`). General prices with no person cue are kept on purpose: they are business knowledge. If the handler cannot be built at runtime start, a `PermanentFailureHandler` is registered so released jobs go straight to `dead` (logged at error level), and any job of an unregistered kind fails with `ErrPermanent` instead of retrying, and creates at most 3 knowledge drafts (`scheduler.MaxTakeoverDrafts`) in `kb_documents` + `kb_chunks` via `rag.CreateTakeoverDraft` with `status='draft'`, `provenance='untrusted'`, and `meta_json.source='takeover'`. Drafts are idempotent by `(collection_id, sha256)` on job retry, never overwrite an already-published document, and never reach prompts (`rag.DB.Search`/`Read` filter `status='ready'`) until a studio user publishes them. Each newly created draft publishes a `bus.KnowledgeProposal` (`knowledge.proposal`) event carrying ids only (tenant, profile, conversation, `reason="takeover"`, `ref=<doc_id>`).
+
+Tests (`internal/scheduler/takeover_test.go`, `internal/bus/events_test.go`):
+- `TestTakeoverLearning_CreatesDraftsOnReturnToBot`
+- `TestTakeoverLearning_OnlyOperatorAnswers`
+- `TestTakeoverLearning_AtMostThreeDrafts`
+- `TestTakeoverLearning_PIIStripped`
+- `TestTakeoverLearning_NeverPublishedAutomatically`
+- `TestTakeoverLearning_TenantIsolation`
+- `TestTakeoverLearning_IdempotentOnJobRetry`
+
+Open: streaming `bus.KnowledgeProposal` over admin SSE (`GET /v1/events`) requires adding `bus.KnowledgeProposal` to the allowlist in `internal/admin/events.go` (deferred while `internal/admin` is edited concurrently).

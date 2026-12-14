@@ -586,7 +586,7 @@ func (s *DB) RunDue(ctx context.Context) (int, error) {
 func (s *DB) run(ctx context.Context, id core.Identity, j Job) (err error) {
 	h := s.handler(j.Kind)
 	if h == nil {
-		return errors.New("no handler for this kind")
+		return fmt.Errorf("%w: no handler for this kind", ErrPermanent)
 	}
 	// The handler must stop before the lease expires, or a second poller could
 	// claim the same job while it is still running.
