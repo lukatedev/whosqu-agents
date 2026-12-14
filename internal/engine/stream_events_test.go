@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/bus"
+	"github.com/lukatedev/whosqu-agents/internal/channels"
+	"github.com/lukatedev/whosqu-agents/internal/outbox"
 	"github.com/lukatedev/whosqu-agents/internal/session"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
@@ -384,6 +387,79 @@ func TestStreamEvents_ApprovalResolvedFromChatDecision(t *testing.T) {
 		t.Fatalf("events = %+v", got)
 	}
 	requireContentFree(t, got[0], "owner-1")
+}
+
+func TestOwnerExecutive_ApprovalPromptCarriesExactCommandButtons(t *testing.T) {
+	_, _, rt, log := streamRuntime(t)
+	msg := core.InboundMessage{PlatformID: "ask-btn", Channel: "fake", Account: "main", ChatID: "owner-1", SenderID: "owner-1", Text: "do the thing"}
+	if err := rt.receive(t.Context(), msg); err != nil {
+		t.Fatal(err)
+	}
+	items, err := rt.inbox.Claim(t.Context(), 1, time.Minute)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("claim: %d %v", len(items), err)
+	}
+	if _, err := rt.handle(t.Context(), items[0]); err != nil {
+		t.Fatal(err)
+	}
+	pending := log.of(bus.ApprovalPending)
+	if len(pending) != 1 {
+		t.Fatalf("approval.pending = %+v", pending)
+	}
+	code := pending[0].Ref
+	var payload string
+	if err := rt.db.QueryRowContext(t.Context(), `SELECT payload_json FROM outbox WHERE idempotency_key = ?`, outbox.AlertPrefix+"approval:"+code+":0").Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	var out core.OutboundMessage
+	if err := json.Unmarshal([]byte(payload), &out); err != nil {
+		t.Fatal(err)
+	}
+	iv := out.Interactive
+	if iv == nil || iv.Kind != channels.InteractiveButtons || len(iv.Buttons) != 2 ||
+		iv.Buttons[0].ID != "aprobar "+code || iv.Buttons[1].ID != "denegar "+code || !strings.Contains(out.Text, "aprobar "+code) {
+		t.Fatalf("approval prompt = %+v", out)
+	}
+	if err := channels.ValidateInteractive(iv); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Cloud API flattens a button reply to "Title (id)"; the id is the command,
+// and the decision still goes through the origin-bound DecideFromMessage.
+func TestOwnerExecutive_ApprovalButtonReplyDecidesInDirectChatOnly(t *testing.T) {
+	_, _, rt, log := streamRuntime(t)
+	id, _ := approvalFixture(t, rt)
+	app, err := rt.approvals.Create(t.Context(), approvalRequest(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := core.InboundMessage{PlatformID: "btn-g", Channel: "fake", Account: "main", ChatID: "group-1", GroupID: "group-1", SenderID: "owner-1", Text: "Aprobar (aprobar " + app.ID + ")"}
+	direct := core.InboundMessage{PlatformID: "btn-1", Channel: "fake", Account: "main", ChatID: "owner-1", SenderID: "owner-1", Text: "Aprobar (aprobar " + app.ID + ")"}
+	for _, msg := range []core.InboundMessage{group, direct} {
+		if err := rt.receive(t.Context(), msg); err != nil {
+			t.Fatal(err)
+		}
+		items, err := rt.inbox.Claim(t.Context(), 5, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range items {
+			if it.Message.PlatformID != msg.PlatformID {
+				continue
+			}
+			if _, err := rt.handle(t.Context(), it); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := log.of(bus.ApprovalResolved)
+		if msg.GroupID != "" && len(got) != 0 {
+			t.Fatalf("group button reply decided an approval: %+v", got)
+		}
+		if msg.GroupID == "" && (len(got) != 1 || got[0].Reason != "approved" || got[0].Ref != app.ID) {
+			t.Fatalf("events = %+v", got)
+		}
+	}
 }
 
 var _ = context.Background

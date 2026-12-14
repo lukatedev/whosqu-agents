@@ -293,3 +293,20 @@ func TestHITL_ExecutionComesFromToolDefNotToolName(t *testing.T) {
 		t.Fatalf("DecideOwner execution: %v", err)
 	}
 }
+
+func TestHITL_ParseCommandAcceptsFlattenedButtonReply(t *testing.T) {
+	for text, want := range map[string]bool{
+		"Aprobar (aprobar AB12)": true,
+		"Denegar (denegar AB12)": false,
+	} {
+		code, approve, ok := hitl.ParseCommand(text)
+		if !ok || code != "AB12" || approve != want {
+			t.Fatalf("%q: %q %v %v", text, code, approve, ok)
+		}
+	}
+	for _, text := range []string{"Aprobar (AB12)", "Sí (1)", "aprobar (x) y", "(aprobar AB12) extra"} {
+		if _, _, ok := hitl.ParseCommand(text); ok {
+			t.Fatalf("%q parsed as a command", text)
+		}
+	}
+}

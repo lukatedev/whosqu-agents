@@ -609,9 +609,10 @@ func (rt *runtime) notifyApprovalPending(ctx context.Context, id core.Identity, 
 	}
 	a := pending[idx]
 	prompt := hitl.FormatPrompt(a)
+	buttons := approvalButtons(a.ID, prompt)
 	// Send approval prompt to owner alert destinations if configured, else to direct chat.
 	if rt.rtCfg.Alerts != nil && len(rt.rtCfg.Alerts.Destinations) > 0 {
-		if err := rt.SendAlert(ctx, "approval:"+a.ID, prompt); err != nil {
+		if err := rt.sendAlert(ctx, "approval:"+a.ID, prompt, buttons); err != nil {
 			rt.log.Warn("approval alert incomplete", "approval", approvalID)
 		}
 		return
@@ -624,10 +625,24 @@ func (rt *runtime) notifyApprovalPending(ctx context.Context, id core.Identity, 
 			Account:        msg.Account,
 			ChatID:         msg.ChatID,
 			Text:           prompt,
+			Interactive:    buttons,
 		}); err != nil {
 			rt.log.Warn("approval notification enqueue failed", "approval", approvalID, "error", rt.e.redact(err))
 		}
 	}
+}
+
+// approvalButtons ids are the exact chat commands, so a tap goes through the
+// same origin-bound DecideFromMessage as a typed reply. Channels without
+// buttons fall back to text, and the prompt already names both commands.
+func approvalButtons(code, prompt string) *core.Interactive {
+	iv := &core.Interactive{Kind: channels.InteractiveButtons, Body: prompt, Buttons: []core.InteractiveButton{
+		{ID: "aprobar " + code, Title: "Aprobar"}, {ID: "denegar " + code, Title: "Denegar"},
+	}}
+	if channels.ValidateInteractive(iv) != nil {
+		return nil
+	}
+	return iv
 }
 
 func (rt *runtime) resumeWaiting(ctx context.Context) error {

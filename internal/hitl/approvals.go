@@ -154,8 +154,13 @@ func FormatPrompt(a Approval) string {
 
 // ParseCommand parses an approval/denial command ("aprobar <CODE>", "approve <CODE>",
 // "denegar <CODE>", "deny <CODE>", "rechazar <CODE>").
+// A reply button flattened by the channel to "Title (id)" is parsed by its id.
 func ParseCommand(text string) (approvalID string, approve bool, ok bool) {
-	fields := strings.Fields(strings.TrimSpace(text))
+	text = strings.TrimSpace(text)
+	if open := strings.LastIndexByte(text, '('); open > 0 && strings.HasSuffix(text, ")") {
+		text = text[open+1 : len(text)-1]
+	}
+	fields := strings.Fields(text)
 	if len(fields) != 2 {
 		return "", false, false
 	}

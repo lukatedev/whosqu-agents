@@ -13,6 +13,10 @@ import (
 // SendAlert enqueues an operator alert to every configured alert destination of
 // the tenant, always passing through StagePreOutbound.
 func (rt *runtime) SendAlert(ctx context.Context, keySuffix, text string) error {
+	return rt.sendAlert(ctx, keySuffix, text, nil)
+}
+
+func (rt *runtime) sendAlert(ctx context.Context, keySuffix, text string, iv *core.Interactive) error {
 	if rt.rtCfg.Alerts == nil || len(rt.rtCfg.Alerts.Destinations) == 0 {
 		return nil
 	}
@@ -27,6 +31,7 @@ func (rt *runtime) SendAlert(ctx context.Context, keySuffix, text string) error 
 			Account:        d.Account,
 			ChatID:         d.Chat,
 			Text:           text,
+			Interactive:    iv,
 		}
 		if err := rt.send(ctx, id, msg); err != nil {
 			rt.log.Warn("owner alert enqueue failed", "outbox_key", key, "error", rt.e.redact(err))
