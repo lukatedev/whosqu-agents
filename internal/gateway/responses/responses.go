@@ -26,8 +26,11 @@ func New(baseURL, key string, client *http.Client) *Provider {
 func (*Provider) Name() string { return "responses" }
 
 type content struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	FileData string `json:"file_data,omitempty"`
 }
 
 type item struct {
@@ -44,7 +47,30 @@ type item struct {
 	Summary          json.RawMessage `json:"summary,omitempty"`
 }
 
-func input(req ext.ModelRequest, names httpx.Names) []item {
+// attachment converts an attachment to a Responses content item, or to a text
+// note when the type is unsupported, unreadable or not from the user.
+func attachment(ctx context.Context, req ext.ModelRequest, role core.Role, a *core.Attachment) content {
+	m := httpx.ResolveAttachment(ctx, req.Identity, a)
+	typ := "input_text"
+	if role == core.RoleAssistant {
+		typ = "output_text"
+	}
+	if m.Note == "" && role == core.RoleUser {
+		switch m.Kind {
+		case httpx.KindImage:
+			return content{Type: "input_image", ImageURL: m.DataURL()}
+		case httpx.KindPDF:
+			return content{Type: "input_file", Filename: m.Name, FileData: m.DataURL()}
+		}
+	}
+	note := m.Note
+	if note == "" {
+		note = "[" + string(m.Kind) + " omitted]"
+	}
+	return content{Type: typ, Text: note}
+}
+
+func input(ctx context.Context, req ext.ModelRequest, names httpx.Names) []item {
 	out := make([]item, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		for _, p := range m.Parts {
@@ -54,6 +80,9 @@ func input(req ext.ModelRequest, names httpx.Names) []item {
 				if ok && json.Unmarshal([]byte(raw), &w) == nil && w.Type == "reasoning" && w.EncryptedContent != "" {
 					out = append(out, item{Type: w.Type, ID: w.ID, Summary: w.Summary, EncryptedContent: w.EncryptedContent})
 				}
+			}
+			if p.Attachment != nil {
+				out = append(out, item{Type: "message", Role: string(m.Role), Content: []content{attachment(ctx, req, m.Role, p.Attachment)}})
 			}
 			if p.Text != "" {
 				typ := "input_text"
@@ -95,7 +124,7 @@ func (p *Provider) Generate(ctx context.Context, req ext.ModelRequest) (ext.Mode
 		return ext.ModelResponse{}, err
 	}
 	names := httpx.ToolNames(req)
-	body := map[string]any{"model": model, "input": input(req, names), "store": false,
+	body := map[string]any{"model": model, "input": input(ctx, req, names), "store": false,
 		"include": []string{"reasoning.encrypted_content"}}
 	if instructions := httpx.System(req); instructions != "" {
 		body["instructions"] = instructions

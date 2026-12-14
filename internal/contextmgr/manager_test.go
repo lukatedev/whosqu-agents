@@ -196,6 +196,56 @@ func TestContextMgr_RelativeTaintStrangerAndTenantProfilePrincipalValidation(t *
 	}
 }
 
+func TestContext_AgentLanguageInstruction(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "agent.db"), migrations.KindAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	tenant := core.TenantID("shop-lang")
+	prof := core.Profile{ID: "public", TenantID: tenant, Kind: core.ProfilePublic}
+	conv, err := session.NewStore(db).Conversation(ctx, core.InboundMessage{Channel: "fake", Account: "a", ChatID: "c"}, prof.ID, "cust-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := core.NewIdentity(tenant, prof, "cust-1", core.TrustCustomer, core.OriginDirect, conv, "turn-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		lang   string
+		follow bool
+		want   string
+	}{
+		"default":      {"", false, ""},
+		"fixed":        {"en-US", false, "Always reply in language en-US (BCP-47)."},
+		"customer":     {"", true, "Reply in the customer's language."},
+		"customer+tag": {"pt-BR", true, "Reply in the customer's language; use pt-BR when it is unclear."},
+	} {
+		mgr, err := contextmgr.New(contextmgr.Config{DB: db, Tenant: tenant, OutputRule: "RULE", Language: c.lang, ReplyInCustomerLanguage: c.follow})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Append(ctx, id, core.Message{Role: core.RoleUser, Parts: []core.Part{{Text: "hi", Trust: core.TrustCustomer}}}, false); err != nil {
+			t.Fatal(err)
+		}
+		p, err := mgr.Build(ctx, id, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.want == "" {
+			if p.SystemStatic != "RULE" {
+				t.Errorf("%s: default behaviour changed: %q", name, p.SystemStatic)
+			}
+			continue
+		}
+		if p.SystemStatic != "RULE\n\n"+c.want {
+			t.Errorf("%s: system prompt %q", name, p.SystemStatic)
+		}
+	}
+}
+
 func TestBusinessHours_ClosedAddsContextLine(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "agent.db"), migrations.KindAgent)

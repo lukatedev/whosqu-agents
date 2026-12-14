@@ -49,6 +49,9 @@ type TenantConfig struct {
 	Reviews Reviews
 	// Analyst is the daily background sales report; disabled by default.
 	Analyst Analyst
+	// Language and ReplyInCustomerLanguage drive the reply-language prompt line.
+	Language                string
+	ReplyInCustomerLanguage bool
 }
 
 // Snapshot is an immutable view of every tenant's configuration. Profiles and prompts of a
@@ -170,7 +173,7 @@ func (l *Loader) loadTenant(id core.TenantID) (TenantConfig, error) {
 	if err != nil {
 		return TenantConfig{}, err
 	}
-	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Briefing: a.Briefing, Reviews: a.Reviews, Analyst: a.Analyst, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
+	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Briefing: a.Briefing, Reviews: a.Reviews, Analyst: a.Analyst, Language: a.Language, ReplyInCustomerLanguage: a.ReplyInCustomerLanguage, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
 	for _, p := range a.Profiles {
 		in, err := l.home.Instructions(id, p.ID)
 		if err != nil {

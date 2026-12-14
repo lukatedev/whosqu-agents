@@ -27,22 +27,27 @@ const (
 var (
 	modelRef = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
 	toolName = regexp.MustCompile(`^([a-z][a-z0-9_]{0,63}|mcp:[a-z0-9][a-z0-9_-]{0,63}:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})$`)
-	listName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@+/-]{0,127}$`)
+	// languageTag is a conservative BCP-47 shape: language, script, region and variants.
+	languageTag = regexp.MustCompile(`^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-([A-Za-z]{2}|[0-9]{3}))?(-([A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*$`)
+	listName    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@+/-]{0,127}$`)
 )
 
 // agentFile is the strict shape of agents/<tenant>/agent.yaml.
 type agentFile struct {
-	Name     string                 `yaml:"name"`
-	Timezone string                 `yaml:"timezone"`
-	Plan     string                 `yaml:"plan"`
-	Lead     bool                   `yaml:"lead"`
-	Profiles map[string]profileFile `yaml:"profiles"`
-	Payments *paymentsFile          `yaml:"payments"`
-	Urgency  *urgencyFile           `yaml:"urgency"`
-	FollowUp *followUpFile          `yaml:"followup"`
-	Briefing *briefingFile          `yaml:"briefing"`
-	Reviews  *reviewsFile           `yaml:"reviews"`
-	Analyst  *analystFile           `yaml:"analyst"`
+	Name     string `yaml:"name"`
+	Timezone string `yaml:"timezone"`
+	Plan     string `yaml:"plan"`
+	Lead     bool   `yaml:"lead"`
+	// Language is a BCP-47 tag for replies; empty keeps the default (Spanish).
+	Language                string                 `yaml:"language"`
+	ReplyInCustomerLanguage bool                   `yaml:"reply_in_customer_language"`
+	Profiles                map[string]profileFile `yaml:"profiles"`
+	Payments                *paymentsFile          `yaml:"payments"`
+	Urgency                 *urgencyFile           `yaml:"urgency"`
+	FollowUp                *followUpFile          `yaml:"followup"`
+	Briefing                *briefingFile          `yaml:"briefing"`
+	Reviews                 *reviewsFile           `yaml:"reviews"`
+	Analyst                 *analystFile           `yaml:"analyst"`
 }
 
 type profileFile struct {
@@ -62,6 +67,10 @@ type profileFile struct {
 type Agent struct {
 	Tenant   core.Tenant
 	Profiles []core.Profile // sorted by id
+	// Language is the validated BCP-47 reply language; empty keeps the default.
+	Language string
+	// ReplyInCustomerLanguage makes the agent answer in the customer's language.
+	ReplyInCustomerLanguage bool
 	// Payments is nil when agent.yaml has no payments block.
 	Payments *Payments
 	// Urgency detects urgent inbound messages; the zero value uses the default list.
@@ -115,7 +124,11 @@ func ParseAgent(id core.TenantID, data []byte) (Agent, error) {
 	if len(f.Profiles) == 0 || len(f.Profiles) > maxProfiles {
 		return Agent{}, fmt.Errorf("agent.yaml: between 1 and %d profiles required", maxProfiles)
 	}
-	a := Agent{Tenant: core.Tenant{ID: id, Name: f.Name, Timezone: f.Timezone, Lead: f.Lead, Plan: f.Plan}}
+	if f.Language != "" && !languageTag.MatchString(f.Language) {
+		return Agent{}, fmt.Errorf("agent.yaml: language %q must be a BCP-47 tag such as es-CO or en", f.Language)
+	}
+	a := Agent{Tenant: core.Tenant{ID: id, Name: f.Name, Timezone: f.Timezone, Lead: f.Lead, Plan: f.Plan},
+		Language: f.Language, ReplyInCustomerLanguage: f.ReplyInCustomerLanguage}
 	for pid, pf := range f.Profiles {
 		p, err := buildProfile(id, pid, pf)
 		if err != nil {

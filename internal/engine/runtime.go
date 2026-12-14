@@ -256,6 +256,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 			Logger:                 e.opts.Log.With("tenant", string(tid)),
 			AllowLoopbackEndpoints: e.opts.AllowLoopbackProviders,
 			TurnSpend:              turnSpend,
+			Attachments:            media.Reader(e.opts.Home),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("engine: gateway %s: %w", tid, err)
@@ -361,18 +362,20 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		summ = contextmgr.GatewaySummarizer(gw, profiles[profileIDs[0]].Models)
 	}
 	ctxMgr, err := contextmgr.New(contextmgr.Config{
-		DB:         db,
-		Tenant:     tid,
-		Source:     &runtimeContextSource{rt: rt},
-		Summarize:  summ,
-		OutputRule: replyguard.OutputRule,
-		Location:   loc,
-		Closed:     rt.closedNotice,
-		Hint:       orderHint(db),
-		IdleReset:  rtCfg.Memory.IdleReset,
-		DailyReset: rtCfg.Memory.DailyReset,
-		ResetHour:  rtCfg.Memory.ResetHour,
-		KeepTurns:  rtCfg.Memory.KeepTurns,
+		DB:                      db,
+		Tenant:                  tid,
+		Source:                  &runtimeContextSource{rt: rt},
+		Summarize:               summ,
+		OutputRule:              replyguard.OutputRule,
+		Location:                loc,
+		Language:                tCfg.Language,
+		ReplyInCustomerLanguage: tCfg.ReplyInCustomerLanguage,
+		Closed:                  rt.closedNotice,
+		Hint:                    orderHint(db),
+		IdleReset:               rtCfg.Memory.IdleReset,
+		DailyReset:              rtCfg.Memory.DailyReset,
+		ResetHour:               rtCfg.Memory.ResetHour,
+		KeepTurns:               rtCfg.Memory.KeepTurns,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("engine: contextmgr %s: %w", tid, err)

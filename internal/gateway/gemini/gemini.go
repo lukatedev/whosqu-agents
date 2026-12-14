@@ -38,6 +38,12 @@ type part struct {
 	ThoughtSignature string            `json:"thoughtSignature,omitempty"`
 	FunctionCall     *functionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *functionResponse `json:"functionResponse,omitempty"`
+	InlineData       *inlineData       `json:"inlineData,omitempty"`
+}
+
+type inlineData struct {
+	MIMEType string `json:"mimeType"`
+	Data     string `json:"data"`
 }
 
 type functionCall struct {
@@ -67,7 +73,7 @@ func endpoint(model, method string) (string, error) {
 	return "/models/" + model + ":" + method, nil
 }
 
-func (*Provider) contents(req ext.ModelRequest, names httpx.Names) []content {
+func (*Provider) contents(ctx context.Context, req ext.ModelRequest, names httpx.Names) []content {
 	messages := make([]content, 0, len(req.Messages))
 	for _, message := range req.Messages {
 		out := content{Role: "user"}
@@ -93,6 +99,13 @@ func (*Provider) contents(req ext.ModelRequest, names httpx.Names) []content {
 					Response: map[string]any{"output": p.ToolResult.Content, "is_error": p.ToolResult.IsError}}
 				if !strings.HasPrefix(p.ToolResult.CallID, "gemini-local-") {
 					wire.FunctionResponse.ID = p.ToolResult.CallID
+				}
+			case p.Attachment != nil:
+				m := httpx.ResolveAttachment(ctx, req.Identity, p.Attachment)
+				if m.Note != "" {
+					wire.Text = m.Note
+				} else {
+					wire.InlineData = &inlineData{MIMEType: m.MIME, Data: m.Base64()}
 				}
 			case p.Text != "":
 				wire.Text = p.Text
@@ -135,7 +148,7 @@ func (p *Provider) Generate(ctx context.Context, req ext.ModelRequest) (ext.Mode
 		return ext.ModelResponse{}, err
 	}
 	names := httpx.ToolNames(req)
-	body := map[string]any{"contents": p.contents(req, names)}
+	body := map[string]any{"contents": p.contents(ctx, req, names)}
 	if system := httpx.System(req); system != "" {
 		body["systemInstruction"] = content{Parts: []part{{Text: system}}}
 	}

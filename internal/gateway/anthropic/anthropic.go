@@ -33,8 +33,15 @@ type cacheControl struct {
 	Type string `json:"type"`
 }
 
+type source struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
 type block struct {
 	Type         string          `json:"type"`
+	Source       *source         `json:"source,omitempty"`
 	Text         string          `json:"text,omitempty"`
 	ID           string          `json:"id,omitempty"`
 	Name         string          `json:"name,omitempty"`
@@ -53,7 +60,7 @@ type message struct {
 	Content []block `json:"content"`
 }
 
-func messages(req ext.ModelRequest, names httpx.Names) []message {
+func messages(ctx context.Context, req ext.ModelRequest, names httpx.Names) []message {
 	out := make([]message, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		next := message{Role: "user"}
@@ -74,6 +81,8 @@ func messages(req ext.ModelRequest, names httpx.Names) []message {
 				b = block{Type: "tool_use", ID: p.ToolCall.ID, Name: names.Wire(p.ToolCall.Name), Input: args}
 			case p.ToolResult != nil:
 				b = block{Type: "tool_result", ToolUseID: p.ToolResult.CallID, Content: &p.ToolResult.Content, IsError: p.ToolResult.IsError}
+			case p.Attachment != nil:
+				b = attachment(ctx, req, next.Role, p.Attachment)
 			case p.Text != "":
 				b = block{Type: "text", Text: p.Text}
 			default:
@@ -91,6 +100,25 @@ func messages(req ext.ModelRequest, names httpx.Names) []message {
 		}
 	}
 	return out
+}
+
+// attachment converts an attachment to an image or document block. Audio and
+// anything unreadable or unsupported becomes a text note.
+func attachment(ctx context.Context, req ext.ModelRequest, role string, a *core.Attachment) block {
+	m := httpx.ResolveAttachment(ctx, req.Identity, a)
+	if m.Note == "" && role == "user" {
+		switch m.Kind {
+		case httpx.KindImage:
+			return block{Type: "image", Source: &source{Type: "base64", MediaType: m.MIME, Data: m.Base64()}}
+		case httpx.KindPDF:
+			return block{Type: "document", Source: &source{Type: "base64", MediaType: m.MIME, Data: m.Base64()}}
+		}
+	}
+	note := m.Note
+	if note == "" {
+		note = "[" + string(m.Kind) + " omitted]"
+	}
+	return block{Type: "text", Text: note}
 }
 
 type generation struct {
@@ -116,7 +144,7 @@ func (p *Provider) Generate(ctx context.Context, req ext.ModelRequest) (ext.Mode
 	if maxOutput <= 0 {
 		maxOutput = 4096
 	}
-	body := map[string]any{"model": model, "messages": messages(req, names), "max_tokens": maxOutput}
+	body := map[string]any{"model": model, "messages": messages(ctx, req, names), "max_tokens": maxOutput}
 	cache := &cacheControl{Type: "ephemeral"}
 	var system []block
 	if req.SystemStatic != "" {

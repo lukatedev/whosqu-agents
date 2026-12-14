@@ -3,6 +3,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -49,12 +50,46 @@ type call struct {
 type message struct {
 	Role       string  `json:"role"`
 	Content    *string `json:"content,omitempty"`
+	Parts      []any   `json:"-"`
 	ToolCallID string  `json:"tool_call_id,omitempty"`
 	ToolCalls  []call  `json:"tool_calls,omitempty"`
 	Reasoning  string  `json:"reasoning_content,omitempty"`
 }
 
-func (p *Provider) messages(req ext.ModelRequest, names httpx.Names) []message {
+// MarshalJSON sends Parts as the multimodal content array when present.
+func (m message) MarshalJSON() ([]byte, error) {
+	type plain message
+	if len(m.Parts) == 0 {
+		return json.Marshal(plain(m))
+	}
+	return json.Marshal(struct {
+		plain
+		Content []any `json:"content"`
+	}{plain(m), m.Parts})
+}
+
+// media converts an attachment to a chat content part, or to a text note when
+// this dialect cannot carry it.
+func media(ctx context.Context, req ext.ModelRequest, role core.Role, a *core.Attachment) (part any, note string) {
+	m := httpx.ResolveAttachment(ctx, req.Identity, a)
+	if m.Note != "" || role != core.RoleUser {
+		if m.Note == "" {
+			m.Note = "[attachment omitted]"
+		}
+		return nil, m.Note
+	}
+	switch {
+	case m.Kind == httpx.KindImage:
+		return map[string]any{"type": "image_url", "image_url": map[string]string{"url": m.DataURL()}}, ""
+	case m.Kind == httpx.KindAudio && m.MIME == "audio/wav":
+		return map[string]any{"type": "input_audio", "input_audio": map[string]string{"data": m.Base64(), "format": "wav"}}, ""
+	case m.Kind == httpx.KindAudio && m.MIME == "audio/mpeg":
+		return map[string]any{"type": "input_audio", "input_audio": map[string]string{"data": m.Base64(), "format": "mp3"}}, ""
+	}
+	return nil, "[" + string(m.Kind) + " omitted]"
+}
+
+func (p *Provider) messages(ctx context.Context, req ext.ModelRequest, names httpx.Names) []message {
 	var out []message
 	if system := httpx.System(req); system != "" {
 		out = append(out, message{Role: "system", Content: &system})
@@ -62,7 +97,18 @@ func (p *Provider) messages(req ext.ModelRequest, names httpx.Names) []message {
 	for _, m := range req.Messages {
 		next := message{Role: string(m.Role)}
 		var text strings.Builder
+		var rich []any
 		for _, part := range m.Parts {
+			if part.Attachment != nil {
+				item, note := media(ctx, req, m.Role, part.Attachment)
+				if item != nil {
+					rich = append(rich, item)
+				} else {
+					text.WriteString(note)
+					rich = append(rich, map[string]string{"type": "text", "text": note})
+				}
+				continue
+			}
 			if part.ToolResult != nil {
 				out = append(out, message{Role: "tool", ToolCallID: part.ToolResult.CallID, Content: &part.ToolResult.Content})
 				continue
@@ -78,12 +124,23 @@ func (p *Provider) messages(req ext.ModelRequest, names httpx.Names) []message {
 				}
 			}
 			text.WriteString(part.Text)
+			if part.Text != "" {
+				rich = append(rich, map[string]string{"type": "text", "text": part.Text})
+			}
 		}
-		if text.Len() != 0 {
+		hasMedia := false
+		for _, r := range rich {
+			if _, isText := r.(map[string]string); !isText {
+				hasMedia = true
+			}
+		}
+		if hasMedia {
+			next.Parts = rich
+		} else if text.Len() != 0 {
 			s := text.String()
 			next.Content = &s
 		}
-		if next.Content != nil || len(next.ToolCalls) > 0 || next.Reasoning != "" {
+		if next.Content != nil || len(next.Parts) > 0 || len(next.ToolCalls) > 0 || next.Reasoning != "" {
 			out = append(out, next)
 		}
 	}
@@ -114,7 +171,7 @@ func (p *Provider) Generate(ctx context.Context, req ext.ModelRequest) (ext.Mode
 		return ext.ModelResponse{}, err
 	}
 	names := httpx.ToolNames(req)
-	body := map[string]any{"model": model, "messages": p.messages(req, names), "stream": false}
+	body := map[string]any{"model": model, "messages": p.messages(ctx, req, names), "stream": false}
 	if req.MaxOutputTokens > 0 {
 		field := "max_completion_tokens"
 		if p.legacy {

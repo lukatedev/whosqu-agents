@@ -99,6 +99,25 @@ type Config struct {
 	// that a draft order is open), or "". It is engine-written text, never
 	// customer content. Errors are not fatal: no hint is added.
 	Hint func(ctx context.Context, id core.Identity) string
+	// Language is the agent's BCP-47 reply language; empty keeps the default
+	// behaviour. ReplyInCustomerLanguage makes the agent follow the customer.
+	// Both come from validated agent.yaml.
+	Language                string
+	ReplyInCustomerLanguage bool
+}
+
+// LanguageInstruction returns the one system-prompt line for a language
+// policy, or "" when none is configured. The tag is validated at config load.
+func LanguageInstruction(tag string, followCustomer bool) string {
+	switch {
+	case followCustomer && tag != "":
+		return "Reply in the customer's language; use " + tag + " when it is unclear."
+	case followCustomer:
+		return "Reply in the customer's language."
+	case tag != "":
+		return "Always reply in language " + tag + " (BCP-47)."
+	}
+	return ""
 }
 
 type manager struct {
@@ -507,7 +526,7 @@ func tokens(msgs []core.Message) (n int) {
 
 func textPart(text string, trust core.Trust) core.Part { return core.Part{Text: text, Trust: trust} }
 
-func buildSystemStatic(s Static, fallbackOutputRule string) string {
+func buildSystemStatic(s Static, fallbackOutputRule, languageLine string) string {
 	var b []string
 	for _, v := range []string{s.GlobalRules, s.AgentRules, s.Persona, s.ProfileRules, s.Tone} {
 		if v = strings.TrimSpace(v); v != "" {
@@ -527,6 +546,9 @@ func buildSystemStatic(s Static, fallbackOutputRule string) string {
 	}
 	if rule != "" {
 		b = append(b, rule)
+	}
+	if languageLine != "" {
+		b = append(b, languageLine)
 	}
 	return strings.Join(b, "\n\n")
 }
@@ -583,13 +605,14 @@ func (m *manager) Build(ctx context.Context, id core.Identity, maxTokens int) (P
 			dynamicParts = append(dynamicParts, line)
 		}
 	}
-	p.SystemStatic = buildSystemStatic(Static{}, m.cfg.OutputRule)
+	language := LanguageInstruction(m.cfg.Language, m.cfg.ReplyInCustomerLanguage)
+	p.SystemStatic = buildSystemStatic(Static{}, m.cfg.OutputRule, language)
 	if m.cfg.Source != nil {
 		st, err := m.cfg.Source.Static(ctx, id)
 		if err != nil {
 			return p, fmt.Errorf("contextmgr: static prompt: %w", err)
 		}
-		p.SystemStatic = buildSystemStatic(st, m.cfg.OutputRule)
+		p.SystemStatic = buildSystemStatic(st, m.cfg.OutputRule, language)
 
 		pinned, err := m.cfg.Source.Pinned(ctx, id)
 		if err != nil {

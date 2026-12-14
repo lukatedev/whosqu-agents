@@ -338,12 +338,14 @@ func (rt *runtime) newSandbox(ctx context.Context, db *sql.DB, real bool) (*simS
 	simReg := &simRegistry{inner: reg, rec: rec}
 
 	ctxMgr, err := contextmgr.New(contextmgr.Config{
-		DB:         db,
-		Tenant:     tid,
-		Source:     &simContextSource{rt: rt},
-		OutputRule: replyguard.OutputRule,
-		Location:   rt.loc,
-		KeepTurns:  rt.rtCfg.Memory.KeepTurns,
+		DB:                      db,
+		Tenant:                  tid,
+		Source:                  &simContextSource{rt: rt},
+		OutputRule:              replyguard.OutputRule,
+		Location:                rt.loc,
+		Language:                rt.tCfg.Language,
+		ReplyInCustomerLanguage: rt.tCfg.ReplyInCustomerLanguage,
+		KeepTurns:               rt.rtCfg.Memory.KeepTurns,
 	})
 	if err != nil {
 		return nil, err

@@ -96,6 +96,45 @@ func ContactDir(principal core.PrincipalID) string {
 	return path.Join("files", "in", name)
 }
 
+var storedName = regexp.MustCompile(`^[0-9a-f]{64}\.[a-z0-9]{2,5}$`)
+
+// Reader returns the confined reader a gateway uses to load stored attachments
+// for the model. Only files that Prepare stored for the calling identity's own
+// principal are readable: the path must be exactly ContactDir/<hash>.<ext>,
+// the read goes through the tenant root (no symlinks, no "..").
+func Reader(home storage.Home) func(context.Context, core.Identity, core.Attachment, int64) ([]byte, error) {
+	return func(_ context.Context, id core.Identity, att core.Attachment, limit int64) ([]byte, error) {
+		dirPath := ContactDir(id.Principal)
+		name := path.Base(att.Path)
+		if !id.Valid() || home == nil || att.Path != path.Join(dirPath, name) || !storedName.MatchString(name) {
+			return nil, core.ErrPermissionDenied
+		}
+		tenant, err := home.TenantSubRoot(id.Tenant, ".")
+		if err != nil {
+			return nil, err
+		}
+		defer tenant.Close()
+		dir, err := storage.OpenDir(tenant, dirPath, false)
+		if err != nil {
+			return nil, err
+		}
+		defer dir.Close()
+		f, err := storage.OpenRegular(dir, name, os.O_RDONLY)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > limit {
+			return nil, ErrTooLarge
+		}
+		return data, nil
+	}
+}
+
 // Prepare returns untrusted parts from channel-provided file content.
 func (p *Processor) Prepare(ctx context.Context, id core.Identity, msg core.InboundMessage) ([]core.Part, error) {
 	if !id.Valid() || id.Tenant != p.cfg.Tenant {

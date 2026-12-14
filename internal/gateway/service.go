@@ -44,6 +44,10 @@ type Config struct {
 	// TurnSpend, when set, receives the settled cost of every model call that carries a turn,
 	// so policy quotas can read per-turn spend.
 	TurnSpend *budget.TurnSpend
+
+	// Attachments loads stored attachment bytes for providers that accept
+	// media. Nil sends attachments as text notes only.
+	Attachments httpx.AttachmentReader
 }
 
 type profileKey struct {
@@ -67,13 +71,14 @@ type Service struct {
 	mu             sync.Mutex
 	groundingUntil map[profileKey]time.Time
 	turnSpend      *budget.TurnSpend
+	attachments    httpx.AttachmentReader
 }
 
 func New(cfg Config) (*Service, error) {
 	s := &Service{tenants: make(map[core.TenantID]TenantConfig), profiles: make(map[profileKey]core.Profile),
 		providers: make(map[core.TenantID]map[string]ProviderSpec), prices: maps.Clone(cfg.Prices), local: maps.Clone(cfg.LocalEmbedders),
 		secrets: cfg.Secrets, factories: make(map[string]ext.ProviderFactory), hooks: make(map[ext.HookStage][]ext.Hook),
-		turnSpend: cfg.TurnSpend, fair: cfg.Fair, cooldown: cfg.GroundingCooldown, groundingUntil: make(map[profileKey]time.Time),
+		turnSpend: cfg.TurnSpend, attachments: cfg.Attachments, fair: cfg.Fair, cooldown: cfg.GroundingCooldown, groundingUntil: make(map[profileKey]time.Time),
 		log: cfg.Logger, client: &http.Client{Transport: httpx.Transport(cfg.AllowLoopbackEndpoints)}}
 	if s.log == nil {
 		s.log = slog.Default()
@@ -395,7 +400,16 @@ func (s *Service) generate(ctx context.Context, profile core.Profile, req ext.Mo
 	if err != nil {
 		return ext.ModelResponse{}, err
 	}
-	estimate := core.Usage{InputTokens: len(payload), OutputTokens: req.MaxOutputTokens}
+	inline := 0
+	for _, m := range req.Messages {
+		for _, p := range m.Parts {
+			if p.Attachment != nil && p.Attachment.Size > 0 {
+				inline += int(min(p.Attachment.Size, httpx.MaxAudioBytes)) * 4 / 3
+			}
+		}
+	}
+	ctx = httpx.WithAttachmentReader(ctx, s.attachments)
+	estimate := core.Usage{InputTokens: len(payload) + inline, OutputTokens: req.MaxOutputTokens}
 	searches := 0
 	if req.Grounding {
 		searches = 1
