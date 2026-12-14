@@ -589,7 +589,7 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 				ReplyTo:        msg.PlatformID,
 				Text:           replyText,
 			}
-			if err := rt.send(ctx, id, outMsg); err != nil {
+			if err := rt.sendReply(ctx, id, msg, outMsg); err != nil {
 				return false, errors.Join(err, rt.setTurnState(ctx, turnID, session.Failed, err.Error()))
 			}
 		}

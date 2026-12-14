@@ -51,6 +51,8 @@ type TenantConfig struct {
 	Analyst Analyst
 	// CatalogAutotag is the model tagging of catalog images; disabled by default.
 	CatalogAutotag CatalogAutotag
+	// VoiceReplies answers voice notes with voice notes; disabled by default.
+	VoiceReplies VoiceReplies
 	// Language and ReplyInCustomerLanguage drive the reply-language prompt line.
 	Language                string
 	ReplyInCustomerLanguage bool
@@ -170,12 +172,19 @@ func (l *Loader) Reload(ctx context.Context) (*Snapshot, error) {
 	return next, errors.Join(errs...)
 }
 
+// tenantConfigOf copies the tenant-level settings of a; profiles are added by the loader.
+func tenantConfigOf(a Agent) TenantConfig {
+	return TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Briefing: a.Briefing,
+		Reviews: a.Reviews, Analyst: a.Analyst, CatalogAutotag: a.CatalogAutotag, VoiceReplies: a.VoiceReplies, Language: a.Language,
+		ReplyInCustomerLanguage: a.ReplyInCustomerLanguage, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
+}
+
 func (l *Loader) loadTenant(id core.TenantID) (TenantConfig, error) {
 	a, err := l.home.LoadAgent(id)
 	if err != nil {
 		return TenantConfig{}, err
 	}
-	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Briefing: a.Briefing, Reviews: a.Reviews, Analyst: a.Analyst, CatalogAutotag: a.CatalogAutotag, Language: a.Language, ReplyInCustomerLanguage: a.ReplyInCustomerLanguage, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
+	tc := tenantConfigOf(a)
 	for _, p := range a.Profiles {
 		in, err := l.home.Instructions(id, p.ID)
 		if err != nil {
