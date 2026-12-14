@@ -374,6 +374,17 @@ func (c *Channel) Send(ctx context.Context, msg core.OutboundMessage) (string, e
 	if msg.Template != nil {
 		return c.sendTemplate(ctx, msg)
 	}
+	if msg.Interactive != nil {
+		if err := channels.ValidateInteractive(msg.Interactive); err != nil {
+			return "", errors.Join(channels.ErrPermanent, err)
+		}
+		if err := c.checkWindow(ctx, msg.ChatID); err != nil {
+			return "", err
+		}
+		return c.resume.Send(ctx, msg.IdempotencyKey, 1, func(int) (string, error) {
+			return c.sendInteractive(ctx, msg.ChatID, msg.ReplyTo, msg.Interactive)
+		})
+	}
 	pieces := plan(msg)
 	if len(pieces) == 0 {
 		return "", errors.Join(channels.ErrPermanent, errors.New("cloudapi: empty message"))
@@ -401,6 +412,76 @@ func (c *Channel) sendText(ctx context.Context, chatID, replyTo, text string) (s
 	}
 	payload["type"] = "text"
 	payload["text"] = map[string]any{"body": text}
+	return c.postMessage(ctx, chatID, payload, kindService)
+}
+
+func (c *Channel) sendInteractive(ctx context.Context, chatID, replyTo string, iv *core.Interactive) (string, error) {
+	payload := c.baseOutbound(chatID)
+	if replyTo != "" {
+		payload["context"] = map[string]string{"message_id": replyTo}
+	}
+	interactive := map[string]any{
+		"body": map[string]any{"text": strings.TrimSpace(iv.Body)},
+	}
+	if h := strings.TrimSpace(iv.Header); h != "" {
+		interactive["header"] = map[string]any{"type": "text", "text": h}
+	}
+	if f := strings.TrimSpace(iv.Footer); f != "" {
+		interactive["footer"] = map[string]any{"text": f}
+	}
+	switch iv.Kind {
+	case channels.InteractiveButtons:
+		interactive["type"] = "button"
+		btns := make([]map[string]any, 0, len(iv.Buttons))
+		for _, b := range iv.Buttons {
+			btns = append(btns, map[string]any{
+				"type": "reply",
+				"reply": map[string]string{
+					"id":    strings.TrimSpace(b.ID),
+					"title": strings.TrimSpace(b.Title),
+				},
+			})
+		}
+		interactive["action"] = map[string]any{"buttons": btns}
+	case channels.InteractiveList:
+		interactive["type"] = "list"
+		sections := make([]map[string]any, 0, len(iv.Sections))
+		for _, s := range iv.Sections {
+			rows := make([]map[string]any, 0, len(s.Rows))
+			for _, r := range s.Rows {
+				row := map[string]any{
+					"id":    strings.TrimSpace(r.ID),
+					"title": strings.TrimSpace(r.Title),
+				}
+				if d := strings.TrimSpace(r.Description); d != "" {
+					row["description"] = d
+				}
+				rows = append(rows, row)
+			}
+			sec := map[string]any{"rows": rows}
+			if t := strings.TrimSpace(s.Title); t != "" {
+				sec["title"] = t
+			}
+			sections = append(sections, sec)
+		}
+		interactive["action"] = map[string]any{
+			"button":   strings.TrimSpace(iv.ButtonText),
+			"sections": sections,
+		}
+	case channels.InteractiveCTAURL:
+		interactive["type"] = "cta_url"
+		interactive["action"] = map[string]any{
+			"name": "cta_url",
+			"parameters": map[string]string{
+				"display_text": strings.TrimSpace(iv.ButtonText),
+				"url":          strings.TrimSpace(iv.URL),
+			},
+		}
+	default:
+		return "", errors.Join(channels.ErrPermanent, errors.New("cloudapi: unsupported interactive kind"))
+	}
+	payload["type"] = "interactive"
+	payload["interactive"] = interactive
 	return c.postMessage(ctx, chatID, payload, kindService)
 }
 

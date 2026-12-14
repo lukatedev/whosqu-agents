@@ -87,10 +87,11 @@ type OutboundFilesSpec struct {
 	MaxMB int      `yaml:"max_mb,omitempty" json:"max_mb,omitempty"`
 }
 
-// OutboundSpec configures send_message and send_file limits.
+// OutboundSpec configures send_message, send_file and send_options limits.
 type OutboundSpec struct {
-	Files   OutboundFilesSpec `yaml:"files,omitempty" json:"files,omitempty"`
-	PerHour int               `yaml:"per_hour,omitempty" json:"per_hour,omitempty"`
+	Files      OutboundFilesSpec `yaml:"files,omitempty" json:"files,omitempty"`
+	PerHour    int               `yaml:"per_hour,omitempty" json:"per_hour,omitempty"`
+	CTADomains []string          `yaml:"cta_domains,omitempty" json:"cta_domains,omitempty"`
 }
 
 // ConsentSpec configures public-profile privacy consent prompts and Ley 1581
@@ -318,6 +319,12 @@ func (c *RuntimeConfig) Validate() error {
 	for _, dir := range c.Outbound.Files.Dirs {
 		if _, err := config.CleanRel(dir); err != nil {
 			return fmt.Errorf("runtime.yaml: outbound.files.dirs %q: %w", dir, err)
+		}
+	}
+	for _, dom := range c.Outbound.CTADomains {
+		d := strings.TrimSpace(dom)
+		if d == "" || strings.ContainsAny(d, ":/ \t\r\n") {
+			return fmt.Errorf("runtime.yaml: outbound.cta_domains %q: invalid domain", dom)
 		}
 	}
 	for _, src := range c.PriceGuard.Sources {

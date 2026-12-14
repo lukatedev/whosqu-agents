@@ -450,11 +450,12 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		Profiles:  profiles,
 		SearXNG:   searx,
 		Outbound: &builtin.Outbound{
-			Send:     rt.send,
-			Accounts: accounts,
-			Files:    outFiles,
-			PerHour:  rtCfg.Outbound.PerHour,
-			Approval: hitlDB,
+			Send:       rt.send,
+			Accounts:   accounts,
+			Files:      outFiles,
+			PerHour:    rtCfg.Outbound.PerHour,
+			Approval:   hitlDB,
+			CTADomains: rtCfg.Outbound.CTADomains,
 			Audit: func(ctx context.Context, id core.Identity, d core.Decision, reason string) error {
 				return auditLog.Record(ctx, audit.Event{Identity: id, Stage: "outbound_tool", Decision: d, Reason: reason})
 			},
@@ -480,7 +481,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	if tCfg.Payments != nil {
 		orderCurrency = tCfg.Payments.Currency
 	}
-	deps.Orders = ordersDeps(e.opts.Home, tid, rtCfg.PriceGuard.Sources, orderCurrency, e.publishOrderEvent(tid))
+	deps.Orders = ordersDeps(e.opts.Home, tid, tCfg.Tenant.Name, rtCfg.PriceGuard.Sources, orderCurrency, e.publishOrderEvent(tid), outGuard, rt.send)
 	if err := assemble.RegisterBuiltinTools(reg, deps, rtCfg.DisableSearchFallback()); err != nil {
 		return nil, fmt.Errorf("engine: tools %s: %w", tid, err)
 	}

@@ -339,14 +339,27 @@ func extractContent(m webhookMessage) (string, []core.Attachment) {
 	case "sticker":
 		return "", mediaSlice(m.Sticker)
 	case "button":
-		return m.Button.Text, nil
+		return interactiveReplyText(m.Button.Text, m.Button.Payload), nil
 	case "interactive":
-		if m.Interactive.ButtonReply.Title != "" {
-			return m.Interactive.ButtonReply.Title, nil
+		if m.Interactive.ButtonReply.Title != "" || m.Interactive.ButtonReply.ID != "" {
+			return interactiveReplyText(m.Interactive.ButtonReply.Title, m.Interactive.ButtonReply.ID), nil
 		}
-		return m.Interactive.ListReply.Title, nil
+		return interactiveReplyText(m.Interactive.ListReply.Title, m.Interactive.ListReply.ID), nil
 	default:
 		return "", nil
+	}
+}
+
+func interactiveReplyText(title, id string) string {
+	title = strings.TrimSpace(title)
+	id = strings.TrimSpace(id)
+	switch {
+	case title != "" && id != "" && title != id:
+		return title + " (" + id + ")"
+	case title != "":
+		return title
+	default:
+		return id
 	}
 }
 
@@ -422,13 +435,17 @@ type webhookMessage struct {
 	Document *webhookMedia `json:"document"`
 	Sticker  *webhookMedia `json:"sticker"`
 	Button   struct {
-		Text string `json:"text"`
+		Text    string `json:"text"`
+		Payload string `json:"payload"`
 	} `json:"button"`
 	Interactive struct {
+		Type        string `json:"type"`
 		ButtonReply struct {
+			ID    string `json:"id"`
 			Title string `json:"title"`
 		} `json:"button_reply"`
 		ListReply struct {
+			ID    string `json:"id"`
 			Title string `json:"title"`
 		} `json:"list_reply"`
 	} `json:"interactive"`

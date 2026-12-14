@@ -9,6 +9,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/orders"
+	"github.com/lukatedev/whosqu-agents/internal/outbound"
 	"github.com/lukatedev/whosqu-agents/internal/tools/builtin"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
@@ -31,8 +32,17 @@ func ordersCatalog(home config.Home, tid core.TenantID, sources []string) func(c
 	}
 }
 
-// ordersDeps wires the order and appointment tools. publish may be nil.
-func ordersDeps(home config.Home, tid core.TenantID, sources []string, currency string, publish func(context.Context, core.Identity, string, string, string)) *builtin.Orders {
+// ordersDeps wires the order and appointment tools. publish, guard and send may be nil.
+func ordersDeps(
+	home config.Home,
+	tid core.TenantID,
+	fallbackName string,
+	sources []string,
+	currency string,
+	publish func(context.Context, core.Identity, string, string, string),
+	guard outbound.AttachmentGuard,
+	send func(context.Context, core.Identity, core.OutboundMessage) error,
+) *builtin.Orders {
 	return &builtin.Orders{
 		Catalog:  ordersCatalog(home, tid, sources),
 		Currency: currency,
@@ -43,7 +53,16 @@ func ordersDeps(home config.Home, tid core.TenantID, sources []string, currency 
 			}
 			return b.Hours, true
 		},
+		BusinessName: func() string {
+			if b, err := home.Business(tid); err == nil && strings.TrimSpace(b.Name) != "" {
+				return b.Name
+			}
+			return fallbackName
+		},
 		Publish: publish,
+		Home:    home,
+		Guard:   guard,
+		Send:    send,
 	}
 }
 

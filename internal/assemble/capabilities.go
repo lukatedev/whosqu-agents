@@ -61,6 +61,8 @@ var CompiledToolNames = []string{
 	"send_file",
 	"send_media",
 	"send_message",
+	"send_options",
+	"send_order_pdf",
 	"suggest_related",
 	"web_fetch",
 	"web_search",

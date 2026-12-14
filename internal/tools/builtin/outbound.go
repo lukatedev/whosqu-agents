@@ -38,7 +38,10 @@ type Outbound struct {
 	Audit   func(context.Context, core.Identity, core.Decision, string) error
 	// Approval retrieves the sealed receipt for an approved invocation.
 	Approval ext.ApprovalGate
-	Now      func() time.Time // default time.Now
+	// CTADomains lists the HTTPS domains allowed in send_options CTA URL buttons.
+	// Empty fails closed (no CTA URLs allowed).
+	CTADomains []string
+	Now        func() time.Time // default time.Now
 }
 
 var errOutbound = errors.New("not sent")
@@ -48,6 +51,7 @@ const maxProactiveText = 2000
 func outboundTools(d Deps) []core.Tool {
 	cloned := *d.Outbound
 	cloned.Accounts = append([]Account(nil), cloned.Accounts...)
+	cloned.CTADomains = append([]string(nil), cloned.CTADomains...)
 	d.Outbound = &cloned
 	o := d.Outbound
 	if o.Now == nil {
@@ -59,6 +63,9 @@ func outboundTools(d Deps) []core.Tool {
 	}
 	if o.Files.Enabled() {
 		out = append(out, sendFileTool(d))
+	}
+	if d.DB != nil && o.Send != nil {
+		out = append(out, sendOptionsTool(d))
 	}
 	return out
 }

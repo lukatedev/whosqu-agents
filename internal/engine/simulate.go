@@ -320,15 +320,16 @@ func (rt *runtime) newSandbox(ctx context.Context, db *sql.DB, real bool) (*simS
 		Gateway:   gw,
 		Profiles:  profiles,
 		Outbound: &builtin.Outbound{
-			Send:     func(context.Context, core.Identity, core.OutboundMessage) error { return errSimulated },
-			Accounts: accounts,
-			PerHour:  rt.rtCfg.Outbound.PerHour,
+			Send:       func(context.Context, core.Identity, core.OutboundMessage) error { return errSimulated },
+			Accounts:   accounts,
+			PerHour:    rt.rtCfg.Outbound.PerHour,
+			CTADomains: rt.rtCfg.Outbound.CTADomains,
 		},
 	}
 	if rt.tCfg.Payments != nil {
 		deps.Payments = &builtin.Payments{Config: rt.tCfg.Payments, Publish: func(context.Context, core.Identity, string, string) {}}
 	}
-	deps.Orders = ordersDeps(rt.e.opts.Home, tid, rt.rtCfg.PriceGuard.Sources, "", nil)
+	deps.Orders = ordersDeps(rt.e.opts.Home, tid, rt.tCfg.Tenant.Name, rt.rtCfg.PriceGuard.Sources, "", nil, nil, nil)
 	reg := tools.New()
 	if err := assemble.RegisterBuiltinTools(reg, deps, rt.rtCfg.DisableSearchFallback()); err != nil {
 		return nil, err

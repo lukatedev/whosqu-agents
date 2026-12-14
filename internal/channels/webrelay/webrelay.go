@@ -231,6 +231,14 @@ func (c *Channel) Send(ctx context.Context, msg core.OutboundMessage) (string, e
 	if !conversationID.MatchString(msg.ChatID) || msg.Template != nil || len(msg.Attachments) > 5 {
 		return "", errors.Join(channels.ErrPermanent, errors.New("webrelay: invalid destination or payload"))
 	}
+	text := msg.Text
+	if msg.Interactive != nil {
+		formatted, err := channels.FormatInteractiveText(msg.Interactive)
+		if err != nil {
+			return "", errors.Join(channels.ErrPermanent, err)
+		}
+		text = formatted
+	}
 	files := []file{}
 	total := 0
 	for _, a := range msg.Attachments {
@@ -255,7 +263,7 @@ func (c *Channel) Send(ctx context.Context, msg core.OutboundMessage) (string, e
 		ID           string `json:"id"`
 		Text         string `json:"text"`
 		Attachments  []file `json:"attachments"`
-	}{string(c.tenant), msg.ChatID, msg.IdempotencyKey, msg.Text, files}
+	}{string(c.tenant), msg.ChatID, msg.IdempotencyKey, text, files}
 	var reply struct {
 		ID string `json:"id"`
 	}

@@ -2,12 +2,14 @@ package builtin
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/orders"
+	"github.com/lukatedev/whosqu-agents/internal/outbound"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
@@ -28,11 +30,18 @@ type Orders struct {
 	// Hours returns the weekly business hours; ok=false means none are set and
 	// the business is always open.
 	Hours func() (hours config.WeekHours, ok bool)
+	// BusinessName returns the display name placed on generated order PDFs.
+	BusinessName func() string
 	// Currency is the ISO 4217 code of catalog prices; empty means COP.
 	Currency string
 	// Publish announces an event (kind, subject id, short reason code) to admin
 	// clients. Optional. It never carries content.
 	Publish func(ctx context.Context, id core.Identity, kind, ref, reason string)
+	// Home, Guard and Send enable send_order_pdf (writing confined PDFs into the
+	// tenant's files dir and sending them via the channel's document send).
+	Home  outbound.Home
+	Guard outbound.AttachmentGuard
+	Send  func(ctx context.Context, id core.Identity, msg core.OutboundMessage) error
 }
 
 func (o *Orders) catalog(ctx context.Context) (orders.Catalog, error) {
@@ -47,6 +56,15 @@ func (o *Orders) currency() string {
 		return "COP"
 	}
 	return o.Currency
+}
+
+func (o *Orders) businessName() string {
+	if o.BusinessName != nil {
+		if name := strings.TrimSpace(o.BusinessName()); name != "" {
+			return name
+		}
+	}
+	return "Business"
 }
 
 func (o *Orders) publish(ctx context.Context, id core.Identity, kind, ref, reason string) {
@@ -170,7 +188,7 @@ func orderTools(d Deps) []core.Tool {
 		SKU string `json:"sku"`
 	}
 
-	return []core.Tool{
+	out := []core.Tool{
 		define("order_draft_create", "Start a draft order for this customer with the products they asked for. Prices come from the catalog, never from you: "+
 			"give only sku, variant (when the product has variants) and qty. The draft is not an order yet: tell the customer a person will confirm it.",
 			core.EffectWriteInternal, core.TrustCustomer, false, false,
@@ -348,6 +366,80 @@ func orderTools(d Deps) []core.Tool {
 				return ok(map[string]any{"related": out})
 			}),
 	}
+	if cfg.Home != nil && cfg.Guard != nil && cfg.Send != nil {
+		out = append(out, sendOrderPDFTool(d))
+	}
+	return out
+}
+
+func sendOrderPDFTool(d Deps) core.Tool {
+	cfg := d.Orders
+	st := func() *orders.Store { return orders.New(d.DB) }
+	t := tool{def: core.ToolDef{
+		Name: "send_order_pdf", Permission: "send_order_pdf", Effect: core.EffectWriteSensitive, MinTrust: core.TrustCustomer,
+		Description: "Generate a PDF quote (for a draft) or receipt (for a confirmed/paid order) from the stored order with catalog prices " +
+			"and send it as a document in this conversation. Customers can only send PDFs for their own orders; staff can send for any order.",
+		Schema: object([]string{"order_id"}, map[string]any{
+			"order_id": str("Order id"),
+		}),
+	}}
+	t.run = func(ctx context.Context, inv core.Invocation) (answer, error) {
+		var a struct {
+			OrderID string `json:"order_id"`
+		}
+		if err := decode(inv.Args, &a); err != nil {
+			return answer{}, err
+		}
+		orderID := strings.TrimSpace(a.OrderID)
+		if orderID == "" {
+			return answer{}, fmt.Errorf("%w: order_id is required", errInput)
+		}
+		id := inv.Identity
+		owner, err := ownerScope(id)
+		if err != nil {
+			return answer{}, err
+		}
+		o, err := st().Get(ctx, orderID, owner)
+		if err != nil {
+			return answer{}, err
+		}
+		if DryRun(ctx) {
+			return ok("Dry run: order PDF would be generated and sent.")
+		}
+		pdfBytes, err := orders.RenderOrderPDF(o, cfg.businessName(), d.Location)
+		if err != nil {
+			return answer{}, err
+		}
+		safeID := strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+				return r
+			}
+			return '_'
+		}, o.ID)
+		if safeID == "" {
+			safeID = "order"
+		}
+		if id.Tenant != d.Tenant {
+			return answer{}, core.ErrPermissionDenied
+		}
+		att, err := outbound.WriteUniqueTenantFile(cfg.Home, id.Tenant, cfg.Guard, "files/orders", safeID, ".pdf", pdfBytes)
+		if err != nil {
+			return answer{}, err
+		}
+		key := inv.IdempotencyKey
+		if key == "" {
+			key = rand.Text()
+		}
+		msg := core.OutboundMessage{
+			IdempotencyKey: "send_order_pdf:" + key,
+			Attachments:    []core.Attachment{att},
+		}
+		if err := queueToConversation(ctx, d, id, &msg, cfg.Send); err != nil {
+			return answer{}, err
+		}
+		return ok(map[string]any{"order_id": o.ID, "file": att.Name, "status": "queued"})
+	}
+	return t
 }
 
 func setAppt(ctx context.Context, d Deps, apptID, to string) (answer, error) {

@@ -352,7 +352,15 @@ func (c *Channel) Send(ctx context.Context, msg core.OutboundMessage) (string, e
 		att  *core.Attachment
 	}
 	var pieces []piece
-	if msg.Poll != nil {
+	if msg.Interactive != nil {
+		text, err := channels.FormatInteractiveText(msg.Interactive)
+		if err != nil {
+			return "", errors.Join(channels.ErrPermanent, err)
+		}
+		for _, t := range channels.Split(text, maxText) {
+			pieces = append(pieces, piece{text: t})
+		}
+	} else if msg.Poll != nil {
 		pieces = append(pieces, piece{poll: msg.Poll})
 	} else {
 		for _, t := range channels.Split(msg.Text, maxText) {

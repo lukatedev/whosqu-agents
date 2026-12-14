@@ -137,3 +137,21 @@ Tests:
 - `TestCampaigns_ClientAndLeadTokensAreForbidden`, `TestCampaigns_TenantIsolation`, `TestCampaigns_DryRunReturnsTheCountOnly`, `TestCampaigns_BadRequestsAreRefused`, `TestCampaigns_ConfirmIsIdempotentAndAuditedWithCountsOnly` (`internal/admin/campaigns_test.go`), route table in `TestF095RouteIsolation`
 
 Open: a send runs inside the request (at most 500 messages); there is no pause or cancel of a running campaign, and a message that fails to queue is recorded as skipped `send_failed`, not retried.
+
+## WhatsApp interactive messages and order PDFs (plan phase 5, P5.8)
+
+**Interactive messages**: additive `core.Interactive` field on `core.OutboundMessage` supporting reply buttons (1–3 buttons, title <= 20 runes), list menus (up to 10 rows across sections), and HTTPS CTA URL buttons. Validation and plain numbered-text fallback formatting live in `internal/channels/interactive.go`. `internal/channels/cloudapi` sends native WhatsApp Cloud API `type: "interactive"` payloads within the 24h service window; `internal/channels/wabridge` and `internal/channels/webrelay` fall back to plain numbered text. Cloud API inbound webhooks map `interactive.button_reply` and `interactive.list_reply` (both title and id) to normal customer text (never granting trust). The built-in tool `send_options` (`EffectWriteSensitive`, `TrustCustomer`) validates all WhatsApp limits and restricts `cta_url` to HTTPS URLs whose host matches the agent's configured `outbound.cta_domains` allowlist (`safehttp.Allowlist`), failing closed when empty.
+
+**Order PDF quotes and receipts**: `orders.RenderOrderPDF` (`internal/orders/pdf.go`) generates a stdlib-only PDF 1.4 quote (`COTIZACION` for drafts) or receipt (`COMPROBANTE DE PEDIDO` for confirmed/paid/shipped/delivered orders) containing business name, order id, date, status, items and totals in COP taken solely from the stored catalog-priced order. The built-in tool `send_order_pdf(order_id)` (`EffectWriteSensitive`, `TrustCustomer`) enforces ownership in SQL (`ownerScope` -> `orders.Store.Get`: customers only see their own orders, staff/owner see any; closed schema rejects price overrides), writes the PDF only inside the tenant's `files/` directory via `outbound.WriteTenantFile` (`os.Root` + `O_NOFOLLOW`, symlink-free, sniffed `application/pdf`, sealed with `OutboundGuard`), and delivers it through the channel's document send.
+
+Tests:
+- `TestOutboundMessage_InteractiveZeroValueAndJSON` (`pkg/core/core_test.go`)
+- `TestInteractive_CloudAPISendsNativePayloads`, `TestInteractive_CloudAPIValidatesLimits`, `TestInteractive_CloudAPIInboundButtonAndListReplyMapping` (`internal/channels/cloudapi/interactive_test.go`)
+- `TestInteractive_BridgeFallsBackToNumberedText` (`internal/channels/wabridge/interactive_test.go`)
+- `TestInteractive_WebRelayFallsBackToNumberedText` (`internal/channels/webrelay/interactive_test.go`)
+- `TestInteractive_SendOptionsToolContractsAndLimits`, `TestInteractive_CTAAllowlistFailsClosed` (`internal/tools/builtin/interactive_test.go`)
+- `TestOrderPDF_ValidHeaderTrailerAndCatalogPrices` (`internal/orders/pdf_test.go`)
+- `TestOrderPDF_WriteConfinedToTenantFilesDirAndRejectsSymlinks` (`internal/outbound/write_test.go`)
+- `TestOrderPDF_OwnOrderOnlyAndStaffCanSendAny` (negative control verified by removing `owner` from `st().Get`), `TestOrderPDF_CatalogPricesAndClosedSchema`, `TestOrderPDF_FileConfinedToTenantDirAndTenantIsolation` (`internal/tools/builtin/order_pdf_test.go`)
+
+Open: `send_options` and `send_order_pdf` are registered in `CompiledToolNames` but not yet added to default template tool allowlists (an agent profile must list them explicitly); `orders.RenderOrderPDF` renders a single page (orders with more items than fit on one Letter page truncate with a note).

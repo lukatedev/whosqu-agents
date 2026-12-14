@@ -35,6 +35,39 @@ type Template struct {
 	Parameters []string `json:"parameters,omitempty"`
 }
 
+// InteractiveButton is one reply button in an interactive message.
+type InteractiveButton struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+// InteractiveRow is one selectable row in a list interactive message.
+type InteractiveRow struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+}
+
+// InteractiveSection groups rows in a list interactive message.
+type InteractiveSection struct {
+	Title string           `json:"title,omitempty"`
+	Rows  []InteractiveRow `json:"rows"`
+}
+
+// Interactive represents an outbound WhatsApp interactive message: reply buttons,
+// a list menu, or a CTA URL button. Channels without native support fall back to
+// plain numbered text.
+type Interactive struct {
+	Kind       string               `json:"kind"` // "buttons", "list", "cta_url"
+	Header     string               `json:"header,omitempty"`
+	Body       string               `json:"body"`
+	Footer     string               `json:"footer,omitempty"`
+	Buttons    []InteractiveButton  `json:"buttons,omitempty"`
+	ButtonText string               `json:"button_text,omitempty"`
+	Sections   []InteractiveSection `json:"sections,omitempty"`
+	URL        string               `json:"url,omitempty"`
+}
+
 // InboundMessage is a normalized message received from a channel.
 type InboundMessage struct {
 	PlatformID, Channel, Account, ChatID, GroupID, SenderID, SenderName, Text, ReplyTo string
@@ -150,9 +183,10 @@ type OutboundMessage struct {
 	IdempotencyKey, Channel, Account, ChatID, ReplyTo, Text string
 	TenantID                                                TenantID
 	Attachments                                             []Attachment
-	Poll                                                    *Poll     `json:",omitempty"`
-	Template                                                *Template `json:",omitempty"`
-	approved                                                bool      // unexported: set only via SealApproved
+	Poll                                                    *Poll        `json:",omitempty"`
+	Template                                                *Template    `json:",omitempty"`
+	Interactive                                             *Interactive `json:",omitempty"`
+	approved                                                bool         // unexported: set only via SealApproved
 }
 
 // IsApproved reports whether m carries a verified approval seal.

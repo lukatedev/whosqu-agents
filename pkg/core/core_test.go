@@ -325,3 +325,34 @@ func TestToolDef_ExecutionFlagDefaultsFalseAndSurvivesClone(t *testing.T) {
 		t.Fatal("Clone dropped Execution")
 	}
 }
+
+func TestOutboundMessage_InteractiveZeroValueAndJSON(t *testing.T) {
+	var zero core.OutboundMessage
+	if zero.Interactive != nil {
+		t.Fatal("zero OutboundMessage must have nil Interactive")
+	}
+	msg := core.OutboundMessage{
+		TenantID: "acme",
+		Channel:  "cloudapi",
+		Account:  "main",
+		ChatID:   "573001112233",
+		Interactive: &core.Interactive{
+			Kind: "buttons",
+			Body: "Choose one",
+			Buttons: []core.InteractiveButton{
+				{ID: "opt_1", Title: "Option 1"},
+			},
+		},
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded core.OutboundMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if decoded.Interactive == nil || decoded.Interactive.Kind != "buttons" || len(decoded.Interactive.Buttons) != 1 {
+		t.Fatalf("unexpected decoded interactive: %+v", decoded.Interactive)
+	}
+}
