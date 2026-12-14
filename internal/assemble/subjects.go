@@ -262,6 +262,18 @@ func (r *SubjectRegistry) Export(ctx context.Context, tenant core.TenantID, db *
 // Erase performs complete Ley 1581 erasure for principal p across all handlers,
 // records a pseudonymized entry in the privacy ledger, and runs incremental_vacuum.
 func (r *SubjectRegistry) Erase(ctx context.Context, tenant core.TenantID, db *sql.DB, p core.PrincipalID) error {
+	return r.erase(ctx, tenant, db, p, true)
+}
+
+// EraseResidual is Erase for a principal that may have no contacts row (for
+// example a customer who wrote before any contact was stored): it still erases
+// whatever the handlers hold for p and records the ledger entry, and succeeds
+// when nothing is left to erase.
+func (r *SubjectRegistry) EraseResidual(ctx context.Context, tenant core.TenantID, db *sql.DB, p core.PrincipalID) error {
+	return r.erase(ctx, tenant, db, p, false)
+}
+
+func (r *SubjectRegistry) erase(ctx context.Context, tenant core.TenantID, db *sql.DB, p core.PrincipalID, requireContact bool) error {
 	if !core.ValidTenantID(tenant) || db == nil || p == "" {
 		return ErrSubjectNotFound
 	}
@@ -273,7 +285,7 @@ func (r *SubjectRegistry) Erase(ctx context.Context, tenant core.TenantID, db *s
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM contacts WHERE id = ?`, string(p)).Scan(&exists); err != nil {
 		return err
 	}
-	if exists == 0 {
+	if exists == 0 && requireContact {
 		return ErrSubjectNotFound
 	}
 	if r.home != "" {
@@ -485,6 +497,10 @@ func (conversationsSubjectHandler) Erase(ctx context.Context, _ core.TenantID, d
 		}
 		chats = append(chats, cp)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
@@ -502,6 +518,10 @@ func (conversationsSubjectHandler) Erase(ctx context.Context, _ core.TenantID, d
 			return err
 		}
 		idVals = append(idVals, v)
+	}
+	if err := idRows.Err(); err != nil {
+		idRows.Close()
+		return err
 	}
 	if err := idRows.Close(); err != nil {
 		return err
@@ -570,14 +590,20 @@ func (h *filesSubjectHandler) Erase(ctx context.Context, tenant core.TenantID, d
 		return nil
 	}
 	principals := []core.PrincipalID{p}
-	if rows, err := db.QueryContext(ctx, `SELECT value FROM agent_state WHERE key LIKE ?`, h.mergedKey+string(p)+":%"); err == nil {
+	if rows, err := db.QueryContext(ctx, `SELECT value FROM agent_state WHERE key LIKE ?`, h.mergedKey+string(p)+":%"); err != nil {
+		return err
+	} else {
 		for rows.Next() {
 			var old string
 			if rows.Scan(&old) == nil && old != "" {
 				principals = append(principals, core.PrincipalID(old))
 			}
 		}
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return err
+		}
 	}
 
 	root, err := h.home.OpenTenantRoot(tenant)
@@ -676,7 +702,11 @@ func (contactsSubjectHandler) Erase(ctx context.Context, tenant core.TenantID, d
 	if err != nil {
 		return err
 	}
-	return rt.Delete(ctx, p)
+	// A missing contact (residual erasure) leaves nothing to delete here.
+	if err := rt.Delete(ctx, p); err != nil && !errors.Is(err, router.ErrUnknownContact) {
+		return err
+	}
+	return nil
 }
 
 func (contactsSubjectHandler) Merge(context.Context, core.TenantID, *sql.DB, core.PrincipalID, core.PrincipalID) error {

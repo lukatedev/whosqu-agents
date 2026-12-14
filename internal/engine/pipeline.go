@@ -193,6 +193,9 @@ func (rt *runtime) mergeable(it bus.Item) bool {
 	if _, _, ok := hitl.ParseCommand(m.Text); ok {
 		return false
 	}
+	if router.DetectDataRight(m) != router.DataRightNone {
+		return false
+	}
 	kw := Keyword(m.Text)
 	if rt.rtCfg.Consent.Enabled {
 		optOut := rt.rtCfg.Consent.OptOut
@@ -417,6 +420,12 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 		})
 		wake(rt.wakeIn)
 		return false, nil
+	}
+
+	// 5a. Ley 1581 data-rights commands (opt-out, access, two-step deletion)
+	// bypass the model. Identity comes from the routed invocation only.
+	if handled, err := rt.dataRights(ctx, id, it, itemIDs); handled || err != nil {
+		return err != nil, err
 	}
 
 	// 5b. Opt-out / opt-in enforcement (Ley 1581, F-089).
