@@ -42,6 +42,7 @@ type agentFile struct {
 	FollowUp *followUpFile          `yaml:"followup"`
 	Briefing *briefingFile          `yaml:"briefing"`
 	Reviews  *reviewsFile           `yaml:"reviews"`
+	Analyst  *analystFile           `yaml:"analyst"`
 }
 
 type profileFile struct {
@@ -71,6 +72,8 @@ type Agent struct {
 	Briefing Briefing
 	// Reviews is the post-sale review request; disabled by default.
 	Reviews Reviews
+	// Analyst is the daily background sales report; disabled by default.
+	Analyst Analyst
 }
 
 // LoadAgent reads and validates agents/<tenant>/agent.yaml through the tenant root.
@@ -146,6 +149,11 @@ func ParseAgent(id core.TenantID, data []byte) (Agent, error) {
 		return Agent{}, fmt.Errorf("agent.yaml: reviews: %w", err)
 	}
 	a.Reviews = rv
+	an, err := buildAnalyst(f.Analyst)
+	if err != nil {
+		return Agent{}, fmt.Errorf("agent.yaml: analyst: %w", err)
+	}
+	a.Analyst = an
 	return a, nil
 }
 

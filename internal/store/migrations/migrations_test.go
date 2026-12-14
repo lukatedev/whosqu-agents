@@ -496,3 +496,42 @@ func TestAgentMigration008_ReviewsTagsCampaigns(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentMigration009_AdvisorsAndSalesReports proves the handoff assignment
+// column (empty by default, existing rows kept) and the one-report-per-day table.
+func TestAgentMigration009_AdvisorsAndSalesReports(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 9 || files[8].Name != "009_advisors_sales_reports.sql" {
+		t.Fatalf("want migration 009, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files[:8])
+	for _, q := range []string{
+		"INSERT INTO conversations (id, channel, account, chat_id, profile_id, created_at, last_activity_at) VALUES ('c1', 'fake', 'a', 'x', 'p', 1, 1)",
+		"INSERT INTO handoffs (conversation_id, cause, started_at) VALUES ('c1', 'request', 1)",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	applyAll(t, db, files[8:])
+	var assigned string
+	if err := db.QueryRow("SELECT assigned_to FROM handoffs WHERE conversation_id = 'c1'").Scan(&assigned); err != nil || assigned != "" {
+		t.Fatalf("existing handoff assigned_to = %q, %v", assigned, err)
+	}
+	if _, err := db.Exec("INSERT INTO sales_reports (day, created_at, metrics) VALUES ('2026-12-13', 1, '{}')"); err != nil {
+		t.Fatal(err)
+	}
+	for name, q := range map[string]string{
+		"second report of the day": "INSERT INTO sales_reports (day, created_at, metrics) VALUES ('2026-12-13', 2, '{}')",
+		"metrics json":             "UPDATE sales_reports SET metrics = 'not json'",
+		"day format":               "INSERT INTO sales_reports (day, created_at, metrics) VALUES ('13-12', 1, '{}')",
+	} {
+		if _, err := db.Exec(q); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}

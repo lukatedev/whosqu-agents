@@ -60,7 +60,7 @@ type Report struct {
 var newInV1 = map[string]bool{"outbox_progress": true, "host_budget_day": true, "panel_sessions": true, "policy_tool_calls": true, "inbound_dedup": true,
 	"devices": true, "device_pair_codes": true, "device_tokens": true, "device_push": true,
 	"payment_reviews": true, "payment_confirmations": true, "orders": true, "appointments": true,
-	"reviews": true, "contact_tags": true, "campaigns": true, "campaign_sends": true}
+	"reviews": true, "contact_tags": true, "campaigns": true, "campaign_sends": true, "sales_reports": true}
 
 // legacyDropped lists legacy tables that are deliberately not carried over. A legacy table
 // that is neither mapped nor listed here fails the upgrade instead of being dropped silently.

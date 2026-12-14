@@ -448,6 +448,14 @@ POST takes `{"key":"navidad","segment":{...},"text":"...","template":"promo_navi
 {"dry_run":false,"recipients":3,"campaign":{"id":"cmp_navidad","status":"done","total":3,"queued":2,"skipped":1,"pending":0,"skipped_reasons":{"opted_out":1}}}
 ```
 
+## Sales report
+
+Additive in v0.0.2. `GET /v1/agents/{agent}/reports/sales` (studio and client; a client or scoped studio token only on its own agent, other tenants and unknown agents give the same 404; a lead token gets 403) returns the latest daily report of the background sales analyst (`analyst` in agent.yaml, off by default): `{"report":{"day":"2026-12-14","created_at":"2026-12-15T04:55:00Z","metrics":{...}}}`, or `{"report":null}` while none exists. `metrics` has `conversations`, `drafts` (orders started), `confirmed`, `conversion_percent`, `top_products` (`sku`, `name`, `qty`, at most 5, units of confirmed orders), `unanswered`, `abandoned`, `handoffs_started`, `handoffs_returned`, `handoffs_open`, `reviews` and `review_avg`. Counts, catalog product codes and one average only: no message text, names, contact ids or order notes.
+
+| Method | Path | Roles | Device scope |
+| --- | --- | --- | --- |
+| GET | /v1/agents/{agent}/reports/sales | studio,client | read |
+
 ## Knowledge base
 
 | Method | Path | Roles | Device scope |
@@ -533,6 +541,7 @@ For the three SQL row arrays under `contact`, these are the column keys, includi
 | POST | /v1/agents/{agent}/handoffs/{conversation} | studio | handoff |
 | POST | /v1/agents/{agent}/handoffs/{conversation}/messages | studio | handoff |
 | DELETE | /v1/agents/{agent}/handoffs/{conversation} | studio | handoff |
+| PUT | /v1/agents/{agent}/handoffs/{conversation}/assign | studio | handoff |
 
 Conversations sorts by newest activity (up to 100). `group_id` and `principal_id` are optional. Messages returns the first 200 by ascending sequence and an empty array for an unknown conversation. Times are Unix ms. Parts preserve the stored JSON (normally an array), with standard attachment keys converted to snake_case. Parts may have `text`, `attachment`, `tool_call`, `tool_result`, and `signature` (standard base64 bytes) and always carry `trust` when stored as a standard part. Trust values are strings `untrusted`, `customer`, `staff`, `owner`, `system`. Tool calls have string `id`, `name` and arbitrary JSON `args`. Tool results use the same fields as Ask below.
 
@@ -550,7 +559,7 @@ Attachment fields use snake_case. `size` is bytes, `seconds` is seconds, `width`
 {"ref":"media-demo","name":"demo.txt","mime":"text/plain","path":"","caption":"","size":4,"seconds":0,"width":0,"height":0}
 ```
 
-Handoff list returns active handoffs (`handoffs` can be null). `started` is RFC 3339, `received` is an integer count, and `cause` is `operator`, `request` or `escalation`. `priority` is `high` when the contact is VIP or the message was detected urgent, else `normal`; `out_of_hours` is true when the handoff started while the business hours (business profile `hours`, agent time zone) said closed. Start returns `{"started":true}` on transition or false if already active. Reply takes text and an optional idempotency key, returns `{"sent":true}` on queueing and 400 for reply errors (including inactive handoff or opt-out). Release returns `{"released":true}`. Start, reply and release return 404 for an unknown conversation. Release on a known conversation with no active handoff returns 500. All routes here require the tenant store (503).
+Handoff list returns active handoffs (`handoffs` can be null). `started` is RFC 3339, `received` is an integer count, and `cause` is `operator`, `request` or `escalation`. `priority` is `high` when the contact is VIP or the message was detected urgent, else `normal`; `out_of_hours` is true when the handoff started while the business hours (business profile `hours`, agent time zone) said closed. Start returns `{"started":true}` on transition or false if already active. Reply takes text and an optional idempotency key, returns `{"sent":true}` on queueing and 400 for reply errors (including inactive handoff or opt-out). Release returns `{"released":true}`. Each handoff row also carries `assigned_to`, the principal of the staff advisor it was given to or an empty string. Assign (`PUT .../handoffs/{conversation}/assign`, studio only: clients do not manage handoffs) takes `{"principal":"<contact id>"}` and returns `{"assigned":true,"conversation":"...","principal":"..."}`; it can reassign. The principal must be a staff contact of the path agent: any other contact (customer, owner, unknown), an empty principal, an unknown field or a conversation with no active handoff gives 400 and changes nothing. It publishes `handoff.assigned` with reason `manual`. Start, reply, release and assign return 404 for an unknown conversation. Release on a known conversation with no active handoff returns 500. All routes here require the tenant store (503).
 
 ```json
 {"handoffs":[{"conversation":"conv-demo","channel":"wa-bridge","account":"main","chat":"chat-demo","profile":"customer","cause":"operator","started":"2030-01-01T00:00:00Z","received":0,"priority":"normal","out_of_hours":false}]}
@@ -646,6 +655,7 @@ data: {"id":"demo-42","kind":"agent.status","agent":"shop","reason":"paused","at
 | order.status | studio, client | agent, conversation, reason the new status, ref with order ID |
 | appointment.requested | studio, client | agent, conversation, reason `requested`, ref with appointment ID |
 | handoff.started | studio, client | agent, profile, conversation, reason admin, request, escalation or echo; request and escalation may add `,priority_high` and `,out_of_hours` (a handoff out of hours notifies at the normal handoff priority, with the note in the operator alert). Channel/account appear when supplied by the engine. |
+| handoff.assigned | studio, client | agent, profile, conversation, reason `auto` (advisor routing) or `manual` (assign route), ref with the advisor's principal id; never message text or names. Channel/account appear when supplied by the engine. |
 | handoff.message | studio, client | agent, profile (admin), conversation |
 | handoff.released | studio, client | agent, profile (admin), conversation, reason admin |
 | message.echo | studio, client | agent, profile when set, channel, account, conversation |
@@ -673,7 +683,7 @@ Use events to invalidate local state. Refetch the authoritative HTTP views on ga
 
 ## Push delivery and webhook authentication
 
-Push covers `approval.pending`, `handoff.started`, `handoff.message`, `channel.degraded`, `budget.warning`, `payment.review`, `payment.priority` and `customer.priority`. Delivery targets active devices of the event tenant and unscoped studio devices. The target needs `push` and the same role/billing kind visibility as SSE. Sending is best effort and coalesces per device, kind and tenant for ten seconds. A 2xx is success. A 404 or 410 removes the registration. Network errors, 429 and 5xx can be retried up to three times with jitter and a receiver Retry-After capped at 30 seconds. HTTPS delivery checks resolved addresses and does not follow redirects.
+Push covers `approval.pending`, `handoff.started`, `handoff.assigned`, `handoff.message`, `channel.degraded`, `budget.warning`, `payment.review`, `payment.priority` and `customer.priority`. Delivery targets active devices of the event tenant and unscoped studio devices. The target needs `push` and the same role/billing kind visibility as SSE. Sending is best effort and coalesces per device, kind and tenant for ten seconds. A 2xx is success. A 404 or 410 removes the registration. Network errors, 429 and 5xx can be retried up to three times with jitter and a receiver Retry-After capped at 30 seconds. HTTPS delivery checks resolved addresses and does not follow redirects.
 
 UnifiedPush and webhook POST `application/json` with exactly these four always-present fields. `id` is an opaque push ID generated separately from SSE IDs. `at` is an RFC 3339 UTC time string (can include fractions).
 

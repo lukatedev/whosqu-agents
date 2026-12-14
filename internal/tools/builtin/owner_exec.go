@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/lukatedev/whosqu-agents/internal/analyst"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
@@ -208,7 +209,7 @@ func buildOwnerPending(ctx context.Context, db *sql.DB, now time.Time) (ownerPen
 	return p, nil
 }
 
-// ownerExecTools registers owner_business_summary and owner_pending_items.
+// ownerExecTools registers owner_business_summary, owner_pending_items and owner_sales_report.
 //
 // EffectRead: both only run SELECTs on the agent database of this tenant. They
 // need TrustOwner, are not offered to subagents or jobs, and the closed schema
@@ -247,6 +248,20 @@ func ownerExecTools(d Deps) []core.Tool {
 					return answer{}, err
 				}
 				return ok(p)
+			}),
+		define("owner_sales_report", "Latest daily sales report of this agent for the owner: conversations, orders started and confirmed "+
+			"with the conversion percentage, top products, unanswered and abandoned conversations, handoffs and the review average. "+
+			"Counts and product codes only; no customer text. Empty until the sales analyst has run.",
+			core.EffectRead, core.TrustOwner, false, false, object(nil, map[string]any{}),
+			func(ctx context.Context, _ core.Identity, _ noArgs) (answer, error) {
+				r, found, err := analyst.Latest(ctx, d.DB)
+				if err != nil {
+					return answer{}, err
+				}
+				if !found {
+					return ok(map[string]any{"report": nil, "note": "no sales report yet"})
+				}
+				return ok(map[string]any{"report": r.Metrics, "stored_at": r.CreatedAt.Format(time.RFC3339)})
 			}),
 	}
 }

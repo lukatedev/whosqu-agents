@@ -18,6 +18,10 @@ const (
 	HandoffStarted  = "handoff.started"
 	HandoffMessage  = "handoff.message"
 	HandoffReleased = "handoff.released"
+	// HandoffAssigned is published when a handoff is given to an advisor. Reason
+	// is "auto" (routing) or "manual" (admin); Ref is the advisor's principal id.
+	// It carries ids only, never message text or names.
+	HandoffAssigned = "handoff.assigned"
 	MessageEcho     = "message.echo"
 
 	// Kinds streamed to admin clients (GET /v1/events). Each is published once

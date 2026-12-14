@@ -34,6 +34,8 @@ var (
 	ErrNotActive = errors.New("handoff: the conversation is not with a person")
 	// ErrUnknownConversation means there is no such conversation.
 	ErrUnknownConversation = errors.New("handoff: unknown conversation")
+	// ErrNotStaff means the principal is not a staff contact of this agent.
+	ErrNotStaff = errors.New("handoff: only a staff contact can be assigned a conversation")
 	// ErrOptedOut means the contact (or a group participant) opted out of messages.
 	ErrOptedOut = errors.New("handoff: the contact asked for no more messages")
 )
@@ -55,6 +57,8 @@ type Handoff struct {
 	Priority string `json:"priority"`
 	// OutOfHours is true when the handoff started while the business was closed.
 	OutOfHours bool `json:"out_of_hours"`
+	// AssignedTo is the staff principal the handoff was given to, or empty.
+	AssignedTo string `json:"assigned_to"`
 }
 
 // Priority values of a handoff.
@@ -194,7 +198,7 @@ func (d *DB) Active(ctx context.Context, conv core.ConversationID) (bool, error)
 
 // List returns the conversations held by a person, oldest first.
 func (d *DB) List(ctx context.Context) ([]Handoff, error) {
-	rows, err := d.db.QueryContext(ctx, `SELECT h.conversation_id, c.channel, c.account, c.chat_id, c.profile_id, h.cause, h.started_at, h.priority, h.out_of_hours,
+	rows, err := d.db.QueryContext(ctx, `SELECT h.conversation_id, c.channel, c.account, c.chat_id, c.profile_id, h.cause, h.started_at, h.priority, h.out_of_hours, h.assigned_to,
 		(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = h.conversation_id AND m.role = 'user' AND m.created_at >= h.started_at)
 		FROM handoffs h JOIN conversations c ON c.id = h.conversation_id ORDER BY h.started_at, h.rowid`)
 	if err != nil {
@@ -205,13 +209,43 @@ func (d *DB) List(ctx context.Context) ([]Handoff, error) {
 	for rows.Next() {
 		var h Handoff
 		var at int64
-		if err := rows.Scan(&h.Conversation, &h.Channel, &h.Account, &h.Chat, &h.Profile, &h.Cause, &at, &h.Priority, &h.OutOfHours, &h.Received); err != nil {
+		if err := rows.Scan(&h.Conversation, &h.Channel, &h.Account, &h.Chat, &h.Profile, &h.Cause, &at, &h.Priority, &h.OutOfHours, &h.AssignedTo, &h.Received); err != nil {
 			return nil, fmt.Errorf("handoff: list: %w", err)
 		}
 		h.Started = time.UnixMilli(at).UTC()
 		out = append(out, h)
 	}
 	return out, rows.Err()
+}
+
+// Assign gives the active handoff of conv to a staff contact of this agent.
+// Any other principal (customer, owner, unknown) is refused with ErrNotStaff and
+// nothing changes. Reassigning is allowed; it is audited without message text.
+func (d *DB) Assign(ctx context.Context, by core.Identity, conv core.ConversationID, principal core.PrincipalID) error {
+	if by.Tenant != "" && by.Tenant != d.tenant {
+		return core.ErrInvalidIdentity
+	}
+	var trust string
+	err := d.db.QueryRowContext(ctx, "SELECT trust FROM contacts WHERE id = ?", string(principal)).Scan(&trust)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && trust != "staff") {
+		return ErrNotStaff
+	}
+	if err != nil {
+		return fmt.Errorf("handoff: assign: %w", err)
+	}
+	res, err := d.db.ExecContext(ctx, "UPDATE handoffs SET assigned_to = ? WHERE conversation_id = ?", string(principal), string(conv))
+	if err != nil {
+		return fmt.Errorf("handoff: assign: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		if err == nil {
+			if err = d.known(ctx, conv); err == nil {
+				err = ErrNotActive
+			}
+		}
+		return err
+	}
+	return d.record(ctx, by, "conversation "+string(conv)+": assigned to an advisor")
 }
 
 // Reply queues a human operator's reply in the durable outbox and records it in

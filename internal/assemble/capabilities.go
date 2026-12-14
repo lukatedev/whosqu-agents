@@ -56,6 +56,7 @@ var CompiledToolNames = []string{
 	"order_status",
 	"owner_business_summary",
 	"owner_pending_items",
+	"owner_sales_report",
 	"payment_proof_submit",
 	"schedule_task",
 	"send_file",

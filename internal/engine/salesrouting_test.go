@@ -56,7 +56,13 @@ type salesEnv struct {
 // env.escalate is set and records each prompt's dynamic system context.
 func salesRuntime(t *testing.T) *salesEnv {
 	t.Helper()
-	home, tid := setupEngineFixture(t, salesAgentYAML, salesRuntimeYAML)
+	return salesRuntimeWith(t, salesRuntimeYAML)
+}
+
+// salesRuntimeWith is salesRuntime with a custom runtime.yaml.
+func salesRuntimeWith(t *testing.T, runtimeYAML string) *salesEnv {
+	t.Helper()
+	home, tid := setupEngineFixture(t, salesAgentYAML, runtimeYAML)
 	env := &salesEnv{home: home, tid: tid}
 	var calls atomic.Int32
 	gw := &extfake.Gateway{GenerateFn: func(_ context.Context, req ext.ModelRequest) (ext.ModelResponse, error) {

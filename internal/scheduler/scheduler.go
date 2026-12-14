@@ -23,6 +23,7 @@ const (
 	KindTakeoverLearning = "takeover_learning" // extract knowledge drafts from a released handoff
 	KindBriefing         = "briefing"          // daily owner briefing
 	KindReviewRequest    = "review_request"    // post-sale review requests
+	KindSalesAnalyst     = "sales_analyst"     // daily deterministic sales report
 )
 
 var (

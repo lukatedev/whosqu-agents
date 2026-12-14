@@ -1,7 +1,7 @@
 # Mobile push
 
 The push dispatcher accepts `approval.pending`, `handoff.started`,
-`handoff.message`, `channel.degraded`, and `budget.warning`.
+`handoff.assigned`, `handoff.message`, `channel.degraded`, and `budget.warning`.
 
 UnifiedPush and webhook targets receive an HTTPS POST with JSON fields `id`,
 `kind`, `agent`, and `at` (RFC 3339). Use opaque event and agent IDs. ntfy

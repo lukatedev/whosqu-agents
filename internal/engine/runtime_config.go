@@ -16,6 +16,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/lukatedev/whosqu-agents/internal/advisors"
 	"github.com/lukatedev/whosqu-agents/internal/agentjob"
 	"github.com/lukatedev/whosqu-agents/internal/budget"
 	"github.com/lukatedev/whosqu-agents/internal/config"
@@ -171,6 +172,77 @@ func normalizeKeywords(list, def []string) ([]string, error) {
 	return out, nil
 }
 
+// AdvisorSpec names one staff contact that can hold handoffs. Platform and ID
+// are the same keys as a staff entry; the principal is resolved from the
+// agent's contacts when a handoff starts.
+type AdvisorSpec struct {
+	Platform string   `yaml:"platform" json:"platform"`
+	ID       string   `yaml:"id" json:"id"`
+	Name     string   `yaml:"name,omitempty" json:"name,omitempty"`
+	Tags     []string `yaml:"tags,omitempty" json:"tags,omitempty"`
+	MaxOpen  int      `yaml:"max_open,omitempty" json:"max_open,omitempty"`
+}
+
+// AdvisorsSpec configures multi-advisor handoff routing. An empty list means
+// off: handoffs are not assigned.
+type AdvisorsSpec struct {
+	Strategy string        `yaml:"strategy,omitempty" json:"strategy,omitempty"` // round_robin | least_open (default) | by_tag
+	List     []AdvisorSpec `yaml:"list,omitempty" json:"list,omitempty"`
+}
+
+// Enabled reports whether any advisor is configured.
+func (a AdvisorsSpec) Enabled() bool { return len(a.List) > 0 }
+
+const maxAdvisors = 50
+
+// validate checks the advisors against the staff list of the same file: only a
+// configured staff contact (never an owner or customer) can be an advisor.
+func (c *RuntimeConfig) validateAdvisors() error {
+	a := c.Advisors
+	if len(a.List) == 0 {
+		if a.Strategy != "" {
+			return errors.New("runtime.yaml: advisors: strategy needs at least one advisor in list")
+		}
+		return nil
+	}
+	if _, err := advisors.ParseStrategy(a.Strategy); err != nil {
+		return fmt.Errorf("runtime.yaml: advisors: %w", err)
+	}
+	if len(a.List) > maxAdvisors {
+		return fmt.Errorf("runtime.yaml: advisors: at most %d advisors", maxAdvisors)
+	}
+	same := func(x ContactSpec, platform, id string) bool {
+		return x.Platform == platform && strings.TrimSpace(x.ID) == id
+	}
+	seen := map[string]bool{}
+	for i, adv := range a.List {
+		platform, id := strings.TrimSpace(adv.Platform), strings.TrimSpace(adv.ID)
+		if platform == "" || id == "" {
+			return fmt.Errorf("runtime.yaml: advisors.list[%d]: platform and id are required", i)
+		}
+		if seen[platform+"\x00"+id] {
+			return fmt.Errorf("runtime.yaml: advisors.list[%d]: duplicate advisor", i)
+		}
+		seen[platform+"\x00"+id] = true
+		if slices.ContainsFunc(c.Owners, func(x ContactSpec) bool { return same(x, platform, id) }) ||
+			!slices.ContainsFunc(c.Staff, func(x ContactSpec) bool { return same(x, platform, id) }) {
+			return fmt.Errorf("runtime.yaml: advisors.list[%d]: only a configured staff contact can be an advisor", i)
+		}
+		if adv.MaxOpen < 0 || adv.MaxOpen > 1000 {
+			return fmt.Errorf("runtime.yaml: advisors.list[%d]: max_open must be 0..1000", i)
+		}
+		if len(adv.Tags) > 10 {
+			return fmt.Errorf("runtime.yaml: advisors.list[%d]: at most 10 tags", i)
+		}
+		for _, tag := range adv.Tags {
+			if t := strings.TrimSpace(tag); t == "" || len(t) > 32 {
+				return fmt.Errorf("runtime.yaml: advisors.list[%d]: tags need 1 to 32 characters", i)
+			}
+		}
+	}
+	return nil
+}
+
 // PriceGuardSpec configures catalog files parsed by priceguard.
 type PriceGuardSpec struct {
 	Sources []string `yaml:"sources,omitempty" json:"sources,omitempty"`
@@ -223,6 +295,7 @@ type RuntimeConfig struct {
 	Jobs           []agentjob.Job                  `yaml:"jobs,omitempty" json:"jobs,omitempty"`
 	Consent        ConsentSpec                     `yaml:"consent,omitempty" json:"consent,omitempty"`
 	Handoff        HandoffSpec                     `yaml:"handoff,omitempty" json:"handoff,omitempty"`
+	Advisors       AdvisorsSpec                    `yaml:"advisors,omitempty" json:"advisors,omitempty"`
 	Prices         map[string]PriceSpec            `yaml:"prices,omitempty" json:"prices,omitempty"`
 	RetentionDays  int                             `yaml:"retention_days,omitempty" json:"retention_days,omitempty"`
 	PriceGuard     PriceGuardSpec                  `yaml:"price_guard,omitempty" json:"price_guard,omitempty"`
@@ -373,6 +446,9 @@ func (c *RuntimeConfig) Validate() error {
 		}
 	} else if len(c.Handoff.Keywords) > 0 {
 		return errors.New("runtime.yaml: handoff: keywords need enabled: true")
+	}
+	if err := c.validateAdvisors(); err != nil {
+		return err
 	}
 	for model, p := range c.Prices {
 		if !priceModelRef.MatchString(model) {

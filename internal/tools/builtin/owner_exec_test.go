@@ -15,7 +15,7 @@ import (
 
 func ownerProfile(tn core.TenantID) core.Profile {
 	return core.Profile{ID: "owner", TenantID: tn, Kind: core.ProfileOwner,
-		Tools: []string{"owner_business_summary", "owner_pending_items"}}
+		Tools: []string{"owner_business_summary", "owner_pending_items", "owner_sales_report"}}
 }
 
 func ownerID(t *testing.T, tn core.TenantID, trust core.Trust) core.Identity {

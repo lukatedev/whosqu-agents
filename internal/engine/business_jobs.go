@@ -47,8 +47,8 @@ func (rt *runtime) templateOptIn(rtCfg RuntimeConfig) func(ctx context.Context, 
 	}
 }
 
-// registerBusinessJobs wires the opt-in daily owner briefing and the post-sale
-// review requests. Both are off unless agent.yaml enables them; a disabled
+// registerBusinessJobs wires the opt-in daily owner briefing, the daily sales
+// analyst and the post-sale review requests. All are off unless agent.yaml enables them; a disabled
 // kind gets a no-op handler so stale jobs of that kind do not fail.
 func (rt *runtime) registerBusinessJobs(ctx context.Context, sched *scheduler.DB, tCfg config.TenantConfig, rtCfg RuntimeConfig,
 	rtDB *router.DB, planEnf *plan.Enforcer, auditLog audit.Logger) {
@@ -88,6 +88,36 @@ func (rt *runtime) registerBusinessJobs(ctx context.Context, sched *scheduler.DB
 		}
 	} else {
 		sched.Register(scheduler.KindBriefing, noop)
+	}
+
+	if tCfg.Analyst.Enabled {
+		loc, err := time.LoadLocation(tCfg.Tenant.Timezone)
+		if err != nil {
+			loc = time.UTC
+		}
+		h, err := scheduler.AnalystHandler(scheduler.AnalystConfig{
+			DB:       rt.db,
+			Tenant:   rt.tenant,
+			Policy:   tCfg.Analyst,
+			Location: loc,
+			Audit:    auditLog,
+			Now:      rt.now,
+		})
+		if err != nil {
+			rt.log.Warn("sales analyst handler unavailable", "error", rt.e.redact(err))
+			sched.Register(scheduler.KindSalesAnalyst, scheduler.PermanentFailureHandler(err))
+		} else {
+			sched.Register(scheduler.KindSalesAnalyst, h)
+			hh, mm, cerr := tCfg.Analyst.Clock()
+			if cerr == nil {
+				cerr = sched.EnsureNamed(ctx, rt.systemIdentity(), scheduler.KindSalesAnalyst, "daily", fmt.Sprintf("%d %d * * *", mm, hh), tCfg.Tenant.Timezone, json.RawMessage(`{}`))
+			}
+			if cerr != nil {
+				rt.log.Warn("sales analyst job schedule failed", "error", rt.e.redact(cerr))
+			}
+		}
+	} else {
+		sched.Register(scheduler.KindSalesAnalyst, noop)
 	}
 
 	if tCfg.Reviews.Enabled {

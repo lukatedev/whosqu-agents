@@ -711,6 +711,7 @@ func (s *Server) registerRoutes() {
 	s.registerPaymentRoutes()
 	s.registerOrderRoutes()
 	s.registerCampaignRoutes()
+	s.registerReportRoutes()
 
 	// Knowledge base (AI-assisted upload keeps failed-eval docs as draft)
 	s.handle("GET /v1/agents/{agent}/kb", "studio", s.handleListKB)
@@ -732,6 +733,7 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /v1/agents/{agent}/handoffs/{conversation}", "studio", s.handleStartHandoff)
 	s.handle("POST /v1/agents/{agent}/handoffs/{conversation}/messages", "studio", s.handleReplyHandoff)
 	s.handle("DELETE /v1/agents/{agent}/handoffs/{conversation}", "studio", s.handleReleaseHandoff)
+	s.handle("PUT /v1/agents/{agent}/handoffs/{conversation}/assign", "studio", s.handleAssignHandoff)
 
 	// Per-tenant BYOK keys (lock released before HTTP verification)
 	// A client reaches them only on a byok plan (checked first in each handler).

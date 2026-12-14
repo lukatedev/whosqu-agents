@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/lukatedev/whosqu-agents/internal/analyst"
 )
 
 // OwnerBriefing builds the text of the daily owner briefing from the same data
@@ -52,6 +54,10 @@ func OwnerBriefing(ctx context.Context, db *sql.DB, now time.Time) (string, erro
 			ids = append(ids, a.ID)
 		}
 		b.WriteString("\nAprobaciones: " + strings.Join(ids, ", "))
+	}
+	// One line from the latest sales report when the analyst produced a recent one.
+	if r, found, err := analyst.Latest(ctx, db); err == nil && found && now.Sub(r.CreatedAt) >= 0 && now.Sub(r.CreatedAt) < analyst.StaleAfter {
+		b.WriteString("\n" + analyst.Line(r))
 	}
 	return b.String(), nil
 }

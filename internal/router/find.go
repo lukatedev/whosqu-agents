@@ -10,7 +10,12 @@ import (
 // Find returns the contact known by a sender id of a channel, without creating
 // one. An unknown channel, empty id, or ambiguous id returns ErrUnknownContact.
 func (r *DB) Find(ctx context.Context, channel, raw string) (core.PrincipalID, error) {
-	platform := platformOf(channel)
+	return r.FindPlatform(ctx, platformOf(channel), raw)
+}
+
+// FindPlatform is Find for an identity platform ("whatsapp", "webrelay", "fake")
+// instead of a channel type. It never creates a contact.
+func (r *DB) FindPlatform(ctx context.Context, platform, raw string) (core.PrincipalID, error) {
 	ids := normalize(platform, raw)
 	if platform == "" || len(ids) == 0 {
 		return "", ErrUnknownContact

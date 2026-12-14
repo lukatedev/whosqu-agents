@@ -259,6 +259,7 @@ func (rt *runtime) handoffFlow(ctx context.Context, id core.Identity, it bus.Ite
 		}
 		if started {
 			rt.publishHandoff(bus.HandoffStarted, id, msg.Channel, msg.Account, conv, string(handoff.Request)+suffix)
+			rt.assignAdvisor(ctx, id, msg.Channel, msg.Account, conv)
 		}
 	}
 	// Record the user message as its own completed turn without calling the

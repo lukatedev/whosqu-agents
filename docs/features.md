@@ -21,6 +21,7 @@ Read-only tools the owner calls from the owner chat on WhatsApp. Both are `Effec
 | --- | --- |
 | `owner_business_summary(period: today\|7d\|30d)` | Active conversations, inbound and outbound messages, new contacts, handoffs open and closed, pending approvals, payments pending, priority and confirmed (sum per currency), model cost in USD. `today` starts at midnight in the agent time zone. |
 | `owner_pending_items()` | Up to 10 each: pending payment reviews (high priority first), open handoffs, pending approvals. |
+| `owner_sales_report()` | The latest daily sales report of the background sales analyst (see below): counts, product codes and the review average; empty until the analyst has run. |
 
 Tests (`internal/tools/builtin/owner_exec_test.go`):
 - `TestOwnerExec_SummaryCountsTenantOnly`
@@ -155,3 +156,38 @@ Tests:
 - `TestOrderPDF_OwnOrderOnlyAndStaffCanSendAny` (negative control verified by removing `owner` from `st().Get`), `TestOrderPDF_CatalogPricesAndClosedSchema`, `TestOrderPDF_FileConfinedToTenantDirAndTenantIsolation` (`internal/tools/builtin/order_pdf_test.go`)
 
 Open: `send_options` and `send_order_pdf` are registered in `CompiledToolNames` but not yet added to default template tool allowlists (an agent profile must list them explicitly); `orders.RenderOrderPDF` renders a single page (orders with more items than fit on one Letter page truncate with a note).
+
+## Multi-advisor handoff routing (plan phase 5, P5.15)
+
+Opt-in per agent, default off: `advisors` in runtime.yaml, next to `staff`:
+
+```yaml
+advisors:
+  strategy: least_open        # round_robin | least_open (default) | by_tag
+  list:
+    - {platform: whatsapp, id: "573000000001", name: Ana, tags: [vip, ventas], max_open: 5}
+```
+
+An advisor is named by the same `platform` and `id` as a `staff` entry, not by the internal principal id (the engine resolves it to the staff contact when a handoff starts; an advisor who never wrote to the agent has no contact yet and is skipped). Only staff can be advisors: `ParseRuntime` fails the load (fail closed) when an advisor is not in `staff`, is also an owner, is duplicated, has a bad strategy, tags (at most 10, 1 to 32 characters) or `max_open` (0 to 1000, 0 means no cap), or when a strategy is set with no advisors. The same rule is repeated in SQL when assigning (`contacts.trust = 'staff'`), so a contact that is not staff in the database never receives a handoff.
+
+When a handoff starts by escalation or by a customer keyword (not by an echo from the business phone, where a person already has the chat), `engine.assignAdvisor` writes `handoffs.assigned_to` (migration 009) through `advisors.Router.Assign`. Eligible advisors are staff with fewer open assigned handoffs than `max_open`; the capacity check and the write are one atomic statement, so concurrent handoffs never overfill an advisor. A handoff with priority `high` (VIP or urgent) prefers eligible advisors tagged `vip`, and falls back to the others when none is free. `round_robin` goes to the next advisor after the last one assigned (kept in `agent_state` `advisors:rr`); `least_open` to the fewest open (ties in config order); `by_tag` to an advisor sharing a tag with the contact (`contact_tags`), least open among them, and otherwise `least_open`. Nobody available leaves the handoff unassigned and audited (`handoff` deny row); the owner alert still goes out. Returning the conversation to the bot deletes the handoff row and so frees the advisor's capacity.
+
+The assignment is audited without text, published as the bus event `handoff.assigned` (reason `auto`, ref the advisor's principal id; SSE for studio and client, push at the normal handoff priority), and the advisor gets a content-free message in their latest direct chat when they have one (conversation id, priority and the reply/release commands). Cloud API chats are skipped for lack of a service window (push still reaches them). Manual route: `PUT /v1/agents/{agent}/handoffs/{conversation}/assign` (studio only, like the other handoff routes; the principal must be a staff contact). The handoff list carries `assigned_to`.
+
+Tests:
+- `TestAdvisors_RoundRobinRotatesInConfigOrder`, `TestAdvisors_LeastOpenPicksFewestAndReleaseFreesCapacity`, `TestAdvisors_ByTagMatchesContactTagThenFallsBack`, `TestAdvisors_HighPriorityPrefersVIPTaggedAdvisor`, `TestAdvisors_MaxOpenIsRespected`, `TestAdvisors_OnlyStaffContactsAreAssigned`, `TestAdvisors_TenantIsolation`, `TestAdvisors_NoAdvisorsOrAlreadyAssignedChangesNothing`, `TestAdvisors_NewRejectsBadConfig` (`internal/advisors/advisors_test.go`)
+- `TestAdvisors_ConfigIsOffByDefaultAndStaffOnly` (`internal/engine/advisors_config_test.go`), `TestAdvisors_HandoffIsAssignedNotifiedAndPublished` (`internal/engine/advisors_test.go`)
+- `TestAdvisors_ManualAssignRequiresStaffAndShowsInList` (`internal/handoff/assign_test.go`), `TestAdvisors_AssignRouteStaffOnlyAndStudioOnly` (`internal/admin/advisors_test.go`), `TestAgentMigration009_AdvisorsAndSalesReports`
+
+## Background sales analyst (plan phase 5, P5.14)
+
+Opt-in per agent, default off: `analyst: {enabled: true, time: "23:55"}` in agent.yaml (HH:MM in the agent `timezone`, default 23:55 so the report covers the whole local day; invalid times fail the load). The scheduler job `sales_analyst` (`scheduler.KindSalesAnalyst`, `scheduler.AnalystHandler`, wired in `internal/engine/business_jobs.go`, `EnsureNamed` daily) computes the metrics of the local day so far with SQL only (`analyst.Compute`; no model call, no plan quota) and stores one row in `sales_reports` (migration 009, primary key `day`). A repeated or retried run the same local day stores nothing (`ON CONFLICT DO NOTHING`) and audits nothing.
+
+Metrics: `conversations` with a customer message in the day; `drafts` (orders started) and `confirmed` (confirmed, paid, shipped or delivered) with `conversion_percent`; `top_products` (catalog SKU, name, units of confirmed orders, top 5); `unanswered` (direct conversations active in the day whose last message is the customer's, older than one hour, with no person on them); `abandoned` (drafts of the day still draft after two hours); `handoffs_started`, `handoffs_returned` (from the audit log) and `handoffs_open`; `reviews` answered and their `review_avg`. The report holds counts, product codes and one average: no message text, customer names, contact ids, order notes or review comments.
+
+Read it with the owner-only tool `owner_sales_report` (EffectRead, MinTrust owner, not for jobs or subagents; the profile must list it) or `GET /v1/agents/{agent}/reports/sales` (studio, client). When a report younger than 36 hours exists, the owner briefing appends one line from it (`analyst.Line`). Sales reports hold no personal data, so subject erasure does not touch them.
+
+Tests:
+- `TestSalesAnalyst_MetricsAreCorrectOnSyntheticData`, `TestSalesAnalyst_EmptyDayIsZeroNotAnError`, `TestSalesAnalyst_SaveIsIdempotentPerDay`, `TestSalesAnalyst_ReportHoldsNoMessageTextOrContactData` (`internal/analyst/analyst_test.go`)
+- `TestSalesAnalyst_HandlerStoresOneReportPerLocalDay`, `TestSalesAnalyst_DisabledHandlerStoresNothing` (`internal/scheduler/analyst_test.go`), `TestSalesAnalyst_ConfigDisabledByDefaultAndTimeValidated` (`internal/config/analyst_test.go`)
+- `TestSalesAnalyst_OwnerToolReturnsLatestReportOwnerOnly`, `TestSalesAnalyst_BriefingGetsOneLineOnlyWhenReportIsFresh` (`internal/tools/builtin/owner_sales_report_test.go`), `TestSalesAnalyst_ReportRouteRolesAndIsolation` (`internal/admin/reports_test.go`)

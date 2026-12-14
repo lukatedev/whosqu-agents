@@ -66,7 +66,7 @@ func New(opts Options) *Dispatcher {
 // Enqueue accepts supported event kinds without waiting for a worker.
 func (d *Dispatcher) Enqueue(event Event) {
 	switch event.Kind {
-	case "approval.pending", "handoff.started", "handoff.message", "channel.degraded", "budget.warning", "payment.review", "payment.priority", "customer.priority":
+	case "approval.pending", "handoff.started", "handoff.assigned", "handoff.message", "channel.degraded", "budget.warning", "payment.review", "payment.priority", "customer.priority":
 	default:
 		return
 	}

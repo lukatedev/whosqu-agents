@@ -1081,6 +1081,7 @@ func (e *runtimeEscalator) Escalate(ctx context.Context, id core.Identity, reaso
 	}
 	if started {
 		e.rt.publishHandoff(bus.HandoffStarted, id, channel, "", id.Conversation, string(handoff.Escalation)+suffix)
+		e.rt.assignAdvisor(ctx, id, channel, "", id.Conversation)
 		contactInfo := e.contactSummary(ctx, principalID, channel, chatID)
 		alertText := fmt.Sprintf("Escalamiento en %s (%s): %s — %s\n%s", e.rt.tenant, id.Profile, reason, summary, contactInfo)
 		if opts.Priority == handoff.PriorityHigh {
