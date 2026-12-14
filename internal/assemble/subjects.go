@@ -18,6 +18,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/memory"
 	"github.com/lukatedev/whosqu-agents/internal/orders"
 	"github.com/lukatedev/whosqu-agents/internal/payments"
+	"github.com/lukatedev/whosqu-agents/internal/reviews"
 	"github.com/lukatedev/whosqu-agents/internal/router"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
@@ -224,6 +225,7 @@ func (r *SubjectRegistry) handlers(tenant core.TenantID) []ext.SubjectHandler {
 		&coreTablesHandler{engineDB: r.engineDB},
 		&paymentsSubjectHandler{},
 		&ordersSubjectHandler{},
+		&reviewsSubjectHandler{},
 		&memorySubjectHandler{},
 		&conversationsSubjectHandler{},
 		&filesSubjectHandler{home: r.home, outDirs: r.outDirs, mergedKey: r.mergedKey},
@@ -457,6 +459,48 @@ func (ordersSubjectHandler) Erase(ctx context.Context, _ core.TenantID, db *sql.
 
 func (ordersSubjectHandler) Merge(ctx context.Context, _ core.TenantID, db *sql.DB, from, to core.PrincipalID) error {
 	return orders.MergeSubject(ctx, db, from, to)
+}
+
+// reviewsSubjectHandler exports and erases the review requests and answers, the
+// campaign send rows and the segment tags of the subject.
+type reviewsSubjectHandler struct{}
+
+func (reviewsSubjectHandler) Name() string { return "reviews" }
+
+func (reviewsSubjectHandler) Export(ctx context.Context, _ core.TenantID, db *sql.DB, p core.PrincipalID) (any, error) {
+	rs, err := reviews.SubjectData(ctx, db, p)
+	if err != nil {
+		return nil, err
+	}
+	sends, err := queryMaps(ctx, db, `SELECT campaign_id, state, reason FROM campaign_sends WHERE contact_id = ? ORDER BY campaign_id`, string(p))
+	if err != nil {
+		return nil, err
+	}
+	tags, err := queryMaps(ctx, db, `SELECT tag FROM contact_tags WHERE contact_id = ? ORDER BY tag`, string(p))
+	if err != nil {
+		return nil, err
+	}
+	if len(rs) == 0 && len(sends) == 0 && len(tags) == 0 {
+		return nil, nil // no section: agents without these features export what they always did
+	}
+	out := make([]map[string]any, 0, len(rs))
+	for _, r := range rs {
+		row := map[string]any{"id": r.ID, "ref": r.Ref, "conversation_id": r.Conversation, "state": r.State, "comment": r.Comment,
+			"skip_reason": r.SkipReason, "created_at": r.CreatedAt.UnixMilli()}
+		if r.Rating > 0 {
+			row["rating"] = r.Rating
+		}
+		out = append(out, row)
+	}
+	return map[string]any{"reviews": out, "campaign_sends": sends, "tags": tags}, nil
+}
+
+func (reviewsSubjectHandler) Erase(ctx context.Context, _ core.TenantID, db *sql.DB, p core.PrincipalID) error {
+	return reviews.EraseSubject(ctx, db, p)
+}
+
+func (reviewsSubjectHandler) Merge(ctx context.Context, _ core.TenantID, db *sql.DB, from, to core.PrincipalID) error {
+	return reviews.MergeSubject(ctx, db, from, to)
 }
 
 // memorySubjectHandler exports and erases semantic & episodic memories via memory.DB.

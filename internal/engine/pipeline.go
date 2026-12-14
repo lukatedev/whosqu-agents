@@ -433,6 +433,11 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 		return err != nil, err
 	}
 
+	// 5c. Post-sale review answers (opt-in per agent).
+	if handled, err := rt.captureReview(ctx, id, it, itemIDs); handled || err != nil {
+		return err != nil, err
+	}
+
 	// 6. Public consent gate (Ley 1581) if configured.
 	if pc.Profile.Kind == core.ProfilePublic && rt.rtCfg.Consent.Enabled && rt.rtCfg.Consent.Version != "" {
 		c, err := rt.router.Consent(ctx, m.Principal)

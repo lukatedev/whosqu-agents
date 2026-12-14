@@ -58,6 +58,7 @@ type EngineAPI interface {
 	NotifyTenantWork(id core.TenantID)
 	Ask(ctx context.Context, tenant core.TenantID, profile core.ProfileID, sender, text string) (engine.AskResult, error)
 	EnqueueTemplate(ctx context.Context, tenant core.TenantID, account, chatID, key string, tpl core.Template) (string, error)
+	StartCampaign(ctx context.Context, tenant core.TenantID, req engine.CampaignRequest) (engine.CampaignResult, error)
 	ListSupportRequests(ctx context.Context, status string) ([]engine.SupportRequest, error)
 	CompleteSupportRequest(ctx context.Context, requestID string) error
 }
@@ -709,6 +710,7 @@ func (s *Server) registerRoutes() {
 	// Payment reconciliation: the engine never confirms a payment; only a person does.
 	s.registerPaymentRoutes()
 	s.registerOrderRoutes()
+	s.registerCampaignRoutes()
 
 	// Knowledge base (AI-assisted upload keeps failed-eval docs as draft)
 	s.handle("GET /v1/agents/{agent}/kb", "studio", s.handleListKB)

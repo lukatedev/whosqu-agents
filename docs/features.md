@@ -29,7 +29,7 @@ Tests (`internal/tools/builtin/owner_exec_test.go`):
 - `TestOwnerExec_PendingItemsCappedAtTen`
 - `TestOwnerExec_TenantIsolation`
 
-Open: the daily briefing (an owner-directed scheduled job with an opt-in agent flag) needs a new field in `internal/config/agent.go` and is not implemented.
+The daily briefing is below (Daily owner briefing).
 
 ## Business hours (plan 7.2)
 
@@ -102,3 +102,38 @@ State machines: orders draft to confirmed or cancelled; confirmed to paid, shipp
 Tests: `TestOrders_*` and `TestAppointments_*` in `internal/orders`, `internal/tools/builtin`, `internal/admin` and `internal/assemble`; `TestAgentMigration007_OrdersAndAppointments`.
 
 Open: the order tools are not yet in the template tool allowlists (an agent profile must list them); order_confirm by a customer through HITL is not offered.
+
+## Daily owner briefing (plan phase 5)
+
+Opt-in per agent, default off: `briefing: {enabled: true, time: "08:00"}` in agent.yaml (HH:MM in the agent `timezone`; invalid times fail the load). The scheduler job `briefing` (`scheduler.KindBriefing`, `scheduler.BriefingHandler`, wired in `internal/engine/business_jobs.go`, scheduled daily with `EnsureNamed` in the agent time zone) sends the owner one short Spanish message built by `builtin.OwnerBriefing` from the same queries as `owner_business_summary` (last 24 hours) and `owner_pending_items`: counts and ids (payment reviews, conversations with an advisor, approvals), never customer names, phone numbers or message text. It goes only to the most recently active direct chat of a contact with owner trust (never a group, never a customer), through `rt.send` (pre-outbound hooks, outbox) and the plan quota (reserved before sending, refunded if the send fails). It is idempotent per local day (`agent_state` key `briefing:sent_day`, outbox key `briefing:<day>`). With no owner direct chat, or on Cloud API outside the 24h window (no template is configured for it), it audits one `briefing` deny row per day and sends nothing.
+
+Tests:
+- `TestBriefing_DisabledByDefaultAndTimeValidated` (`internal/config/briefing_reviews_test.go`)
+- `TestBriefing_SendsOwnerSummaryOncePerDayWithoutCustomerText`, `TestBriefing_NoOwnerChatIsAuditedOnceAndNeverGoesToCustomers`, `TestBriefing_DisabledSendsNothing`, `TestBriefing_CloudAPIOutsideWindowIsSkippedOnce`, `TestBriefing_EnsureNamedRunsAtConfiguredLocalTime` (`internal/scheduler/briefing_test.go`)
+
+## Post-sale review requests (plan phase 5)
+
+Opt-in per agent, default off: `reviews: {enabled: true, delay_hours: 48, text: "...", template: "resena_pedido", template_language: "es_CO"}` (`delay_hours` 1 to 720, default 48; `text` defaults to a Colombian Spanish request for a rating from 1 to 5). The scheduler job `review_request` (every 30 minutes; `scheduler.ReviewsHandler`) finds orders delivered, and appointments done, at least `delay_hours` ago and sends one request to the customer's own direct conversation. Migration 008 `reviews` has a unique `ref` (`order:<id>` or `appointment:<id>`), so there is at most one request per order or appointment, and a skipped one is final (state `skipped` with a reason code, one audit row `review_request`). The shared `scheduler.Outreach` rules are the follow-up rules: trusted channel, never a group, never during a handoff, never an unknown or opted-out contact (the Ley 1581 opt-out lives in `contacts.opt_out_at`, which the privacy ledger restores); free text only inside the 24h service window, otherwise (Cloud API only) the configured template and only when the opt-in check (accepted notice, no opt-out) says yes: with consent off or no check, template sends are denied. Plan quota is charged once per request (intent saved first) and refunded when the send fails.
+
+A customer's reply is captured in the pipeline before the model (`engine.captureReview`): while a request awaits (at most 7 days), in a direct chat, a message starting with 1 to 5 (optionally "4/5", then a comment) is the rating, and a short message without a question mark is a comment; longer text and questions stay ordinary conversation. The answer is stored once in `reviews` (rating, comment up to 500 bytes), acknowledged with a fixed thanks, and audited as `review` with the rating only. Ley 1581: `SubjectRegistry` export has a `reviews` section (reviews, campaign sends, tags) and erasure deletes them (`reviewsSubjectHandler`, `reviews.EraseSubject`); a contact merge moves them.
+
+Tests:
+- `TestReviews_ConfigDefaultsAndBounds` (`internal/config/briefing_reviews_test.go`)
+- `TestReviews_RequestedOncePerOrderAfterTheDelay`, `TestReviews_AppointmentDoneIsAsked`, `TestReviews_OptedOutContactIsNeverAskedAndAuditedOnce`, `TestReviews_ConsentOffDeniesTemplateOutsideWindow`, `TestReviews_TemplateGoesOutsideWindowOnlyWhenOptedIn`, `TestReviews_GroupAndHandoffConversationsAreNotAsked`, `TestReviews_DisabledAndOtherTenantSendNothing` (`internal/scheduler/reviews_test.go`)
+- `TestReviews_ParseReplyRatingAndComment`, `TestReviews_StoreOneReviewPerRefAndOneAnswer` (`internal/reviews/reviews_test.go`)
+- `TestReviews_AnswerIsStoredAcknowledgedAndNeverReachesTheModel` (`internal/engine/campaign_test.go`)
+- `TestReviews_SubjectExportAndErasureCoverReviewsSendsAndTags` (`internal/assemble/reviews_subject_test.go`), `TestAgentMigration008_ReviewsTagsCampaigns` (`internal/store/migrations/migrations_test.go`)
+
+Open: outside the 24h window only Cloud API can send (a template); on WhatsApp bridge and web relay a request is skipped (`outside_window_unsupported_channel`), like follow-ups, so a delay above 24 hours needs the customer to have written in the last day or a Cloud API template.
+
+## Segmented campaigns (plan phase 5)
+
+`POST /v1/agents/{agent}/campaigns` (studio only; `docs/api-v0.0.2.md`) sends one message to a segment: filters `vip`, `order_status`, `contacted_within_days` and `tag` (contact tags are set with `PUT .../contacts/{contact}/tags`, table `contact_tags`). `dry_run` returns only the recipient count; sending needs `confirm: true`. `campaigns.Select` puts the exclusions in the SQL, so a dry run counts exactly what a send reaches: opted-out contacts, contacts who have not accepted the configured privacy notice version (no `consent` configured selects nobody), and staff, owner or system contacts are never selected; at most 500 per campaign. `Engine.StartCampaign` stores the campaign and one `campaign_sends` row per recipient (primary key = idempotency; a repeated `key` resumes and never sends twice), then for each recipient re-checks `scheduler.Outreach` (opt-out, consent, handoff, group, trusted channel, 24h window, template opt-in), charges the plan quota (the first quota refusal ends the batch), and sends through `rt.send` and the outbox; the outbox pump paces delivery. The recipient cap, the 24h-window and template rules, and the plan quota are the outbound limits that apply: the `outbound.per_hour` cap belongs to model-initiated `send_message` and is not used. Results and the audit row (`campaigns.send`) carry counts only.
+
+Tests:
+- `TestCampaigns_SelectNeverReturnsOptedOutOrContactsWithoutConsent` (negative control: dropping `opt_out_at IS NULL` from `Select` makes it fail), `TestCampaigns_SegmentFiltersCombineWithAnd`, `TestCampaigns_SegmentValidation`, `TestCampaigns_CreateIsIdempotentAndStatusHasCountsOnly` (`internal/campaigns/campaigns_test.go`)
+- `TestCampaigns_DryRunReturnsTheCountOnlyAndSendsNothing`, `TestCampaigns_SendNeedsExplicitConfirm`, `TestCampaigns_ConfirmQueuesOnlyForConsentedContactsAndNeverOptedOut`, `TestCampaigns_RepeatedKeyNeverSendsTwice`, `TestCampaigns_OptOutAfterSelectionIsSkippedOnResume`, `TestCampaigns_ContactsWithoutConsentConfigAreNeverSelected` (`internal/engine/campaign_test.go`)
+- `TestCampaigns_OutreachDeniesTemplatesWithoutOptInAndNeverMessagesOptedOut` (`internal/scheduler/outreach_test.go`)
+- `TestCampaigns_ClientAndLeadTokensAreForbidden`, `TestCampaigns_TenantIsolation`, `TestCampaigns_DryRunReturnsTheCountOnly`, `TestCampaigns_BadRequestsAreRefused`, `TestCampaigns_ConfirmIsIdempotentAndAuditedWithCountsOnly` (`internal/admin/campaigns_test.go`), route table in `TestF095RouteIsolation`
+
+Open: a send runs inside the request (at most 500 messages); there is no pause or cancel of a running campaign, and a message that fails to queue is recorded as skipped `send_failed`, not retried.

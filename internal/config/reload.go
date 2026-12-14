@@ -43,6 +43,10 @@ type TenantConfig struct {
 	Urgency Urgency
 	// FollowUp configures automatic silent-conversation follow-ups; disabled by default.
 	FollowUp FollowUp
+	// Briefing is the daily owner briefing; disabled by default.
+	Briefing Briefing
+	// Reviews is the post-sale review request; disabled by default.
+	Reviews Reviews
 }
 
 // Snapshot is an immutable view of every tenant's configuration. Profiles and prompts of a
@@ -164,7 +168,7 @@ func (l *Loader) loadTenant(id core.TenantID) (TenantConfig, error) {
 	if err != nil {
 		return TenantConfig{}, err
 	}
-	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
+	tc := TenantConfig{Tenant: a.Tenant, Payments: a.Payments, Urgency: a.Urgency, FollowUp: a.FollowUp, Briefing: a.Briefing, Reviews: a.Reviews, Profiles: make(map[core.ProfileID]ProfileConfig, len(a.Profiles))}
 	for _, p := range a.Profiles {
 		in, err := l.home.Instructions(id, p.ID)
 		if err != nil {

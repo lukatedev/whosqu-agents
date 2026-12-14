@@ -21,6 +21,8 @@ const (
 	KindAgentPrompt      = "agent_prompt"      // configured job running an agent turn
 	KindFollowUp         = "follow_up"         // automatic follow-up of silent conversations
 	KindTakeoverLearning = "takeover_learning" // extract knowledge drafts from a released handoff
+	KindBriefing         = "briefing"          // daily owner briefing
+	KindReviewRequest    = "review_request"    // post-sale review requests
 )
 
 var (

@@ -50,6 +50,8 @@ var readRoutes = map[string]bool{
 	"GET /v1/agents/{agent}/conversations":                         true,
 	"GET /v1/agents/{agent}/conversations/{conversation}/messages": true,
 	"GET /v1/devices":                                              true,
+	// Counts only (no contact ids or text); studio-only through the role table.
+	"GET /v1/agents/{agent}/campaigns/{campaign}": true,
 }
 
 // requiredScope maps a route to the single device capability scope it needs.

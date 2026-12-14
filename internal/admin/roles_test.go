@@ -88,6 +88,9 @@ func TestF095RouteIsolation(t *testing.T) {
 		"POST /v1/agents/{agent}/payments/confirmations":             "studio-unscoped",
 		"GET /v1/agents/{agent}/orders":                              "studio,client",
 		"GET /v1/agents/{agent}/appointments":                        "studio,client",
+		"POST /v1/agents/{agent}/campaigns":                          "studio",
+		"GET /v1/agents/{agent}/campaigns/{campaign}":                "studio",
+		"PUT /v1/agents/{agent}/contacts/{contact}/tags":             "studio",
 		// client tokens may only set "cancelled"; the handler returns 403 otherwise (TestOrders_ClientCannotRunStaffTransitions).
 		"PUT /v1/agents/{agent}/orders/{order}/status":                 "studio,client",
 		"PUT /v1/agents/{agent}/appointments/{appointment}/status":     "studio,client",

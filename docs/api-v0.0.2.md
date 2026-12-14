@@ -431,6 +431,23 @@ PUT status takes `{"status":"..."}` and returns the updated row. A client token 
 {"orders":[{"id":"ord_demo","status":"draft","items":[{"sku":"DEMO-1","variant":"M","name":"Demo shirt","qty":2,"unit_price":4500000}],"total":"90000.00","total_minor":9000000,"currency":"COP","notes":"","created_at":"2030-01-01T12:00:00Z","updated_at":"2030-01-01T12:00:00Z"}]}
 ```
 
+## Segmented campaigns
+
+Additive in v0.0.2. A campaign is one message to the contacts of a segment. Studio tokens only (a client or lead token gets 403; a studio token scoped to another agent gets the same 404 as for a missing agent).
+
+| Method | Path | Roles | Device scope |
+| --- | --- | --- | --- |
+| POST | /v1/agents/{agent}/campaigns | studio | write |
+| GET | /v1/agents/{agent}/campaigns/{campaign} | studio | read |
+
+POST takes `{"key":"navidad","segment":{...},"text":"...","template":"promo_navidad","template_language":"es_CO","dry_run":false,"confirm":true}`; unknown fields give 400. `segment` needs at least one filter and the filters combine with AND: `vip` (true or false), `order_status` (`draft`, `confirmed`, `paid`, `shipped`, `delivered` or `cancelled`: the contact has an order in that status), `contacted_within_days` (1 to 3650, last conversation activity) and `tag` (see the contacts section). `text` is required (at most 1000 bytes); `template` is optional and used outside the 24h window of a Cloud API conversation. `key` (optional, 1 to 48 lowercase letters, digits, hyphens or underscores) makes the request idempotent: the campaign id is `cmp_<key>`, and repeating the request sends nothing twice. Without a key the id is random.
+
+`dry_run: true` returns `{"dry_run":true,"recipients":3}` (plus `"capped":true` at 500) and stores and sends nothing. Sending needs `confirm: true`; without it, and without `dry_run`, the answer is 400. Only contacts who accepted the agent's current privacy notice (`consent` configured in runtime.yaml; with no notice nobody is selected), did not opt out and are customers or unknown contacts (never staff, owner or system) are selected, at most 500, each in its most recent direct conversation. Every message goes through the outbox and plan quotas: inside the 24h service window as text, outside it only as the approved template and only to a contact who opted in; groups, untrusted channels and conversations in handoff are skipped, and an opt-out after selection is still honoured when the message is queued. A plan quota refusal ends the batch. The send answers `{"dry_run":false,"recipients":3,"campaign":{"id":"cmp_navidad","status":"done","total":3,"queued":2,"skipped":1,"pending":0,"skipped_reasons":{"opted_out":1}}}`; GET status returns the `campaign` object. Responses and the audit log carry counts only: no contact ids, names, phone numbers or message text.
+
+```json
+{"dry_run":false,"recipients":3,"campaign":{"id":"cmp_navidad","status":"done","total":3,"queued":2,"skipped":1,"pending":0,"skipped_reasons":{"opted_out":1}}}
+```
+
 ## Knowledge base
 
 | Method | Path | Roles | Device scope |
@@ -459,6 +476,7 @@ GET lists unique documents visible through owner profiles. Ingest processes conf
 | PATCH | /v1/agents/{agent}/contacts/{contact} | studio | write |
 | DELETE | /v1/agents/{agent}/contacts/{contact} | studio | write |
 | PUT | /v1/agents/{agent}/contacts/{contact}/vip | studio,client | write |
+| PUT | /v1/agents/{agent}/contacts/{contact}/tags | studio | write |
 
 Contacts are ordered by newest creation first (up to 200). All contact time fields are Unix ms, with optional `consent_at` and `opt_out_at`.
 
@@ -469,6 +487,8 @@ Contacts are ordered by newest creation first (up to 200). All contact time fiel
 Export, patch and delete accept optional `platform` and `kind`. Without platform, the trimmed path value is the exact contact primary key and kind is ignored. With platform, find exactly one contact by platform and identity value, optionally restricted to kind. Trim all three, lowercase platform and kind, and normalize `wa-bridge`, `cloudapi` and `whatsmeow` to `whatsapp`. Absent or ambiguous contacts give 404. Patch takes a nonempty `name` to rename and an optional `opt_out` boolean to opt out or back in. Both may be omitted (or null). Returns `{"contact":"contact-demo","updated":true}`. Delete erases subject data and returns `{"contact":"contact-demo","erased":true}`. These routes can give 503 for an unavailable store.
 
 VIP flag: `PUT /v1/agents/{agent}/contacts/{contact}/vip` takes `{"vip":true}` or `{"vip":false}` (the field is required and no other field is accepted) and returns `{"contact":"contact-demo","vip":true}`. It accepts the same optional `platform` and `kind` as patch. Studio and client tokens may call it (a client or scoped studio token only on its own agent; other tenants and unknown contacts give the same 404). A VIP contact's inbound messages publish `customer.priority` and escalations from them get handoff priority `high`. The flag changes neither trust nor tools. The contact list rows carry `vip`.
+
+Segment tags: `PUT /v1/agents/{agent}/contacts/{contact}/tags` takes `{"tags":["mayorista"]}` (the field is required; an empty list clears the tags; at most 20 tags of 1 to 32 lowercase letters, digits, hyphens or underscores) and returns `{"contact":"contact-demo","tags":["mayorista"]}`. Studio tokens only. Tags only select the recipients of a campaign; they change neither trust nor tools.
 
 ```json
 {"name":"Demo","opt_out":true}

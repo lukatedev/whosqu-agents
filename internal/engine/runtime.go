@@ -637,6 +637,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 	} else {
 		sched.Register(scheduler.KindFollowUp, func(context.Context, core.Identity, scheduler.Job) error { return nil })
 	}
+	rt.registerBusinessJobs(ctx, sched, tCfg, rtCfg, rtDB, planEnf, auditLog)
 	if len(rtCfg.Jobs) > 0 {
 		ajCfg := agentjob.Config{
 			Tenant:           tid,

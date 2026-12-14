@@ -40,6 +40,8 @@ type agentFile struct {
 	Payments *paymentsFile          `yaml:"payments"`
 	Urgency  *urgencyFile           `yaml:"urgency"`
 	FollowUp *followUpFile          `yaml:"followup"`
+	Briefing *briefingFile          `yaml:"briefing"`
+	Reviews  *reviewsFile           `yaml:"reviews"`
 }
 
 type profileFile struct {
@@ -65,6 +67,10 @@ type Agent struct {
 	Urgency Urgency
 	// FollowUp configures automatic silent-conversation follow-ups; disabled by default.
 	FollowUp FollowUp
+	// Briefing is the daily owner briefing; disabled by default.
+	Briefing Briefing
+	// Reviews is the post-sale review request; disabled by default.
+	Reviews Reviews
 }
 
 // LoadAgent reads and validates agents/<tenant>/agent.yaml through the tenant root.
@@ -130,6 +136,16 @@ func ParseAgent(id core.TenantID, data []byte) (Agent, error) {
 		return Agent{}, fmt.Errorf("agent.yaml: followup: %w", err)
 	}
 	a.FollowUp = fu
+	br, err := buildBriefing(f.Briefing)
+	if err != nil {
+		return Agent{}, fmt.Errorf("agent.yaml: briefing: %w", err)
+	}
+	a.Briefing = br
+	rv, err := buildReviews(f.Reviews)
+	if err != nil {
+		return Agent{}, fmt.Errorf("agent.yaml: reviews: %w", err)
+	}
+	a.Reviews = rv
 	return a, nil
 }
 

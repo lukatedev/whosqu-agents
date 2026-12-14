@@ -450,3 +450,49 @@ func TestAgentMigration007_OrdersAndAppointments(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentMigration008_ReviewsTagsCampaigns proves the review, tag and campaign
+// tables: one review per order or appointment, valid ratings only, and one send
+// row per campaign and contact.
+func TestAgentMigration008_ReviewsTagsCampaigns(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 8 || files[7].Name != "008_reviews_campaigns.sql" {
+		t.Fatalf("want migration 008, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files[:7])
+	applyAll(t, db, files[7:])
+	for _, q := range []string{
+		"INSERT INTO reviews (id, ref, contact_id, conversation_id, created_at) VALUES ('r1', 'order:o1', 'p1', 'c1', 1)",
+		"INSERT INTO contact_tags (contact_id, tag) VALUES ('p1', 'mayorista')",
+		"INSERT INTO campaigns (id, segment, created_at, updated_at) VALUES ('k1', '{}', 1, 1)",
+		"INSERT INTO campaign_sends (campaign_id, contact_id) VALUES ('k1', 'p1')",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var state string
+	if err := db.QueryRow("SELECT state FROM reviews WHERE id = 'r1'").Scan(&state); err != nil || state != "pending" {
+		t.Fatalf("review default state %q %v", state, err)
+	}
+	for name, q := range map[string]string{
+		"second review of the same order": "INSERT INTO reviews (id, ref, contact_id, conversation_id, created_at) VALUES ('r2', 'order:o1', 'p1', 'c1', 1)",
+		"rating 6":                        "UPDATE reviews SET rating = 6",
+		"rating 0":                        "UPDATE reviews SET rating = 0",
+		"review state":                    "UPDATE reviews SET state = 'sent'",
+		"duplicate tag":                   "INSERT INTO contact_tags (contact_id, tag) VALUES ('p1', 'mayorista')",
+		"empty tag":                       "INSERT INTO contact_tags (contact_id, tag) VALUES ('p1', '')",
+		"segment json":                    "UPDATE campaigns SET segment = 'not json'",
+		"campaign status":                 "UPDATE campaigns SET status = 'paused'",
+		"duplicate send":                  "INSERT INTO campaign_sends (campaign_id, contact_id) VALUES ('k1', 'p1')",
+		"send state":                      "UPDATE campaign_sends SET state = 'sent'",
+	} {
+		if _, err := db.Exec(q); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}
