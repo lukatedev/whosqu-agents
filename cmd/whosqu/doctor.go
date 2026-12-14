@@ -69,6 +69,7 @@ var unsafePublicTools = []string{
 	"memory_undo",
 	"owner_business_summary",
 	"owner_pending_items",
+	"owner_sales_report",
 	"chat_import_read",
 	"chat_import_mark",
 	"history_recent",
