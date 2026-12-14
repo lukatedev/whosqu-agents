@@ -31,6 +31,11 @@ const (
 	tagInstruction = "Describe this product photo with up to 8 tags."
 )
 
+// TaggerPrincipal is the principal of every autotag model call. The media
+// reader lets only this principal, on a job turn, read catalog images; no
+// channel contact or scheduler job id has a "system:" prefix.
+const TaggerPrincipal core.PrincipalID = "system:catalog-tagger"
+
 // Tagger asks a model to describe the untagged images of one catalog. It is
 // opt-in: the engine builds it only when agent.yaml enables catalog_autotag.
 type Tagger struct {
@@ -115,9 +120,11 @@ func (t Tagger) Run(ctx context.Context) (TagReport, error) {
 			continue
 		}
 		att.Path = path.Join(Dir, it.File)
+		taggerID := t.Identity
+		taggerID.Principal = TaggerPrincipal
 		att.Caption = ""
 		resp, err := t.Gateway.Generate(ctx, ext.ModelRequest{
-			Identity: t.Identity, Purpose: tagPurpose, Models: []string{model}, SystemStatic: tagSystem,
+			Identity: taggerID, Purpose: tagPurpose, Models: []string{model}, SystemStatic: tagSystem,
 			MaxOutputTokens: tagTokens,
 			Messages: []core.Message{{Role: core.RoleUser, Parts: []core.Part{
 				{Text: tagInstruction, Trust: core.TrustSystem},

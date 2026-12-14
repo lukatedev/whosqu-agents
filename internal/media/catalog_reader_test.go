@@ -5,11 +5,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/lukatedev/whosqu-agents/internal/catmedia"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
-func TestMediaReader_CatalogImageReadableOnlyByJobIdentity(t *testing.T) {
+func TestMediaReader_CatalogImageReadableOnlyByTaggerJob(t *testing.T) {
 	home := config.Home(t.TempDir())
 	p := core.Profile{ID: "owner", TenantID: "media-test", Kind: core.ProfileOwner}
 	if err := home.InitTenant(p.TenantID, p.ID); err != nil {
@@ -24,8 +25,12 @@ func TestMediaReader_CatalogImageReadableOnlyByJobIdentity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var mkAs func(core.PrincipalID, core.TurnOrigin) core.Identity
 	mk := func(origin core.TurnOrigin) core.Identity {
-		id, err := core.NewIdentity(p.TenantID, p, "job:x", core.TrustOwner, origin, "", "turn")
+		return mkAs(catmedia.TaggerPrincipal, origin)
+	}
+	mkAs = func(principal core.PrincipalID, origin core.TurnOrigin) core.Identity {
+		id, err := core.NewIdentity(p.TenantID, p, principal, core.TrustOwner, origin, "", "turn")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -37,6 +42,11 @@ func TestMediaReader_CatalogImageReadableOnlyByJobIdentity(t *testing.T) {
 	}
 	if _, err := read(t.Context(), mk(core.OriginDirect), core.Attachment{Path: "media/bag.png"}, 100); err == nil {
 		t.Fatal("a direct identity read the catalog")
+	}
+	for _, other := range []core.PrincipalID{"job:x", "job:system:agent_prompt:catalog-tagger", "c_contact"} {
+		if _, err := read(t.Context(), mkAs(other, core.OriginJob), core.Attachment{Path: "media/bag.png"}, 100); err == nil {
+			t.Fatalf("job principal %s read the catalog", other)
+		}
 	}
 	for _, path := range []string{"media/index.yaml", "media/../agent.yaml", "media/sub/bag.png"} {
 		if _, err := read(t.Context(), mk(core.OriginJob), core.Attachment{Path: path}, 100); err == nil {

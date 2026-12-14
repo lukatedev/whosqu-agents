@@ -110,9 +110,9 @@ func Reader(home storage.Home) func(context.Context, core.Identity, core.Attachm
 	return func(_ context.Context, id core.Identity, att core.Attachment, limit int64) ([]byte, error) {
 		dirPath := ContactDir(id.Principal)
 		name := path.Base(att.Path)
-		// The catalog autotagger (a scheduler job) may read one image of the
-		// tenant's own media directory; nobody else can name that directory.
-		if id.Valid() && home != nil && id.Origin == core.OriginJob && att.Path == path.Join(catmedia.Dir, name) && catalogImage.MatchString(name) {
+		// Only the catalog autotagger may read one image of the tenant's own
+		// media directory; other jobs and contacts cannot name that directory.
+		if id.Valid() && home != nil && id.Origin == core.OriginJob && id.Principal == catmedia.TaggerPrincipal && att.Path == path.Join(catmedia.Dir, name) && catalogImage.MatchString(name) {
 			dirPath = catmedia.Dir
 		} else if !id.Valid() || home == nil || att.Path != path.Join(dirPath, name) || !storedName.MatchString(name) {
 			return nil, core.ErrPermissionDenied
