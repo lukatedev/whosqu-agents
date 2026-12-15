@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,5 +83,20 @@ func TestDoctor_DefaultEmbeddingsNeedTheirProvider(t *testing.T) {
 	}
 	if !RunDoctor(t.Context(), home, false).HasFailures() {
 		t.Fatal("an incomplete embeddings block was accepted")
+	}
+}
+
+func TestKBEmbeddingsSet_KeepsTheModelWhenTheProviderLimitsTheBackfill(t *testing.T) {
+	home := setupHardenedHome(t, "name: Shop\ntimezone: UTC\nplan: starter\nprofiles:\n  customer:\n    kind: public\n")
+	var out bytes.Buffer
+	c := cliApp{home: home, out: &out}
+	err := c.applyEmbeddings("shop", "gemini/gemini-embedding-2", 768, func() (int, error) {
+		return 32, fmt.Errorf("%w: rate limited", engine.ErrBackfillIncomplete)
+	})
+	if err != nil || !strings.Contains(out.String(), "32 texts embedded") || !strings.Contains(out.String(), "stopped early") {
+		t.Fatalf("limited backfill = %v\n%s", err, out.String())
+	}
+	if rc, err := engine.LoadRuntime(home, "shop"); err != nil || rc.Embeddings.Dim != 768 {
+		t.Fatalf("the model was not kept: %+v, %v", rc.Embeddings, err)
 	}
 }

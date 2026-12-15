@@ -348,10 +348,15 @@ func (c *cliApp) cmdMemory(ctx context.Context, args []string) error {
 }
 
 // setEmbeddings switches the embedding model of one agent: it saves it in
-// runtime.yaml and embeds every memory and document with it. A model that does
-// not answer leaves the previous configuration in place. Only explicit operator
-// commands call it.
+// runtime.yaml and embeds every memory and document with it. A provider limit on
+// the way keeps the model and what is embedded; a model that does not answer
+// leaves the previous configuration in place. Only explicit operator commands
+// call it.
 func (c *cliApp) setEmbeddings(ctx context.Context, tid core.TenantID, model string, dim int) error {
+	return c.applyEmbeddings(tid, model, dim, func() (int, error) { return c.backfillEmbeddings(ctx, tid) })
+}
+
+func (c *cliApp) applyEmbeddings(tid core.TenantID, model string, dim int, backfill func() (int, error)) error {
 	kind := "local"
 	if strings.Contains(model, "/") {
 		kind = "hosted"
@@ -360,8 +365,10 @@ func (c *cliApp) setEmbeddings(ctx context.Context, tid core.TenantID, model str
 	if err != nil {
 		return err
 	}
-	n, err := c.backfillEmbeddings(ctx, tid)
-	if err != nil {
+	n, err := backfill()
+	if errors.Is(err, engine.ErrBackfillIncomplete) {
+		fmt.Fprintf(c.out, "%s: the model works but stopped early (%v); the running engine embeds the rest in the background\n", tid, err)
+	} else if err != nil {
 		return errors.Join(fmt.Errorf("embeddings not changed: %w", err), restore())
 	}
 	fmt.Fprintf(c.out, "%s: %s embeddings with %s, %d texts embedded; run \"whosqu agent reload %s\" if the engine is running\n", tid, kind, model, n, tid)

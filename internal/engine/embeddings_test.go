@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -117,6 +118,8 @@ func TestEmbeddings_BackfillReportsAModelThatDoesNotAnswer(t *testing.T) {
 	e, tid := embeddingsEngine(t, srv.URL)
 	if _, err := e.BackfillEmbeddings(t.Context(), tid); err == nil {
 		t.Fatal("a failing embedding model was accepted")
+	} else if errors.Is(err, ErrBackfillIncomplete) {
+		t.Fatal("a model that never answered counts as working")
 	}
 }
 
@@ -201,5 +204,33 @@ func TestEmbeddings_DefaultIsOptionalAndValidated(t *testing.T) {
 	incomplete := EmbeddingsSpec{Kind: "local", Model: "embeddinggemma-2"}
 	if own.Or(def) != own || incomplete.Or(def) != incomplete || (EmbeddingsSpec{}).Or(def) != def {
 		t.Fatal("the default must only replace a missing block")
+	}
+}
+
+func TestEmbeddings_BackfillReportsAProviderLimitAsIncomplete(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) > 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		values := make([]float32, 768)
+		values[0] = 1
+		_ = json.NewEncoder(w).Encode(map[string]any{"embedding": map[string]any{"values": values}})
+	}))
+	defer srv.Close()
+	e, tid := embeddingsEngine(t, srv.URL)
+	rt, release, err := e.acquireRuntime(t.Context(), tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err := rt.db.ExecContext(t.Context(), `INSERT INTO memories
+		(id, owner_profile, title, content, provenance, valid_from, created_at, updated_at)
+		VALUES ('m1', 'owner', 'Reparto', 'El despacho sale los martes', 'owner', 1, 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.BackfillEmbeddings(t.Context(), tid); !errors.Is(err, ErrBackfillIncomplete) {
+		t.Fatalf("limited backfill = %v", err)
 	}
 }

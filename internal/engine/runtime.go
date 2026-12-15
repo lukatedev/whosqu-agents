@@ -815,6 +815,10 @@ func (rt *runtime) backfillEmbeddings(ctx context.Context, maxChunks int) (int, 
 	return 0, nil
 }
 
+// ErrBackfillIncomplete means the embedding model answered but stopped before
+// every text had a vector. The scheduled backfill goes on with the rest.
+var ErrBackfillIncomplete = errors.New("engine: embedding backfill incomplete")
+
 // BackfillEmbeddings checks that the configured embedding model answers with
 // vectors of the configured size and embeds everything still missing one.
 func (e *Engine) BackfillEmbeddings(ctx context.Context, tenant core.TenantID) (int, error) {
@@ -836,7 +840,11 @@ func (e *Engine) BackfillEmbeddings(ctx context.Context, tenant core.TenantID) (
 		}
 		break
 	}
-	return rt.backfillEmbeddings(ctx, -1)
+	n, err := rt.backfillEmbeddings(ctx, -1)
+	if err != nil {
+		err = fmt.Errorf("%w: %w", ErrBackfillIncomplete, err)
+	}
+	return n, err
 }
 
 func backfillInterval(cfg RuntimeConfig) time.Duration {

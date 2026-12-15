@@ -125,7 +125,15 @@ func (s *DB) Backfill(ctx context.Context, id core.Identity) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return len(missing), s.index(ctx, id, missing)
+	// Stored in small groups, so a failure keeps what was already paid for.
+	done := 0
+	for group := range slices.Chunk(missing, 32) {
+		if err := s.index(ctx, id, group); err != nil {
+			return done, fmt.Errorf("memory: backfill: %w", err)
+		}
+		done += len(group)
+	}
+	return done, nil
 }
 
 // Reindex re-embeds every memory and episode with another model and switches the

@@ -693,16 +693,18 @@ func (s *DB) Backfill(ctx context.Context, id core.Identity, limit int) (int, er
 		return 0, err
 	}
 	// Stored in small groups, so a failure keeps what was already paid for.
+	done := 0
 	for group := range slices.Chunk(docs, 32) {
 		vectors, err := hybrid.Vectors(ctx, e, id, group)
 		if err != nil {
-			return 0, fmt.Errorf("rag: backfill: %w", err)
+			return done, fmt.Errorf("rag: backfill: %w", err)
 		}
 		for i, d := range group {
 			if err := put(ctx, s.cfg.DB, e.Model(), d, vectors[i]); err != nil {
-				return 0, err
+				return done, err
 			}
 		}
+		done += len(group)
 	}
 	if _, err := s.cfg.DB.ExecContext(ctx, "UPDATE kb_collections SET embed_model = ?", e.Model()); err != nil {
 		return 0, fmt.Errorf("rag: backfill: %w", err)
