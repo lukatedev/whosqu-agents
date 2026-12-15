@@ -48,6 +48,9 @@ packages-desktop: release
 			ARCH=$$arch VERSION=$$version SUPERDASH_UNPACKED="$$unpacked" SUPERDASH_STAGED="$$stage" $(GO) run $(NFPM) package -f packaging/nfpm-desktop.yaml -p $$fmt -t dist/packages-desktop/; \
 		done; \
 	done
+	@for p in dist/packages-desktop/*.pkg.tar.zst; do \
+		bsdtar -tf "$$p" | grep -qx 'opt/superdash-whosqu/resources/app.asar' || { echo "$$p: missing resources/app.asar" >&2; exit 1; }; \
+	done
 	cd dist/packages-desktop && sha256sum *.pkg.tar.zst *.deb *.rpm > SHA256SUMS.txt
 
 test:
