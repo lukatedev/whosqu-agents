@@ -76,18 +76,24 @@ func DefaultPrices() map[string]Price {
 		"gemini/gemini-4-argon":         {Date: date, Input: 4_000_000, CachedInput: 200_000, Output: 20_000_000, Search: 14_000},
 		"gemini/gemini-4-neon":          {Date: date, Input: 3_000_000, CachedInput: 150_000, Output: 15_000_000, Search: 14_000},
 		"gemini/gemini-4-hydrogen":      {Date: date, Input: 1_500_000, CachedInput: 75_000, Output: 7_500_000, Search: 14_000},
-		"gemini/gemini-embedding-001":   {Date: date, Input: 150_000, CachedInput: 150_000},
-		"gemini/gemini-embedding-2":     {Date: date, Input: 200_000, CachedInput: 200_000},
-		"anthropic/claude-sonnet-4-6":   {Date: date, Input: 3_000_000, CachedInput: 300_000, Output: 15_000_000},
-		"anthropic/claude-haiku-4-5":    {Date: date, Input: 1_000_000, CachedInput: 100_000, Output: 5_000_000},
-		"anthropic/claude-fable-5-2":    {Date: dateNov30, Input: 8_000_000, CachedInput: 200_000, Output: 40_000_000, Search: 10_000},
-		"anthropic/claude-opus-5-5":     {Date: dateNov30, Input: 4_000_000, CachedInput: 200_000, Output: 20_000_000, Search: 10_000},
-		"anthropic/claude-sonnet-5-5":   {Date: dateNov30, Input: 2_000_000, CachedInput: 100_000, Output: 10_000_000, Search: 10_000},
-		"anthropic/claude-haiku-5-5":    {Date: dateNov30, Input: 100_000, CachedInput: 10_000, Output: 500_000, Search: 10_000},
-		"openai/gpt-5":                  {Date: date, Input: 1_250_000, CachedInput: 125_000, Output: 10_000_000},
-		"openai/gpt-5-mini":             {Date: date, Input: 250_000, CachedInput: 25_000, Output: 2_000_000},
-		"responses/gpt-5":               {Date: date, Input: 1_250_000, CachedInput: 125_000, Output: 10_000_000},
-		"responses/gpt-5-mini":          {Date: date, Input: 250_000, CachedInput: 25_000, Output: 2_000_000},
+		// Speech (text in, audio out), Standard tier, from
+		// https://aistudio.google.com/docs/pricing on 2026-12-14. These rates
+		// hold through 2026-12-31; from 2027-01-01 Google doubles them
+		// (flash-tts $1.00/$18.00, flash-lite-tts $1.00/$12.00 per 1M).
+		"gemini/gemini-3.8-flash-tts":      {Date: "2026-12-14", Input: 500_000, Output: 9_000_000},
+		"gemini/gemini-3.8-flash-lite-tts": {Date: "2026-12-14", Input: 500_000, Output: 6_000_000},
+		"gemini/gemini-embedding-001":      {Date: date, Input: 150_000, CachedInput: 150_000},
+		"gemini/gemini-embedding-2":        {Date: date, Input: 200_000, CachedInput: 200_000},
+		"anthropic/claude-sonnet-4-6":      {Date: date, Input: 3_000_000, CachedInput: 300_000, Output: 15_000_000},
+		"anthropic/claude-haiku-4-5":       {Date: date, Input: 1_000_000, CachedInput: 100_000, Output: 5_000_000},
+		"anthropic/claude-fable-5-2":       {Date: dateNov30, Input: 8_000_000, CachedInput: 200_000, Output: 40_000_000, Search: 10_000},
+		"anthropic/claude-opus-5-5":        {Date: dateNov30, Input: 4_000_000, CachedInput: 200_000, Output: 20_000_000, Search: 10_000},
+		"anthropic/claude-sonnet-5-5":      {Date: dateNov30, Input: 2_000_000, CachedInput: 100_000, Output: 10_000_000, Search: 10_000},
+		"anthropic/claude-haiku-5-5":       {Date: dateNov30, Input: 100_000, CachedInput: 10_000, Output: 500_000, Search: 10_000},
+		"openai/gpt-5":                     {Date: date, Input: 1_250_000, CachedInput: 125_000, Output: 10_000_000},
+		"openai/gpt-5-mini":                {Date: date, Input: 250_000, CachedInput: 25_000, Output: 2_000_000},
+		"responses/gpt-5":                  {Date: date, Input: 1_250_000, CachedInput: 125_000, Output: 10_000_000},
+		"responses/gpt-5-mini":             {Date: date, Input: 250_000, CachedInput: 25_000, Output: 2_000_000},
 	}
 	for k, p := range map[string]Price{
 		"gpt-6.2-sol":            {Date: dateNov30, Input: 2_000_000, CachedInput: 100_000, Output: 10_000_000, Search: 10_000},

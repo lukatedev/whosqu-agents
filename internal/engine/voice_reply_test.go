@@ -13,6 +13,8 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/gateway"
 	"github.com/lukatedev/whosqu-agents/internal/media"
 	"github.com/lukatedev/whosqu-agents/internal/ownermedia"
+	"github.com/lukatedev/whosqu-agents/internal/store"
+	"github.com/lukatedev/whosqu-agents/internal/store/migrations"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 	"github.com/lukatedev/whosqu-agents/pkg/ext/extfake"
@@ -202,6 +204,73 @@ func TestVoiceReplies_PolicyAllowsTheSpeechModelOnlyWhenEnabled(t *testing.T) {
 		if allowed != (enabled == "true") {
 			t.Fatalf("enabled=%s: speech model allowed=%v (%+v %v)", enabled, allowed, v, err)
 		}
+		rel()
+		eng.Close()
+	}
+}
+
+func TestVoiceReplies_ReloadAppliesLanguageAndVoiceRepliesWithoutRestart(t *testing.T) {
+	home, tid := setupEngineFixture(t, "language: es-CO\n"+strings.Replace(voiceAgentYAML, "%s", "false", 1), voiceRuntimeYAML)
+	eng, err := New(t.Context(), Options{Home: home, Gateway: &extfake.Gateway{},
+		ChannelFactories: []ext.ChannelFactory{&spyChannelFactory{kind: "fake"}}, Tick: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	check := func(lang string, voice bool) {
+		t.Helper()
+		rt, rel, err := eng.acquireRuntime(t.Context(), tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rel()
+		id := rt.systemIdentity()
+		v, err := rt.policy.Check(t.Context(), ext.Event{Stage: ext.StagePreModel, Identity: id,
+			ModelReq: &ext.ModelRequest{Identity: id, Purpose: "speech", Models: []string{"gemini/tts-fixture"}}})
+		allowed := err == nil && v.Decision == core.Allow
+		if rt.tCfg.Language != lang || rt.tCfg.VoiceReplies.Enabled != voice || allowed != voice {
+			t.Fatalf("language=%q voice=%v speech allowed=%v, want %q %v", rt.tCfg.Language, rt.tCfg.VoiceReplies.Enabled, allowed, lang, voice)
+		}
+	}
+	check("es-CO", false)
+	dir, _ := home.TenantDir(tid)
+	updated := "language: en\n" + strings.Replace(voiceAgentYAML, "%s", "true", 1)
+	if err := os.WriteFile(filepath.Join(dir, "agent.yaml"), []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Reload(t.Context(), tid); err != nil {
+		t.Fatal(err)
+	}
+	check("en", true)
+}
+
+func TestVoiceReplies_SimulatorPolicyMirrorsRuntimeSpeechModel(t *testing.T) {
+	for _, enabled := range []string{"true", "false"} {
+		home, tid := setupEngineFixture(t, strings.Replace(voiceAgentYAML, "%s", enabled, 1), voiceRuntimeYAML)
+		eng, err := New(t.Context(), Options{Home: home, Gateway: &extfake.Gateway{},
+			ChannelFactories: []ext.ChannelFactory{&spyChannelFactory{kind: "fake"}}, Tick: 20 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, rel, err := eng.acquireRuntime(t.Context(), tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "sim.db"), migrations.KindAgent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb, err := rt.newSandbox(t.Context(), db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := rt.systemIdentity()
+		v := sb.hooks.Run(t.Context(), ext.Event{Stage: ext.StagePreModel, Identity: id,
+			ModelReq: &ext.ModelRequest{Identity: id, Purpose: "speech", Models: []string{"gemini/tts-fixture"}}})
+		if allowed := v.Decision == core.Allow; allowed != (enabled == "true") {
+			t.Fatalf("enabled=%s: simulator speech model allowed=%v (%+v)", enabled, allowed, v)
+		}
+		_ = db.Close()
 		rel()
 		eng.Close()
 	}

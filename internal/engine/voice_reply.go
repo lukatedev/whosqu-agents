@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/gateway"
 	"github.com/lukatedev/whosqu-agents/internal/media"
 	"github.com/lukatedev/whosqu-agents/internal/outbound"
@@ -43,6 +44,16 @@ func (rt *runtime) sendReply(ctx context.Context, id core.Identity, in core.Inbo
 	}
 	rt.log.Warn("voice reply failed; sending text", "turn", id.Turn, "error", rt.e.redact(err))
 	return rt.send(ctx, id, out)
+}
+
+// speechModels is the tenant shared model list of the policy hook. The speech
+// model is allowed only for voice replies' explicit Speak calls; Generate never
+// asks for it because it is in no profile's model list.
+func speechModels(tCfg config.TenantConfig) []string {
+	if !tCfg.VoiceReplies.Enabled {
+		return nil
+	}
+	return []string{tCfg.VoiceReplies.Model}
 }
 
 func hasAudio(msg core.InboundMessage) bool {

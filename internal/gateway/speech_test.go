@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/budget"
 	"github.com/lukatedev/whosqu-agents/internal/plan"
@@ -30,11 +31,11 @@ func newSpeechFixture(t *testing.T, prices map[string]Price, hooks ...ext.Hook) 
 	pcm := base64.StdEncoding.EncodeToString([]byte{1, 0, 2, 0})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.URL.Path != "/v1beta/models/tts-fixture:generateContent" {
+		if r.URL.Path != "/v1beta/interactions" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
-		_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"`+
-			pcm+`"}}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":100}}`)
+		_, _ = io.WriteString(w, `{"steps":[{"type":"model_output","content":[{"type":"audio","mime_type":"audio/L16;codec=pcm;rate=24000","data":"`+
+			pcm+`"}]}],"usage":{"total_input_tokens":10,"total_output_tokens":100}}`)
 	}))
 	t.Cleanup(server.Close)
 	store := makeStore(t, "sample")
@@ -69,11 +70,6 @@ func TestVoiceReplies_SpeakRefusedWithoutPriceAndNeverCallsProvider(t *testing.T
 			t.Fatalf("baseline catalog must not price speech model %s", ref)
 		}
 	}
-	for ref := range DefaultPrices() {
-		if strings.Contains(ref, "tts") {
-			t.Fatalf("baseline catalog prices a speech model: %s", ref)
-		}
-	}
 	f := newSpeechFixture(t, map[string]Price{"gemini/chat-fixture": cheapSpeech})
 	_, err := f.s.Speak(t.Context(), SpeechRequest{Identity: f.id, Model: "gemini/tts-fixture", Voice: "Kore", Text: "hola"})
 	if !errors.Is(err, ErrPrice) {
@@ -94,6 +90,29 @@ func TestVoiceReplies_SpeakRefusedWithoutPriceAndNeverCallsProvider(t *testing.T
 	}
 	if priced.calls.Load() != 0 {
 		t.Fatal("refused speech reached the provider")
+	}
+}
+
+func TestVoiceReplies_DefaultSpeechPricesAreDatedAndPositive(t *testing.T) {
+	want := map[string]Price{
+		"gemini/gemini-3.8-flash-tts":      {Date: "2026-12-14", Input: 500_000, Output: 9_000_000},
+		"gemini/gemini-3.8-flash-lite-tts": {Date: "2026-12-14", Input: 500_000, Output: 6_000_000},
+	}
+	seen := 0
+	for ref, p := range DefaultPrices() {
+		if !strings.Contains(ref, "tts") {
+			continue
+		}
+		seen++
+		if _, err := time.Parse(time.DateOnly, p.Date); err != nil || p.Input <= 0 || p.Output <= 0 || !p.valid() {
+			t.Errorf("speech price %s is undated or not positive: %+v", ref, p)
+		}
+		if w, ok := want[ref]; !ok || p != w {
+			t.Errorf("speech price %s = %+v, want the published %+v", ref, p, w)
+		}
+	}
+	if seen != len(want) {
+		t.Fatalf("speech prices = %d, want %d", seen, len(want))
 	}
 }
 

@@ -181,13 +181,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		Tenant: tid,
 	}
 
-	// The speech model is allowed only for voice replies' explicit Speak calls;
-	// Generate never asks for it because it is in no profile's model list.
-	var speechModels []string
-	if tCfg.VoiceReplies.Enabled {
-		speechModels = []string{tCfg.VoiceReplies.Model}
-	}
-	pol, err := policy.New(tid, profiles, speechModels...)
+	pol, err := policy.New(tid, profiles, speechModels(tCfg)...)
 	if err != nil {
 		return nil, fmt.Errorf("engine: policy %s: %w", tid, err)
 	}

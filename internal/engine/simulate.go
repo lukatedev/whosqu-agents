@@ -247,6 +247,7 @@ type simSandbox struct {
 	registry *tools.Registry
 	gw       *recordingGateway
 	rec      *toolRecorder
+	hooks    *hooks.Chain
 }
 
 func (rt *runtime) newSandbox(ctx context.Context, db *sql.DB, real bool) (*simSandbox, error) {
@@ -261,7 +262,9 @@ func (rt *runtime) newSandbox(ctx context.Context, db *sql.DB, real bool) (*simS
 	if err != nil {
 		return nil, err
 	}
-	pol, err := policy.New(tid, profiles)
+	// Same shared speech model as the runtime policy; the sandbox never sends,
+	// so no voice note is synthesized.
+	pol, err := policy.New(tid, profiles, speechModels(rt.tCfg)...)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +368,7 @@ func (rt *runtime) newSandbox(ctx context.Context, db *sql.DB, real bool) (*simS
 	if err != nil {
 		return nil, err
 	}
-	return &simSandbox{sessions: session.NewStore(db), ctxMgr: ctxMgr, loop: lp, registry: reg, gw: gw, rec: rec}, nil
+	return &simSandbox{sessions: session.NewStore(db), ctxMgr: ctxMgr, loop: lp, registry: reg, gw: gw, rec: rec, hooks: hookChain}, nil
 }
 
 func (sb *simSandbox) runTurn(ctx context.Context, rt *runtime, prof core.Profile, principal core.PrincipalID, trust core.Trust, conv core.ConversationID, text string) (SimTurn, error) {

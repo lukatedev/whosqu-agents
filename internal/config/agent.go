@@ -87,7 +87,7 @@ type Agent struct {
 	Analyst Analyst
 	// CatalogAutotag is the model tagging of catalog images; disabled by default.
 	CatalogAutotag CatalogAutotag
-	// VoiceReplies answers voice notes with voice notes; disabled by default.
+	// VoiceReplies answers voice notes with voice notes; on by default.
 	VoiceReplies VoiceReplies
 }
 
