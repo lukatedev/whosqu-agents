@@ -224,7 +224,7 @@ func (r *SubjectRegistry) handlers(tenant core.TenantID) []ext.SubjectHandler {
 	out = append(out,
 		&coreTablesHandler{engineDB: r.engineDB},
 		&paymentsSubjectHandler{},
-		&ordersSubjectHandler{},
+		&ordersSubjectHandler{home: r.home},
 		&reviewsSubjectHandler{},
 		&memorySubjectHandler{},
 		&conversationsSubjectHandler{},
@@ -422,7 +422,7 @@ func (paymentsSubjectHandler) Merge(ctx context.Context, _ core.TenantID, db *sq
 
 // ordersSubjectHandler exports and erases the orders and appointments of the
 // subject. Erasure is recorded in the privacy ledger by SubjectRegistry.Erase.
-type ordersSubjectHandler struct{}
+type ordersSubjectHandler struct{ home config.Home }
 
 func (ordersSubjectHandler) Name() string { return "orders" }
 
@@ -453,7 +453,21 @@ func (ordersSubjectHandler) Export(ctx context.Context, _ core.TenantID, db *sql
 	return map[string]any{"orders": outO, "appointments": outA}, nil
 }
 
-func (ordersSubjectHandler) Erase(ctx context.Context, _ core.TenantID, db *sql.DB, p core.PrincipalID) error {
+// Erase removes the PDFs sent for the subject's orders first: they are found
+// through the order rows that EraseSubject deletes.
+func (h ordersSubjectHandler) Erase(ctx context.Context, tenant core.TenantID, db *sql.DB, p core.PrincipalID) error {
+	if h.home != "" {
+		root, err := h.home.OpenTenantRoot(tenant)
+		if err == nil {
+			err = orders.EraseSubjectPDFs(ctx, db, root, p)
+			root.Close()
+		} else if errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 	return orders.EraseSubject(ctx, db, p)
 }
 

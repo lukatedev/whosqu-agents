@@ -2,6 +2,7 @@ package orders
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -94,5 +95,43 @@ func TestOrderPDF_RejectsNegativeAndOverflowingLines(t *testing.T) {
 		if _, err := RenderOrderPDF(o, "Biz", nil); err == nil {
 			t.Errorf("%s: expected error", name)
 		}
+	}
+}
+
+func TestOrderPDF_PaginatesLongOrdersWithHeaderAndPageNumbers(t *testing.T) {
+	o := Order{ID: "ord_long", Status: OrderConfirmed, Currency: "COP", CreatedAt: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
+	for i := 1; i <= 120; i++ {
+		o.Items = append(o.Items, Item{SKU: fmt.Sprintf("SKU-%03d", i), Name: "Producto demo", Qty: 1, UnitPrice: 100})
+	}
+	pdf, err := RenderOrderPDF(o, "Tienda Sintetica", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := bytes.Count(pdf, []byte("/Type /Page "))
+	if pages < 3 || !bytes.Contains(pdf, []byte(fmt.Sprintf("/Count %d", pages))) {
+		t.Fatalf("pages = %d", pages)
+	}
+	for i := 1; i <= 120; i++ {
+		if !bytes.Contains(pdf, []byte(fmt.Sprintf("(SKU-%03d)", i))) {
+			t.Fatalf("item %d missing", i)
+		}
+	}
+	for i := 1; i <= pages; i++ {
+		if !bytes.Contains(pdf, []byte(fmt.Sprintf("(Pagina %d de %d)", i, pages))) {
+			t.Fatalf("page number %d of %d missing", i, pages)
+		}
+	}
+	if n := bytes.Count(pdf, []byte("(Subtotal)")); n != pages {
+		t.Fatalf("table header on %d of %d pages", n, pages)
+	}
+	if n := bytes.Count(pdf, []byte("(Pedido: ord_long)")); n != pages {
+		t.Fatalf("order header on %d of %d pages", n, pages)
+	}
+	if bytes.Contains(pdf, []byte("mas articulos")) || bytes.Count(pdf, []byte("TOTAL: COP 120")) != 1 {
+		t.Fatal("items truncated or total missing")
+	}
+	short, err := RenderOrderPDF(Order{ID: "o1", Status: OrderDraft, Items: o.Items[:2]}, "Biz", nil)
+	if err != nil || !bytes.Contains(short, []byte("/Count 1 ")) || !bytes.Contains(short, []byte("(Pagina 1 de 1)")) {
+		t.Fatalf("short order: %v", err)
 	}
 }

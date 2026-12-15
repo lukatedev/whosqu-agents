@@ -410,19 +410,10 @@ func sendOrderPDFTool(d Deps) core.Tool {
 		if err != nil {
 			return answer{}, err
 		}
-		safeID := strings.Map(func(r rune) rune {
-			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
-				return r
-			}
-			return '_'
-		}, o.ID)
-		if safeID == "" {
-			safeID = "order"
-		}
 		if id.Tenant != d.Tenant {
 			return answer{}, core.ErrPermissionDenied
 		}
-		att, err := outbound.WriteUniqueTenantFile(cfg.Home, id.Tenant, cfg.Guard, "files/orders", safeID, ".pdf", pdfBytes)
+		att, err := outbound.WriteUniqueTenantFile(cfg.Home, id.Tenant, cfg.Guard, orders.PDFDir, orders.PDFPrefix(o.ID), ".pdf", pdfBytes)
 		if err != nil {
 			return answer{}, err
 		}

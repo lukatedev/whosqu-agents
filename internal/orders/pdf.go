@@ -33,41 +33,44 @@ func RenderOrderPDF(o Order, businessName string, loc *time.Location) ([]byte, e
 		heading = "PEDIDO CANCELADO"
 	}
 
-	var stream bytes.Buffer
-	y := 750
+	dateStr := o.CreatedAt.In(loc).Format("2006-01-02 15:04")
+	var pages []*bytes.Buffer
+	var stream *bytes.Buffer
+	y := 0
 	line := func(font string, size, x int, text string) {
-		fmt.Fprintf(&stream, "BT /%s %d Tf %d %d Td (%s) Tj ET\n", font, size, x, y, pdfEscape(text))
+		fmt.Fprintf(stream, "BT /%s %d Tf %d %d Td (%s) Tj ET\n", font, size, x, y, pdfEscape(text))
 	}
 	rule := func() {
-		fmt.Fprintf(&stream, "0.5 w 50 %d m 562 %d l S\n", y, y)
+		fmt.Fprintf(stream, "0.5 w 50 %d m 562 %d l S\n", y, y)
 		y -= 16
 	}
-
-	// Header
-	line("F2", 16, 50, truncatePDF(biz, 60))
-	y -= 20
-	line("F2", 12, 50, heading)
-	y -= 18
-	rule()
-
-	// Metadata
-	dateStr := o.CreatedAt.In(loc).Format("2006-01-02 15:04")
-	line("F1", 10, 50, "Pedido: "+o.ID)
-	line("F1", 10, 340, "Fecha: "+dateStr)
-	y -= 15
-	line("F1", 10, 50, "Estado: "+o.Status)
-	line("F1", 10, 340, "Moneda: "+currency)
-	y -= 18
-	rule()
-
-	// Table header
-	line("F2", 10, 50, "SKU")
-	line("F2", 10, 130, "Producto")
-	line("F2", 10, 330, "Cant.")
-	line("F2", 10, 380, "Unitario")
-	line("F2", 10, 470, "Subtotal")
-	y -= 14
-	rule()
+	// newPage starts a page with the document and table headers, so every page
+	// of a long order reads on its own.
+	newPage := func() {
+		stream = new(bytes.Buffer)
+		pages = append(pages, stream)
+		y = 750
+		line("F2", 16, 50, truncatePDF(biz, 60))
+		y -= 20
+		line("F2", 12, 50, heading)
+		y -= 18
+		rule()
+		line("F1", 10, 50, "Pedido: "+o.ID)
+		line("F1", 10, 340, "Fecha: "+dateStr)
+		y -= 15
+		line("F1", 10, 50, "Estado: "+o.Status)
+		line("F1", 10, 340, "Moneda: "+currency)
+		y -= 18
+		rule()
+		line("F2", 10, 50, "SKU")
+		line("F2", 10, 130, "Producto")
+		line("F2", 10, 330, "Cant.")
+		line("F2", 10, 380, "Unitario")
+		line("F2", 10, 470, "Subtotal")
+		y -= 14
+		rule()
+	}
+	newPage()
 
 	// Items (prices from stored order / catalog only)
 	var computed int64
@@ -75,10 +78,8 @@ func RenderOrderPDF(o Order, businessName string, loc *time.Location) ([]byte, e
 		if it.Qty < 0 || it.UnitPrice < 0 {
 			return nil, invalid("item quantity and price cannot be negative")
 		}
-		if y < 90 {
-			line("F1", 9, 50, "... (mas articulos en el pedido)")
-			y -= 14
-			break
+		if y < 70 {
+			newPage()
 		}
 		name := strings.TrimSpace(it.Name)
 		if name == "" {
@@ -111,6 +112,9 @@ func RenderOrderPDF(o Order, businessName string, loc *time.Location) ([]byte, e
 		y -= 15
 	}
 
+	if y < 90 {
+		newPage()
+	}
 	y -= 6
 	rule()
 
@@ -124,38 +128,51 @@ func RenderOrderPDF(o Order, businessName string, loc *time.Location) ([]byte, e
 		line("F2", 11, 340, "TOTAL: Por cotizar")
 	}
 
-	return buildSinglePagePDF(stream.Bytes()), nil
+	contents := make([][]byte, len(pages))
+	for i, pg := range pages {
+		stream, y = pg, 40
+		line("F1", 8, 500, fmt.Sprintf("Pagina %d de %d", i+1, len(pages)))
+		contents[i] = pg.Bytes()
+	}
+	return buildPDF(contents), nil
 }
 
-// buildSinglePagePDF wraps a single Letter-size PDF content stream into a valid
-// PDF 1.4 document with exact byte offsets in the xref table.
-func buildSinglePagePDF(content []byte) []byte {
+// buildPDF wraps Letter-size content streams, one per page, into a valid PDF
+// 1.4 document with exact byte offsets in the xref table.
+func buildPDF(pages [][]byte) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("%PDF-1.4\n")
 
-	offsets := make([]int, 7) // 1..6
-	writeObj := func(n int, body string) {
-		offsets[n] = buf.Len()
-		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", n, body)
+	// 1 catalog, 2 page tree, 3-4 fonts, then a page and its content per page.
+	n := 4 + 2*len(pages)
+	offsets := make([]int, n+1)
+	writeObj := func(num int, body string) {
+		offsets[num] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
 	}
-
+	kids := make([]string, len(pages))
+	for i := range pages {
+		kids[i] = fmt.Sprintf("%d 0 R", 5+2*i)
+	}
 	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
-	writeObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
-	writeObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>")
-	writeObj(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
-	writeObj(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
-
-	offsets[6] = buf.Len()
-	fmt.Fprintf(&buf, "6 0 obj\n<< /Length %d >>\nstream\n", len(content))
-	buf.Write(content)
-	buf.WriteString("endstream\nendobj\n")
+	writeObj(2, fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), len(pages)))
+	writeObj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+	writeObj(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+	for i, content := range pages {
+		page, cont := 5+2*i, 6+2*i
+		writeObj(page, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>", cont))
+		offsets[cont] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Length %d >>\nstream\n", cont, len(content))
+		buf.Write(content)
+		buf.WriteString("endstream\nendobj\n")
+	}
 
 	xrefPos := buf.Len()
-	buf.WriteString("xref\n0 7\n0000000000 65535 f \n")
-	for i := 1; i <= 6; i++ {
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", n+1)
+	for i := 1; i <= n; i++ {
 		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[i])
 	}
-	fmt.Fprintf(&buf, "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xrefPos)
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", n+1, xrefPos)
 	return buf.Bytes()
 }
 

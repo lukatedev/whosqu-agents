@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
@@ -11,6 +13,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/catmedia"
 	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
 	"github.com/lukatedev/whosqu-agents/internal/config"
+	"github.com/lukatedev/whosqu-agents/internal/ownermedia"
 	"github.com/lukatedev/whosqu-agents/internal/plan"
 	"github.com/lukatedev/whosqu-agents/internal/router"
 	"github.com/lukatedev/whosqu-agents/internal/scheduler"
@@ -54,6 +57,7 @@ func (rt *runtime) templateOptIn(rtCfg RuntimeConfig) func(ctx context.Context, 
 func (rt *runtime) registerBusinessJobs(ctx context.Context, sched *scheduler.DB, tCfg config.TenantConfig, rtCfg RuntimeConfig,
 	rtDB *router.DB, planEnf *plan.Enforcer, auditLog audit.Logger) {
 	noop := func(context.Context, core.Identity, scheduler.Job) error { return nil }
+	rt.registerCampaignJob(sched)
 
 	if tCfg.Briefing.Enabled {
 		loc, err := time.LoadLocation(tCfg.Tenant.Timezone)
@@ -135,6 +139,17 @@ func (rt *runtime) registerBusinessJobs(ctx context.Context, sched *scheduler.DB
 					Home: rt.e.opts.Home, Tenant: rt.tenant, Gateway: rt.gateway, Identity: id, Models: models,
 					Priced: func(m string) bool { _, ok := prices[m]; return ok },
 					Log:    rt.log,
+					Quota:  planEnf,
+					Poster: func(ctx context.Context, video io.Reader) ([]byte, error) {
+						spool, err := OwnerSendSpool(rt.e.opts.Home, rt.tenant)
+						if err != nil {
+							return nil, err
+						}
+						if err := os.MkdirAll(spool, 0o700); err != nil {
+							return nil, err
+						}
+						return ownermedia.PosterFrame(ctx, video, spool)
+					},
 				}.Run(ctx)
 			},
 			Audit: auditLog,

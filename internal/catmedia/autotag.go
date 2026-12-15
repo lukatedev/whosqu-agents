@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path"
 	"slices"
@@ -50,13 +52,23 @@ type Tagger struct {
 	// means no model is priced, so nothing is sent.
 	Priced func(model string) bool
 	Log    *slog.Logger
+	// Quota is the tenant media quota. Poster and tag writes check it under the
+	// media write lock, like uploads; a refusal ends the run without writing.
+	Quota storage.Quota
+	// Poster extracts one JPEG frame of a video (ownermedia.PosterFrame in the
+	// sandbox). Nil, or a failure, skips the video.
+	Poster func(ctx context.Context, video io.Reader) ([]byte, error)
 }
+
+// PosterName is the media file holding the poster frame of a video item. It is
+// a catalog image name, so the tagger reads it like any catalog image.
+func PosterName(itemID string) string { return itemID + ".poster.jpg" }
 
 // TagReport is what one run did.
 type TagReport struct {
 	Tagged  int
 	Skipped int      // images already described, or owner-tagged
-	Videos  []string // ids of videos skipped: there is no poster to describe
+	Videos  []string // ids of videos skipped: no poster could be extracted
 	Failed  int
 	// NoModel is true when no priced model was configured, so no call was made.
 	NoModel bool
@@ -89,12 +101,11 @@ func (t Tagger) Run(ctx context.Context) (TagReport, error) {
 	}
 	calls := 0
 	for _, it := range lib.Items() {
-		switch it.Kind {
-		case Video:
+		if it.Kind == Video && t.Poster == nil {
 			rep.Videos = append(rep.Videos, it.ID)
 			continue
-		case Image:
-		default:
+		}
+		if it.Kind != Image && it.Kind != Video {
 			continue
 		}
 		if len(it.Tags) > 0 && it.TagsHash == "" {
@@ -113,13 +124,28 @@ func (t Tagger) Run(ctx context.Context) (TagReport, error) {
 		if calls >= maxPerRun {
 			break
 		}
-		calls++
-		att, err := lib.Resolve(it)
-		if err != nil {
-			rep.Failed++
-			continue
+		var att core.Attachment
+		if it.Kind == Video {
+			att, err = t.poster(ctx, it)
+			var refused *storage.QuotaError
+			if errors.As(err, &refused) {
+				rep.Failed++
+				log.Warn("catmedia: autotag stopped, the media quota refused a poster", "tenant", t.Tenant, "item", it.ID)
+				break
+			}
+			if err != nil {
+				rep.Videos = append(rep.Videos, it.ID)
+				log.Info("catmedia: autotag skipped a video, no poster frame", "tenant", t.Tenant, "item", it.ID, "err", err)
+				continue
+			}
+		} else {
+			if att, err = lib.Resolve(it); err != nil {
+				rep.Failed++
+				continue
+			}
+			att.Path = path.Join(Dir, it.File)
 		}
-		att.Path = path.Join(Dir, it.File)
+		calls++
 		taggerID := t.Identity
 		taggerID.Principal = TaggerPrincipal
 		att.Caption = ""
@@ -144,13 +170,17 @@ func (t Tagger) Run(ctx context.Context) (TagReport, error) {
 		}
 		if err := t.store(it.ID, hash, SanitizeTags(raw.String())); err != nil {
 			rep.Failed++
+			if refused := (*storage.QuotaError)(nil); errors.As(err, &refused) {
+				log.Warn("catmedia: autotag stopped, the media quota refused the tags", "tenant", t.Tenant, "item", it.ID)
+				break
+			}
 			log.Warn("catmedia: autotag could not store tags", "tenant", t.Tenant, "item", it.ID, "err", err)
 			continue
 		}
 		rep.Tagged++
 	}
 	if len(rep.Videos) > 0 {
-		log.Info("catmedia: autotag skipped videos, no poster to describe", "tenant", t.Tenant, "count", len(rep.Videos))
+		log.Info("catmedia: autotag skipped videos without a poster frame", "tenant", t.Tenant, "count", len(rep.Videos))
 	}
 	return rep, ctx.Err()
 }
@@ -185,11 +215,54 @@ func (t Tagger) store(itemID, hash string, tags []string) error {
 		return nil // the owner tagged it meanwhile
 	}
 	library.items[i].Tags, library.items[i].TagsHash = tags, hash
-	index, _, err := encodeIndex(root, library.items)
+	index, growth, err := encodeIndex(root, library.items)
 	if err != nil {
 		return err
 	}
+	if err := storage.CheckQuota(tenant, t.Quota, t.Identity, growth); err != nil {
+		return err
+	}
 	return storage.WriteAtomic(root, IndexFile, index)
+}
+
+// poster extracts the poster frame of a video item and stores it as
+// PosterName(it.ID) in the media directory, after the media quota check.
+func (t Tagger) poster(ctx context.Context, it Item) (core.Attachment, error) {
+	tenant, err := t.Home.TenantSubRoot(t.Tenant, ".")
+	if err != nil {
+		return core.Attachment{}, err
+	}
+	defer tenant.Close()
+	root, err := storage.OpenDir(tenant, Dir, false)
+	if err != nil {
+		return core.Attachment{}, err
+	}
+	defer root.Close()
+	f, err := storage.OpenRegular(root, it.File, os.O_RDONLY)
+	if err != nil {
+		return core.Attachment{}, err
+	}
+	data, err := t.Poster(ctx, io.LimitReader(f, limit(Video)))
+	f.Close()
+	if err != nil {
+		return core.Attachment{}, err
+	}
+	if len(data) == 0 || len(data) > MaxImage || http.DetectContentType(data) != "image/jpeg" {
+		return core.Attachment{}, errors.New("catmedia: the poster is not a JPEG image")
+	}
+	lock, err := storage.LockWrites(ctx, tenant)
+	if err != nil {
+		return core.Attachment{}, err
+	}
+	defer lock.Close()
+	if err := storage.CheckQuota(tenant, t.Quota, t.Identity, int64(len(data))); err != nil {
+		return core.Attachment{}, err
+	}
+	name := PosterName(it.ID)
+	if err := storage.WriteAtomic(root, name, data); err != nil {
+		return core.Attachment{}, err
+	}
+	return core.Attachment{Name: name, MIME: "image/jpeg", Path: path.Join(Dir, name), Size: int64(len(data))}, nil
 }
 
 // fileHash is the SHA-256 of the item file, read through the confined media root.

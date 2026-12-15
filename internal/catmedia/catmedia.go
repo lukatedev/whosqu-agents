@@ -514,6 +514,12 @@ func Remove(home storage.Home, id core.Identity, itemID string) error {
 				"tenant", id.Tenant, "item", itemID, "file", item.File, "err", err)
 		}
 	}
+	if item.Kind == Video {
+		if err := root.Remove(PosterName(item.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("catmedia: the video was removed but its poster frame could not be deleted",
+				"tenant", id.Tenant, "item", itemID, "err", err)
+		}
+	}
 	return nil
 }
 

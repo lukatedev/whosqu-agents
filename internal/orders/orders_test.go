@@ -3,6 +3,7 @@ package orders_test
 import (
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -389,5 +390,57 @@ func TestOrders_EraseSubjectRemovesRowsLinkedByConversation(t *testing.T) {
 	}
 	if _, err := st.Get(t.Context(), other.ID, ""); err != nil {
 		t.Fatalf("erasure removed another conversation's order: %v", err)
+	}
+}
+
+func TestOrders_EraseSubjectPDFsRemovesOnlyTheSubjectsPDFs(t *testing.T) {
+	db := openDB(t)
+	st := orders.New(db)
+	a, err := st.CreateDraft(t.Context(), ident(t, "shop-a", "alice", "c1"), []orders.Item{{SKU: "A", Qty: 1}}, 0, "COP", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := st.CreateDraft(t.Context(), ident(t, "shop-a", "bob", "c2"), []orders.Item{{SKU: "B", Qty: 1}}, 0, "COP", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pdfs := filepath.Join(dir, filepath.FromSlash(orders.PDFDir))
+	if err := os.MkdirAll(pdfs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alice := []string{orders.PDFPrefix(a.ID) + "-0011223344556677.pdf", orders.PDFPrefix(a.ID) + "-8899aabbccddeeff.pdf"}
+	kept := []string{orders.PDFPrefix(b.ID) + "-0011223344556677.pdf", "other.pdf"}
+	for _, name := range append(append([]string{}, alice...), kept...) {
+		if err := os.WriteFile(filepath.Join(pdfs, name), []byte("%PDF-1.4"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := orders.EraseSubjectPDFs(t.Context(), db, root, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range alice {
+		if _, err := os.Stat(filepath.Join(pdfs, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("alice PDF %s left: %v", name, err)
+		}
+	}
+	for _, name := range kept {
+		if _, err := os.Stat(filepath.Join(pdfs, name)); err != nil {
+			t.Errorf("erasure removed %s: %v", name, err)
+		}
+	}
+	// A tenant that never sent a PDF has no directory: nothing to do.
+	empty, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer empty.Close()
+	if err := orders.EraseSubjectPDFs(t.Context(), db, empty, "alice"); err != nil {
+		t.Fatal(err)
 	}
 }
