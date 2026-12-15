@@ -497,6 +497,21 @@ func (c *RuntimeConfig) Validate() error {
 	return nil
 }
 
+// Validate checks a new embeddings block. Loading stays lenient: an incomplete
+// block from an older configuration only turns embeddings off, with a warning.
+func (s EmbeddingsSpec) Validate() error {
+	hosted := s.Kind == "" || s.Kind == "hosted"
+	switch {
+	case !hosted && s.Kind != "local":
+		return fmt.Errorf("runtime.yaml: embeddings.kind %q must be local or hosted", s.Kind)
+	case strings.TrimSpace(s.Model) == "" || s.Dim <= 0:
+		return errors.New("runtime.yaml: embeddings needs a model and a dim above zero")
+	case hosted && !priceModelRef.MatchString(s.Model):
+		return fmt.Errorf("runtime.yaml: embeddings.model %q must be provider/model", s.Model)
+	}
+	return nil
+}
+
 // MergedPrices merges operator model price overrides over gateway.DefaultPrices.
 // PriceSpec amounts are USD per million tokens; gateway.Price uses micro-USD per
 // million tokens.

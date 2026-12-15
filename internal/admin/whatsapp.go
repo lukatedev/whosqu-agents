@@ -86,7 +86,11 @@ func (s *Server) handlePutWhatsApp(r *http.Request) (any, error) {
 		}
 		rc.WhatsApp = &spec
 	}
-	data, err := replaceWhatsAppBlock(raw, rc.WhatsApp)
+	var block any
+	if rc.WhatsApp != nil {
+		block = rc.WhatsApp
+	}
+	data, err := replaceRuntimeBlock(raw, "whatsapp", block)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +116,28 @@ func readWhatsAppRuntime(home config.Home, tid core.TenantID) ([]byte, error) {
 	return raw, err
 }
 
-func replaceWhatsAppBlock(raw []byte, spec *engine.WhatsAppSpec) ([]byte, error) {
+// SaveEmbeddings sets the embeddings block of runtime.yaml and returns a
+// function that puts the previous file back.
+func SaveEmbeddings(home config.Home, tid core.TenantID, spec engine.EmbeddingsSpec) (restore func() error, err error) {
+	if err := spec.Validate(); err != nil {
+		return nil, err
+	}
+	raw, err := readWhatsAppRuntime(home, tid)
+	if err != nil {
+		return nil, err
+	}
+	data, err := replaceRuntimeBlock(raw, "embeddings", spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := saveValidatedRuntimeYAML(home, tid, data); err != nil {
+		return nil, err
+	}
+	return func() error { return writeTenantFileAtomic(home, tid, "runtime.yaml", raw) }, nil
+}
+
+// replaceRuntimeBlock sets one top-level block of runtime.yaml; nil removes it.
+func replaceRuntimeBlock(raw []byte, key string, spec any) ([]byte, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, err
@@ -121,7 +146,7 @@ func replaceWhatsAppBlock(raw []byte, spec *engine.WhatsAppSpec) ([]byte, error)
 	if len(doc.Content) != 0 && doc.Content[0].Kind == yaml.MappingNode {
 		root = doc.Content[0]
 	}
-	// A null value shadows any topology supplied by a YAML merge.
+	// A null value shadows any block supplied by a YAML merge.
 	override := spec != nil
 	if !override {
 		for i := 0; i < len(root.Content); i += 2 {
@@ -138,7 +163,7 @@ func replaceWhatsAppBlock(raw []byte, spec *engine.WhatsAppSpec) ([]byte, error)
 		}
 	}
 	for i := 0; i < len(root.Content); i += 2 {
-		if root.Content[i].Value != "whatsapp" {
+		if root.Content[i].Value != key {
 			continue
 		}
 		if !override {
@@ -149,7 +174,7 @@ func replaceWhatsAppBlock(raw []byte, spec *engine.WhatsAppSpec) ([]byte, error)
 		return yaml.Marshal(root)
 	}
 	if override {
-		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "whatsapp"}, &value)
+		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, &value)
 	}
 	return yaml.Marshal(root)
 }

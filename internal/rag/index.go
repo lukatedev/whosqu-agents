@@ -661,6 +661,54 @@ func deleteDocument(ctx context.Context, tx *sql.Tx, id core.Identity, documentI
 	return nil
 }
 
+// Backfill embeds the chunks that have no vector of the current model and
+// returns how many were pending. Like the memory backfill it is an operator
+// action over every collection of the agent: it returns no content.
+func (s *DB) Backfill(ctx context.Context, id core.Identity) (int, error) {
+	if err := s.operator(id); err != nil {
+		return 0, err
+	}
+	e := s.embedder()
+	if e == nil {
+		return 0, nil
+	}
+	s.writes.Lock()
+	defer s.writes.Unlock()
+	rows, err := s.cfg.DB.QueryContext(ctx, `SELECT id, text FROM kb_chunks c WHERE NOT EXISTS (
+		SELECT 1 FROM vectors v WHERE v.kind = 'chunk' AND v.ref_id = c.id AND v.model = ? AND v.dim = ?) ORDER BY seq`, e.Model(), e.Dim())
+	if err != nil {
+		return 0, fmt.Errorf("rag: backfill: %w", err)
+	}
+	defer rows.Close()
+	var docs []hybrid.Doc
+	for rows.Next() {
+		var d hybrid.Doc
+		if err := rows.Scan(&d.Ref, &d.Text); err != nil {
+			return 0, fmt.Errorf("rag: backfill: %w", err)
+		}
+		docs = append(docs, d)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(docs) == 0 {
+		return 0, err
+	}
+	// Stored in small groups, so a failure keeps what was already paid for.
+	for group := range slices.Chunk(docs, 32) {
+		vectors, err := hybrid.Vectors(ctx, e, id, group)
+		if err != nil {
+			return 0, fmt.Errorf("rag: backfill: %w", err)
+		}
+		for i, d := range group {
+			if err := put(ctx, s.cfg.DB, e.Model(), d, vectors[i]); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if _, err := s.cfg.DB.ExecContext(ctx, "UPDATE kb_collections SET embed_model = ?", e.Model()); err != nil {
+		return 0, fmt.Errorf("rag: backfill: %w", err)
+	}
+	return len(docs), nil
+}
+
 // Reindex implements Index. Nothing changes if any embedding fails.
 func (s *DB) Reindex(ctx context.Context, id core.Identity, model string) error {
 	if err := s.operator(id); err != nil {

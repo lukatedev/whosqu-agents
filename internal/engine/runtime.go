@@ -246,6 +246,7 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 					Plan:      planEnf,
 					Profiles:  profSlice,
 					Providers: rtCfg.Providers,
+					Embedding: gateway.EmbeddingModel{Model: rtCfg.Embeddings.Model, Dim: rtCfg.Embeddings.Dim},
 				},
 			},
 			Secrets:                e.opts.Secrets,
@@ -286,6 +287,8 @@ func (e *Engine) openRuntime(ctx context.Context, s *slot) (*runtime, error) {
 		if err != nil {
 			tenantLog.Warn("embedder unavailable", "error", e.redact(err))
 		}
+	} else if rtCfg.Embeddings.Model != "" {
+		tenantLog.Warn("embeddings are off: embeddings.dim is missing in runtime.yaml", "model", rtCfg.Embeddings.Model)
 	}
 
 	memDB, err := memory.New(memory.Config{
@@ -776,22 +779,58 @@ func (rt *runtime) maintenanceLoop() {
 		if !rt.nextBackfill.IsZero() && !rt.nextBackfill.After(now) {
 			rt.nextBackfill = now.Add(backfillInterval(rt.rtCfg))
 			if !rt.isPaused(ctx) {
-				for _, pc := range rt.tCfg.Profiles {
-					if pc.Profile.Kind == core.ProfileOwner || len(rt.tCfg.Profiles) == 1 {
-						id, err := core.NewIdentity(rt.tenant, pc.Profile, "job:backfill", core.TrustOwner, core.OriginJob, "", "")
-						if err == nil {
-							_, err = rt.memory.Backfill(ctx, id)
-						}
-						if err != nil && ctx.Err() == nil {
-							rt.log.Warn("memory backfill failed", "error", rt.e.redact(err))
-						}
-						break
-					}
+				if _, err := rt.backfillEmbeddings(ctx); err != nil && ctx.Err() == nil {
+					rt.log.Warn("embedding backfill failed", "error", rt.e.redact(err))
 				}
 			}
 		}
 		return firstDeadline(nextSweep, firstDeadline(rt.nextAudit, rt.nextBackfill)), nil
 	})
+}
+
+// backfillEmbeddings embeds the memories and knowledge chunks that have no
+// vector of the configured model, and returns how many were pending.
+func (rt *runtime) backfillEmbeddings(ctx context.Context) (int, error) {
+	for _, pc := range rt.tCfg.Profiles {
+		if pc.Profile.Kind != core.ProfileOwner && len(rt.tCfg.Profiles) != 1 {
+			continue
+		}
+		id, err := core.NewIdentity(rt.tenant, pc.Profile, "job:backfill", core.TrustOwner, core.OriginJob, "", "")
+		if err != nil {
+			return 0, err
+		}
+		n, err := rt.memory.Backfill(ctx, id)
+		if rt.rag == nil || pc.Profile.Kind != core.ProfileOwner {
+			return n, err
+		}
+		chunks, rerr := rt.rag.Backfill(ctx, id)
+		return n + chunks, errors.Join(err, rerr)
+	}
+	return 0, nil
+}
+
+// BackfillEmbeddings checks that the configured embedding model answers with
+// vectors of the configured size and embeds everything still missing one.
+func (e *Engine) BackfillEmbeddings(ctx context.Context, tenant core.TenantID) (int, error) {
+	rt, release, err := e.acquireRuntime(ctx, tenant)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if rt.embedder == nil {
+		return 0, errors.New("engine: no embedding model is configured or available")
+	}
+	for _, pc := range rt.tCfg.Profiles {
+		id, err := core.NewIdentity(tenant, pc.Profile, "job:backfill", core.ProfileMaxTrust(pc.Profile.Kind), core.OriginJob, "", "")
+		if err != nil {
+			return 0, err
+		}
+		if _, err := rt.embedder.Embed(ctx, id, true, []string{"ping"}); err != nil {
+			return 0, err
+		}
+		break
+	}
+	return rt.backfillEmbeddings(ctx)
 }
 
 func backfillInterval(cfg RuntimeConfig) time.Duration {

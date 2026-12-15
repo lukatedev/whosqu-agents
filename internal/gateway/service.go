@@ -26,6 +26,16 @@ type TenantConfig struct {
 	Plan      *plan.Enforcer
 	Profiles  []core.Profile
 	Providers map[string]ProviderSpec
+	// Embedding is the agent's configured embedding model. Every profile may use
+	// it for Embed, and only for Embed, without listing it as a chat model.
+	Embedding EmbeddingModel
+}
+
+// EmbeddingModel names an embedding model (provider/model) and the vector size
+// to ask the provider for.
+type EmbeddingModel struct {
+	Model string
+	Dim   int
 }
 
 type Config struct {
@@ -115,7 +125,7 @@ func New(cfg Config) (*Service, error) {
 		if !core.ValidTenantID(id) || t.Budget == nil || t.Plan == nil {
 			return nil, errors.New("gateway tenant requires plan and budget")
 		}
-		s.tenants[id] = TenantConfig{Budget: t.Budget, Plan: t.Plan}
+		s.tenants[id] = TenantConfig{Budget: t.Budget, Plan: t.Plan, Embedding: t.Embedding}
 		s.providers[id] = maps.Clone(t.Providers)
 		for name, spec := range t.Providers {
 			if !validProviderSpec(spec) || s.factories[spec.Kind] == nil {
@@ -486,8 +496,12 @@ func (s *Service) Embed(ctx context.Context, req ext.EmbedRequest) (ext.EmbedRes
 		return ext.EmbedResponse{}, err
 	}
 	name, model, ok := splitModel(req.Model)
-	if !ok || !slices.Contains(p.Models, req.Model) {
+	configured := s.tenants[req.Identity.Tenant].Embedding
+	if !ok || (req.Model != configured.Model && !slices.Contains(p.Models, req.Model)) {
 		return ext.EmbedResponse{}, core.ErrPermissionDenied
+	}
+	if req.Model == configured.Model {
+		ctx = httpx.WithEmbeddingDim(ctx, configured.Dim)
 	}
 	if len(req.Texts) == 0 {
 		return ext.EmbedResponse{}, errors.New("embedding input is empty")

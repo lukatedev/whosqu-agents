@@ -254,9 +254,22 @@ func (p *Provider) Embed(ctx context.Context, req ext.EmbedRequest) (ext.EmbedRe
 	if req.Query {
 		task = "RETRIEVAL_QUERY"
 	}
+	dim := httpx.EmbeddingDim(ctx)
 	for _, input := range req.Texts {
-		body := map[string]any{"model": "models/" + strings.TrimPrefix(model, "models/"),
-			"content": content{Parts: []part{{Text: input}}}, "taskType": task}
+		body := map[string]any{"model": "models/" + strings.TrimPrefix(model, "models/")}
+		// Embedding 2 does not take taskType: the task is written in the text.
+		switch {
+		case !strings.Contains(model, "gemini-embedding-2"):
+			body["taskType"] = task
+		case req.Query:
+			input = "task: search result | query: " + input
+		default:
+			input = "title: none | text: " + input
+		}
+		body["content"] = content{Parts: []part{{Text: input}}}
+		if dim > 0 {
+			body["outputDimensionality"] = dim
+		}
 		var wire struct {
 			Embedding struct{ Values []float32 }
 		}

@@ -18,14 +18,12 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/admin"
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
-	"github.com/lukatedev/whosqu-agents/internal/brainclient"
 	"github.com/lukatedev/whosqu-agents/internal/catmedia"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/engine"
 	"github.com/lukatedev/whosqu-agents/internal/fleet"
 	"github.com/lukatedev/whosqu-agents/internal/ledger"
 	"github.com/lukatedev/whosqu-agents/internal/mcp/sandbox"
-	"github.com/lukatedev/whosqu-agents/internal/memory"
 	"github.com/lukatedev/whosqu-agents/internal/migratev1"
 	"github.com/lukatedev/whosqu-agents/internal/router"
 	"github.com/lukatedev/whosqu-agents/internal/secrets"
@@ -321,7 +319,7 @@ func (c *cliApp) cmdKB(ctx context.Context, args []string) error {
 		if err := fs.Parse(args[2:]); err != nil || *agent == "" || fs.NArg() < 1 {
 			return errUsage
 		}
-		return c.reindexMemory(ctx, core.TenantID(*agent), fs.Arg(0), *dim)
+		return c.setEmbeddings(ctx, core.TenantID(*agent), fs.Arg(0), *dim)
 	default:
 		return errUsage
 	}
@@ -343,57 +341,40 @@ func (c *cliApp) cmdMemory(ctx context.Context, args []string) error {
 		if err := fs.Parse(args[2:]); err != nil || *model == "" {
 			return errUsage
 		}
-		return c.reindexMemory(ctx, core.TenantID(args[1]), *model, *dim)
+		return c.setEmbeddings(ctx, core.TenantID(args[1]), *model, *dim)
 	default:
 		return errUsage
 	}
 }
 
-// reindexMemory is ONLY invoked from explicit operator CLI commands (never automatically at runtime).
-func (c *cliApp) reindexMemory(ctx context.Context, tid core.TenantID, model string, dim int) error {
-	ag, err := c.home.LoadAgent(tid)
+// setEmbeddings switches the embedding model of one agent: it saves it in
+// runtime.yaml and embeds every memory and document with it. A model that does
+// not answer leaves the previous configuration in place. Only explicit operator
+// commands call it.
+func (c *cliApp) setEmbeddings(ctx context.Context, tid core.TenantID, model string, dim int) error {
+	kind := "local"
+	if strings.Contains(model, "/") {
+		kind = "hosted"
+	}
+	restore, err := admin.SaveEmbeddings(c.home, tid, engine.EmbeddingsSpec{Kind: kind, Model: model, Dim: dim})
 	if err != nil {
 		return err
 	}
-	dbPath, err := c.home.TenantDB(tid)
+	n, err := c.backfillEmbeddings(ctx, tid)
 	if err != nil {
-		return err
+		return errors.Join(fmt.Errorf("embeddings not changed: %w", err), restore())
 	}
-	db, err := store.Open(ctx, dbPath, migrations.KindAgent)
+	fmt.Fprintf(c.out, "%s: %s embeddings with %s, %d texts embedded; run \"whosqu agent reload %s\" if the engine is running\n", tid, kind, model, n, tid)
+	return nil
+}
+
+func (c *cliApp) backfillEmbeddings(ctx context.Context, tid core.TenantID) (int, error) {
+	inst, err := app.New(app.WithHome(c.home), app.WithOffline(true)).Build(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	defer db.Close()
-	profs := make(map[core.ProfileID]core.Profile, len(ag.Profiles))
-	var opProf core.Profile
-	for _, p := range ag.Profiles {
-		profs[p.ID] = p
-		if opProf.ID == "" || p.Kind == core.ProfileOwner {
-			opProf = p
-		}
-	}
-	m, err := memory.New(memory.Config{DB: db, Tenant: tid, Profiles: profs})
-	if err != nil {
-		return err
-	}
-	brain, err := assemble.NewBrainSupervisor(assemble.BrainConfig{Home: c.home})
-	if err != nil {
-		return err
-	}
-	defer brain.Close()
-	bc, err := brain.Client(ctx, nil, nil)
-	if err != nil {
-		return err
-	}
-	emb, err := brainclient.NewEmbedder(brainclient.EmbeddingConfig{Kind: "local", Model: model, Dim: dim}, bc, nil)
-	if err != nil {
-		return err
-	}
-	id, err := core.NewIdentity(tid, opProf, "operator", core.TrustOwner, core.OriginAdmin, "", "")
-	if err != nil {
-		return err
-	}
-	return m.Reindex(ctx, id, emb)
+	defer inst.Close()
+	return inst.Engine().BackfillEmbeddings(ctx, tid)
 }
 
 func (c *cliApp) cmdContact(ctx context.Context, args []string) error {
