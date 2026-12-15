@@ -1,6 +1,7 @@
 """Propose a chunking configuration and retrieval cases through the engine."""
 
 import json
+import re
 
 from . import chunk, gateway
 from .limits import check_size
@@ -22,6 +23,11 @@ def _sample(chunks: list) -> list:
     return picked
 
 
+def _reply(result: dict) -> dict:
+    # Without a JSON response mode, models often wrap the object in a code fence.
+    return json.loads(re.sub(r"\A\s*```(?:json)?|```\s*\Z", "", result["text"]))
+
+
 def setup(token: str, markdown: str, max_tokens: int = 512) -> dict:
     check_size(markdown)
     if type(max_tokens) is not int or not 64 <= max_tokens <= 2048:
@@ -34,7 +40,7 @@ def setup(token: str, markdown: str, max_tokens: int = 512) -> dict:
             "input": markdown[:SAMPLE],
         },
     )
-    config = json.loads(result["text"])
+    config = _reply(result)
     strategy = config["strategy"]
     limit = config["max_tokens"]
     if type(limit) is not int or not 64 <= limit <= 512:
@@ -60,7 +66,7 @@ def setup(token: str, markdown: str, max_tokens: int = 512) -> dict:
             "input": json.dumps(sample, ensure_ascii=False),
         },
     )
-    cases = json.loads(result["text"])["cases"]
+    cases = _reply(result)["cases"]
     if not isinstance(cases, list) or not 1 <= len(cases) <= 60:
         raise ValueError("invalid cases")
     ordinals = {-1, *(c["ordinal"] for c in sample)}
