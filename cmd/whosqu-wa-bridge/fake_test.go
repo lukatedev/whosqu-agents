@@ -42,6 +42,7 @@ type fakeClient struct {
 	nextID    int
 	onSend    func(sentMessage)
 	typing    []bool
+	presence  []bool
 	ready     chan struct{}
 }
 
@@ -98,6 +99,12 @@ func (f *fakeClient) Typing(_ context.Context, _ types.JID, composing bool) erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.typing = append(f.typing, composing)
+	return nil
+}
+func (f *fakeClient) Presence(_ context.Context, available bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.presence = append(f.presence, available)
 	return nil
 }
 func (f *fakeClient) Download(_ context.Context, _ wm.DownloadableMessage, file wm.File) error {

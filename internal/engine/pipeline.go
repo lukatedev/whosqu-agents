@@ -12,6 +12,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/channels"
+	"github.com/lukatedev/whosqu-agents/internal/handoff"
 	"github.com/lukatedev/whosqu-agents/internal/hitl"
 	"github.com/lukatedev/whosqu-agents/internal/loop"
 	"github.com/lukatedev/whosqu-agents/internal/outbox"
@@ -286,6 +287,7 @@ func (rt *runtime) processItem(ctx context.Context, it bus.Item, itemIDs []strin
 	}
 	retryLater, err := rt.handleWithIDs(ctx, it, itemIDs)
 	switch {
+	case errors.Is(err, errDeferred):
 	case ctx.Err() != nil:
 		release()
 	case err == nil && !retryLater:
@@ -482,6 +484,16 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 		return true, err
 	}
 	tainted := verdict.Taint || id.Trust == core.TrustUntrusted
+	newest, err := rt.inbox.NewestReceived(ctx, itemIDs)
+	if err != nil {
+		return true, err
+	}
+	if held, err := rt.heldByReader(ctx, msg, convID, itemIDs, newest); err != nil {
+		return true, err
+	} else if held {
+		return false, rt.recordForPerson(ctx, id, it, convID, tainted)
+	}
+	ctx = withReceived(ctx, newest)
 	if reason := rt.inboundPriority(ctx, id, m.Principal, msg.Text); reason != "" {
 		ctx = withPriority(ctx, reason)
 		rt.publishCustomerPriority(id, msg.Channel, msg.Account, convID, reason)
@@ -532,6 +544,7 @@ func (rt *runtime) setTurnState(ctx context.Context, id core.TurnID, state sessi
 }
 
 func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Profile, msg core.InboundMessage, turnID core.TurnID) (bool, error) {
+	defer rt.showTyping(ctx, msg)()
 	ctx = context.WithValue(ctx, runtimeContextKey{}, rt.e)
 	res, err := rt.loop.Run(ctx, loop.Turn{
 		Identity: id,
@@ -559,6 +572,12 @@ func (rt *runtime) runTurn(ctx context.Context, id core.Identity, prof core.Prof
 			return true, err
 		}
 		return true, errors.Join(err, rt.setTurnState(ctx, turnID, session.Failed, err.Error()))
+	}
+
+	if read, err := rt.readDuringTurn(ctx, id, msg); err != nil {
+		return true, errors.Join(err, rt.setTurnState(ctx, turnID, session.Failed, err.Error()))
+	} else if read {
+		return false, rt.setTurnState(ctx, turnID, session.Done, handoff.TurnNote)
 	}
 
 	replyText := extractAssistantText(res.Reply)

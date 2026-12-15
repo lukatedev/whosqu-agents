@@ -9,6 +9,7 @@ import (
 // carries an id and gets exactly one response with the same id. The bridge also
 // pushes events (no id) to the connection that attached an account: "inbound"
 // (needs an "ack" call), "echo" (params are an Inbound, no ack required),
+// "read" (a person read messages on another device, no ack required),
 // "qr" (while a "pair" call runs) and "state".
 //
 // The structs mirror pkg/core of the main module field for field (no JSON tags
@@ -151,6 +152,12 @@ type StateEvent struct {
 	Account string `json:"account"`
 	State   string `json:"state"`
 	Reason  string `json:"reason,omitempty"`
+}
+
+// ReadEvent lists messages a person read on another device of the account.
+type ReadEvent struct {
+	Account    string   `json:"account"`
+	MessageIDs []string `json:"message_ids"`
 }
 
 // QREvent is the "qr" event during pairing.

@@ -59,6 +59,8 @@ type client interface {
 	GenerateMessageID() types.MessageID
 	Send(ctx context.Context, to types.JID, msg *waE2E.Message, id types.MessageID) error
 	Typing(ctx context.Context, to types.JID, composing bool) error
+	// Presence shows the account as online or not.
+	Presence(ctx context.Context, available bool) error
 	Download(ctx context.Context, msg wm.DownloadableMessage, file wm.File) error
 	// Upload stores an outbound file on the WhatsApp servers.
 	Upload(ctx context.Context, data []byte, kind wm.MediaType) (wm.UploadResponse, error)
@@ -98,6 +100,10 @@ type acct struct {
 	sendMu   sync.Mutex
 	lastSend time.Time
 
+	onlineFor    time.Duration // how long a typing call keeps the account online
+	offlineMu    sync.Mutex
+	offlineTimer *time.Timer
+
 	deliveryMu sync.Mutex
 	sentIDs    map[types.MessageID]*list.Element
 	sentOrder  list.List
@@ -119,7 +125,7 @@ type sinkBox struct{ s sink }
 
 func newAcct(dir, account string) *acct {
 	return &acct{account: account, dir: dir, path: sessionPath(dir, account), allow: map[string]bool{},
-		open: openClient, gap: sendGap, fatal: fatalDelay, settle: time.Minute}
+		open: openClient, gap: sendGap, fatal: fatalDelay, settle: time.Minute, onlineFor: typingOnline}
 }
 
 func (c *acct) setState(s string) { c.state.Store(s) }
@@ -299,6 +305,10 @@ func (c *acct) run(ctx context.Context) (time.Duration, error) {
 				slog.Warn("bridge: suppressed undecryptable messages", "account", c.account, "count", count)
 			}
 			return true
+		case *events.Receipt:
+			if readByAccount(e) {
+				c.push("read", ReadEvent{Account: c.account, MessageIDs: e.MessageIDs})
+			}
 		case *events.Message:
 			if c.dropHostedLID(e.Info.MessageSource) {
 				return true
@@ -353,6 +363,19 @@ func (c *acct) run(ctx context.Context) (time.Duration, error) {
 		slog.Error("bridge: session ended", "account", c.account, "reason", e.state)
 		return e.hold, fmt.Errorf("bridge: session ended: %s", e.state)
 	}
+}
+
+// readByAccount reports whether a person read a direct chat on another device of
+// this account. The bridge itself never marks messages as read.
+func readByAccount(e *events.Receipt) bool {
+	if !e.IsFromMe || e.IsGroup {
+		return false
+	}
+	switch e.Type {
+	case types.ReceiptTypeRead, types.ReceiptTypeReadSelf, types.ReceiptTypePlayed, types.ReceiptTypePlayedSelf:
+		return len(e.MessageIDs) > 0
+	}
+	return false
 }
 
 // pair shows QR codes through onQR until the phone links this device. The
@@ -600,7 +623,34 @@ func (c *acct) typing(ctx context.Context, chatID string, active bool) error {
 	if ok, err := knows(ctx, db, to.String()); err != nil || !ok {
 		return err
 	}
+	if active {
+		// WhatsApp shows the indicator of an account that is online.
+		if err := cli.Presence(ctx, true); err != nil {
+			slog.Debug("bridge: going online failed", "account", c.account, "error", err)
+		}
+	}
+	c.offlineLater(cli)
 	return cli.Typing(ctx, to, active)
+}
+
+// typingOnline outlives the pause between two typing calls of the engine.
+const typingOnline = 15 * time.Second
+
+// offlineLater takes the account offline once typing calls stop, also when the
+// engine died: an account left online can silence notifications on the phone.
+func (c *acct) offlineLater(cli client) {
+	c.offlineMu.Lock()
+	defer c.offlineMu.Unlock()
+	if c.offlineTimer != nil {
+		c.offlineTimer.Stop()
+	}
+	c.offlineTimer = time.AfterFunc(c.onlineFor, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := cli.Presence(ctx, false); err != nil {
+			slog.Debug("bridge: going offline failed", "account", c.account, "error", err)
+		}
+	})
 }
 
 // pieceKey identifies one piece of a message.

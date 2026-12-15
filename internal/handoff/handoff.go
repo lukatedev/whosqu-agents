@@ -71,6 +71,8 @@ const (
 type Options struct {
 	Priority   string // PriorityNormal (default) or PriorityHigh
 	OutOfHours bool
+	// AutoResume lets the engine return the chat to the bot without a release.
+	AutoResume bool
 }
 
 // Querier is the read access a Route gets inside the reply transaction.
@@ -146,13 +148,16 @@ func (d *DB) StartWith(ctx context.Context, by core.Identity, conv core.Conversa
 	if opts.OutOfHours {
 		ooh = 1
 	}
-	res, err := d.db.ExecContext(ctx, `INSERT INTO handoffs (conversation_id, cause, started_at, priority, out_of_hours)
-		SELECT id, ?, ?, ?, ? FROM conversations WHERE id = ? ON CONFLICT (conversation_id) DO NOTHING`,
-		string(cause), d.now().UnixMilli(), prio, ooh, string(conv))
+	res, err := d.db.ExecContext(ctx, `INSERT INTO handoffs (conversation_id, cause, started_at, priority, out_of_hours, auto_resume)
+		SELECT id, ?, ?, ?, ?, ? FROM conversations WHERE id = ? ON CONFLICT (conversation_id) DO NOTHING`,
+		string(cause), d.now().UnixMilli(), prio, ooh, opts.AutoResume, string(conv))
 	if err != nil {
 		return false, fmt.Errorf("handoff: start: %w", err)
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		if err == nil && !opts.AutoResume {
+			err = d.keep(ctx, d.db, conv)
+		}
 		if err == nil {
 			err = d.known(ctx, conv)
 		}
@@ -184,6 +189,26 @@ func (d *DB) known(ctx context.Context, conv core.ConversationID) error {
 		return ErrUnknownConversation
 	}
 	return nil
+}
+
+// keep makes an active handoff last until someone releases it.
+func (d *DB) keep(ctx context.Context, db interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, conv core.ConversationID) error {
+	if _, err := db.ExecContext(ctx, "UPDATE handoffs SET auto_resume = 0 WHERE conversation_id = ?", string(conv)); err != nil {
+		return fmt.Errorf("handoff: keep: %w", err)
+	}
+	return nil
+}
+
+// AutoResumes reports whether the active handoff ends by itself.
+func (d *DB) AutoResumes(ctx context.Context, conv core.ConversationID) (bool, error) {
+	var ok bool
+	err := d.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM handoffs WHERE conversation_id = ? AND auto_resume = 1)", string(conv)).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("handoff: %w", err)
+	}
+	return ok, nil
 }
 
 // Active reports whether a person holds the conversation.
@@ -233,7 +258,7 @@ func (d *DB) Assign(ctx context.Context, by core.Identity, conv core.Conversatio
 	if err != nil {
 		return fmt.Errorf("handoff: assign: %w", err)
 	}
-	res, err := d.db.ExecContext(ctx, "UPDATE handoffs SET assigned_to = ? WHERE conversation_id = ?", string(principal), string(conv))
+	res, err := d.db.ExecContext(ctx, "UPDATE handoffs SET assigned_to = ?, auto_resume = 0 WHERE conversation_id = ?", string(principal), string(conv))
 	if err != nil {
 		return fmt.Errorf("handoff: assign: %w", err)
 	}
@@ -285,6 +310,10 @@ func (d *DB) Reply(ctx context.Context, by core.Identity, conv core.Conversation
 	}
 	if err != nil {
 		return fmt.Errorf("handoff: reply: %w", err)
+	}
+
+	if err := d.keep(ctx, tx, conv); err != nil {
+		return err
 	}
 
 	var optedOut bool

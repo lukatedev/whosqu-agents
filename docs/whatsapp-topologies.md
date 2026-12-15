@@ -33,6 +33,7 @@ whatsapp:
   agent_outbound_channel: cloudapi:main
   human_takeover_channel: wa-bridge:main
   echo_handoff: true          # a message typed by a human on the business phone pauses the agent for that chat
+  read_handoff: true          # wabridge only: a chat read on the business phone is left to the person who read it
 ```
 
 Channel references use the channel type and account name, separated by `:`. The bridge channel type is `wa-bridge` (for example `wa-bridge:main`), not `wabridge`.
@@ -54,6 +55,34 @@ normalized chat on any WhatsApp channel within the last 2 minutes with the same
 text (or the same attachment kinds and sizes). This covers hybrid and Coexistence
 on one number, where the companion sees an engine send under a different id.
 An echo from a chat without a conversation opens one.
+
+## Reads and handoff
+
+On wabridge, the linked device also receives the read receipts of the business
+account. With `read_handoff` enabled (the default), a direct chat that someone
+reads on the business phone is left to that person:
+
+- Read before the agent answers: the message is recorded and the model is not called.
+- Read while the agent is writing: the reply is dropped. Tools that already ran are not undone.
+- Read after the agent answered: the next message waits up to one minute. If
+  it is read in that minute, it stays with the person. If it is not, the agent
+  answers it and has the chat back.
+
+An echo on wabridge counts as a read, so a handoff opened by an echo also ends
+when a later message stays unread for one minute. With `read_handoff: false` it
+lasts until someone releases it. Handoffs from an escalation, a keyword or the
+panel always last until released, and replying or assigning from the panel turns
+an echo handoff into one of those.
+
+A message that was read and never followed by another gets no answer from the
+agent. Reads of groups, of messages older than 24 hours and of messages the
+engine does not know are ignored. The Cloud API does not report reads made on
+the phone, so cloudapi and hybrid topologies keep only the echo rule. If the
+phone has read receipts turned off, WhatsApp still tells the linked devices
+(`read-self`).
+
+The bridge shows "typing" while the agent writes. The device appears online for
+up to 15 seconds after it, because WhatsApp only shows typing from an online device.
 
 In hybrid mode, send a human takeover message with:
 

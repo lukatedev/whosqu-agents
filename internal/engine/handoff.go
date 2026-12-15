@@ -262,21 +262,27 @@ func (rt *runtime) handoffFlow(ctx context.Context, id core.Identity, it bus.Ite
 			rt.assignAdvisor(ctx, id, msg.Channel, msg.Account, conv)
 		}
 	}
-	// Record the user message as its own completed turn without calling the
-	// model so the bot sees the full exchange once the conversation returns.
+	return true, rt.recordForPerson(ctx, id, it, conv, tainted)
+}
+
+// recordForPerson records the user message as its own completed turn without
+// calling the model so the bot sees the full exchange once the conversation
+// returns.
+func (rt *runtime) recordForPerson(ctx context.Context, id core.Identity, it bus.Item, conv core.ConversationID, tainted bool) error {
+	msg := it.Message
 	turn, err := rt.sessions.Open(ctx, conv, it.ID)
 	if err != nil || turn.State != session.Running {
-		return true, err
+		return err
 	}
 	id.Conversation, id.Turn = conv, turn.ID
 	stored, err := rt.ctxMgr.TurnMessages(ctx, id)
 	if err != nil {
-		return true, err
+		return err
 	}
 	if len(stored) == 0 && (strings.TrimSpace(msg.Text) != "" || len(msg.Attachments) > 0) {
 		if err := rt.ctxMgr.Append(ctx, id, userMessageFromInbound(msg, id.Trust), tainted); err != nil {
-			return true, err
+			return err
 		}
 	}
-	return true, rt.setTurnState(ctx, turn.ID, session.Done, handoff.TurnNote)
+	return rt.setTurnState(ctx, turn.ID, session.Done, handoff.TurnNote)
 }

@@ -62,7 +62,13 @@ type Channel struct {
 // sideEvent is a pushed bridge event that is not an inbound message.
 type sideEvent struct {
 	echo  *core.InboundMessage
+	read  *readEvent
 	state *stateEvent
+}
+
+type readEvent struct {
+	Account    string   `json:"account"`
+	MessageIDs []string `json:"message_ids"`
 }
 
 type stateEvent struct {
@@ -213,6 +219,11 @@ func (c *Channel) serve(ctx context.Context, handle ext.Handler) error {
 			if json.Unmarshal(m.Params, &msg) == nil && msg.Account == c.account {
 				c.queueSide(sideEvent{echo: &msg})
 			}
+		case "read":
+			var rd readEvent
+			if json.Unmarshal(m.Params, &rd) == nil && rd.Account == c.account {
+				c.queueSide(sideEvent{read: &rd})
+			}
 		case "state":
 			var st stateEvent
 			if json.Unmarshal(m.Params, &st) == nil && st.Account == c.account {
@@ -274,6 +285,10 @@ func (c *Channel) handleSide(ctx context.Context, e sideEvent) {
 		m.Channel, m.Account = c.Name(), c.account
 		if err := c.deps.ReportEcho(ctx, m); err != nil {
 			c.log("wabridge: the engine did not take an echo", "account", c.account, "error", err)
+		}
+	case e.read != nil:
+		if err := c.deps.ReportRead(ctx, c.Name(), c.account, e.read.MessageIDs); err != nil {
+			c.log("wabridge: the engine did not take a read", "account", c.account, "error", err)
 		}
 	case e.state != nil:
 		if e.state.State != "degraded" {

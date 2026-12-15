@@ -279,6 +279,75 @@ func (d *DB) Release(ctx context.Context, id string) error {
 		WHERE id = ? AND state = 'claimed'`, id)
 }
 
+// waitingForPerson marks an item held back by Defer.
+const waitingForPerson = "waiting for a person"
+
+// Defer returns a claimed item to the queue until a later time; the claim does
+// not count as an attempt. Wake ends the wait early.
+func (d *DB) Defer(ctx context.Context, id string, until time.Time) error {
+	return d.execOne(ctx, ErrNotClaimed, `UPDATE inbox SET state = 'pending', attempts = MAX(attempts - 1, 0), lease_until = NULL,
+		next_attempt_at = ?, error = ? WHERE id = ? AND state = 'claimed'`, until.UnixMilli(), waitingForPerson, id)
+}
+
+// Wake makes the deferred items of one chat ready now.
+func (d *DB) Wake(ctx context.Context, channel, account, chat string) error {
+	return d.exec(ctx, `UPDATE inbox SET next_attempt_at = 0, error = NULL WHERE state = 'pending' AND error = ?
+		AND channel = ? AND account = ? AND json_extract(payload_json, '$.ChatID') = ?`, waitingForPerson, channel, account, chat)
+}
+
+// Read is a direct message a person read.
+type Read struct {
+	Message    core.InboundMessage
+	ReceivedAt time.Time
+}
+
+// FindRead returns, for each direct chat, the newest stored message among the
+// given platform message ids that arrived since a time.
+func (d *DB) FindRead(ctx context.Context, channel, account string, ids []string, since time.Time) ([]Read, error) {
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	// The bridge stores "chat|id"; the chat part can be a phone number or a LID.
+	rows, err := d.db.QueryContext(ctx, `SELECT payload_json, MAX(received_at) FROM inbox
+		WHERE channel = ? AND account = ? AND received_at >= ?
+			AND substr(platform_id, instr(platform_id, '|') + 1) IN (SELECT value FROM json_each(?))
+			AND COALESCE(json_extract(payload_json, '$.GroupID'), '') = ''
+		GROUP BY json_extract(payload_json, '$.ChatID')`, channel, account, since.UnixMilli(), string(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("bus: find read: %w", err)
+	}
+	defer rows.Close()
+	var out []Read
+	for rows.Next() {
+		var payload string
+		var at int64
+		if err := rows.Scan(&payload, &at); err != nil {
+			return nil, fmt.Errorf("bus: find read: %w", err)
+		}
+		r := Read{ReceivedAt: time.UnixMilli(at)}
+		if err := json.Unmarshal([]byte(payload), &r.Message); err != nil {
+			return nil, fmt.Errorf("bus: find read: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// NewestReceived returns the latest arrival time among the items.
+func (d *DB) NewestReceived(ctx context.Context, ids []string) (time.Time, error) {
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var at int64
+	err = d.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(received_at), 0) FROM inbox WHERE id IN (SELECT value FROM json_each(?))", string(encoded)).Scan(&at)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("bus: newest received: %w", err)
+	}
+	return time.UnixMilli(at), nil
+}
+
 // ReleaseBatch returns deferred claims in one write without charging attempts.
 func (d *DB) ReleaseBatch(ctx context.Context, ids []string) error {
 	switch len(ids) {

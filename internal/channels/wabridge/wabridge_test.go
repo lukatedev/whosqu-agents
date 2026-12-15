@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -330,6 +331,7 @@ type sideRec struct {
 	mu       sync.Mutex
 	echoes   []core.InboundMessage
 	degraded []string
+	reads    []string
 	audits   []string
 }
 
@@ -337,6 +339,12 @@ func (s *sideRec) Echo(_ context.Context, m core.InboundMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.echoes = append(s.echoes, m)
+	return nil
+}
+func (s *sideRec) Read(_ context.Context, ch, acct string, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads = append(s.reads, ch+":"+acct+":"+strings.Join(ids, ","))
 	return nil
 }
 func (s *sideRec) Degraded(_ context.Context, ch, acct, reason string) {
@@ -577,6 +585,33 @@ func TestEcho_BridgeEventWithoutAccountRejected(t *testing.T) {
 	defer rec.mu.Unlock()
 	if len(rec.echoes) != 1 || rec.echoes[0].PlatformID != "good" || len(rec.degraded) != 0 {
 		t.Fatalf("echoes=%+v degraded=%v", rec.echoes, rec.degraded)
+	}
+}
+
+func TestRead_BridgeReadReachesTheObserver(t *testing.T) {
+	b := newBridge(t, 0o600)
+	e := newEnv(t, b.path)
+	rec := &sideRec{}
+	e.deps.Observer = rec
+	c, _ := New(t.Context(), e.cfg, e.deps)
+	stop := runChannel(t, c, func(context.Context, core.InboundMessage) error { return nil })
+	defer stop()
+	waitFor(t, b.attached)
+	waitSession(t, c)
+	b.push("read", readEvent{Account: "other", MessageIDs: []string{"x"}})
+	b.push("read", readEvent{Account: "main", MessageIDs: []string{"a", "b"}})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rec.mu.Lock()
+		got := slices.Clone(rec.reads)
+		rec.mu.Unlock()
+		if slices.Equal(got, []string{"wa-bridge:main:a,b"}) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reads = %v", got)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

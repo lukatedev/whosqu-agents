@@ -110,6 +110,14 @@ func (r *real) Upload(ctx context.Context, data []byte, kind wm.MediaType) (wm.U
 	return r.c.Upload(ctx, data, kind)
 }
 
+func (r *real) Presence(ctx context.Context, available bool) error {
+	state := types.PresenceUnavailable
+	if available {
+		state = types.PresenceAvailable
+	}
+	return r.c.SendPresence(ctx, state)
+}
+
 func (r *real) Typing(ctx context.Context, to types.JID, composing bool) error {
 	state := types.ChatPresencePaused
 	if composing {

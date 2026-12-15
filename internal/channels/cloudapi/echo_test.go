@@ -28,7 +28,8 @@ func (e *echoRec) Echo(_ context.Context, m core.InboundMessage) error {
 	e.got = append(e.got, m)
 	return nil
 }
-func (e *echoRec) Degraded(context.Context, string, string, string) {}
+func (e *echoRec) Read(context.Context, string, string, []string) error { return nil }
+func (e *echoRec) Degraded(context.Context, string, string, string)     {}
 
 const echoPayload = `{"object":"whatsapp_business_account","entry":[{"id":"waba1","changes":[{"field":"smb_message_echoes","value":{
  "messaging_product":"whatsapp","metadata":{"display_phone_number":"573000000000","phone_number_id":"%s"},

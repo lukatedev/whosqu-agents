@@ -34,7 +34,7 @@ func TestWhatsAppAPI_ValidationAndRuntimePreservation(t *testing.T) {
     account: other
 routes: [{match: default, profile: customer}]
 retention_days: 7
-whatsapp: {topology: wabridge, echo_handoff: false}
+whatsapp: {topology: wabridge, echo_handoff: false, read_handoff: false}
 `
 	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 		t.Fatal(err)
@@ -89,8 +89,8 @@ whatsapp: {topology: wabridge, echo_handoff: false}
 			if after.WhatsApp != nil {
 				t.Fatal("WhatsApp block was not cleared")
 			}
-		} else if after.WhatsApp == nil || after.EchoHandoff() {
-			t.Fatal("echo_handoff changed")
+		} else if after.WhatsApp == nil || after.EchoHandoff() || after.ReadHandoff() {
+			t.Fatal("echo_handoff or read_handoff changed")
 		}
 		stored, err := os.ReadFile(path)
 		if err != nil {

@@ -82,7 +82,7 @@ func (s *Server) handlePutWhatsApp(r *http.Request) (any, error) {
 			HumanTakeoverChannel: body.HumanTakeoverChannel,
 		}
 		if rc.WhatsApp != nil {
-			spec.EchoHandoff = rc.WhatsApp.EchoHandoff
+			spec.EchoHandoff, spec.ReadHandoff = rc.WhatsApp.EchoHandoff, rc.WhatsApp.ReadHandoff
 		}
 		rc.WhatsApp = &spec
 	}

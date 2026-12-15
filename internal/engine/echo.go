@@ -102,9 +102,16 @@ func (rt *runtime) handleEcho(ctx context.Context, msg core.InboundMessage) erro
 	if !rt.rtCfg.EchoHandoff() {
 		return nil
 	}
-	started, err := rt.handoff.Start(ctx, sys, conv, handoff.Operator, "echo")
+	resumes := rt.readTakeover(msg.Channel)
+	started, err := rt.handoff.StartWith(ctx, sys, conv, handoff.Operator, "echo", handoff.Options{AutoResume: resumes})
 	if err != nil {
 		return err
+	}
+	if resumes {
+		// Whoever answers has read the chat up to now.
+		if err := rt.markRead(ctx, msg, conv, rt.now()); err != nil {
+			return err
+		}
 	}
 	text := strings.TrimSpace(msg.Text)
 	if text == "" && len(msg.Attachments) > 0 {

@@ -24,6 +24,7 @@ type WhatsAppSpec struct {
 	AgentOutboundChannel string `yaml:"agent_outbound_channel,omitempty" json:"agent_outbound_channel,omitempty"` // "type:account"
 	HumanTakeoverChannel string `yaml:"human_takeover_channel,omitempty" json:"human_takeover_channel,omitempty"` // "type:account"
 	EchoHandoff          *bool  `yaml:"echo_handoff,omitempty" json:"echo_handoff,omitempty"`                     // default true
+	ReadHandoff          *bool  `yaml:"read_handoff,omitempty" json:"read_handoff,omitempty"`                     // default true
 }
 
 func topologyKinds(topology string) []string {
@@ -111,4 +112,10 @@ func (c RuntimeConfig) HumanTakeover() (ChannelSpec, bool) {
 // whatsapp block sets echo_handoff: false.
 func (c RuntimeConfig) EchoHandoff() bool {
 	return c.WhatsApp == nil || c.WhatsApp.EchoHandoff == nil || *c.WhatsApp.EchoHandoff
+}
+
+// ReadHandoff reports whether a chat read on the business phone is left to the
+// person who read it; true unless the whatsapp block sets read_handoff: false.
+func (c RuntimeConfig) ReadHandoff() bool {
+	return c.WhatsApp == nil || c.WhatsApp.ReadHandoff == nil || *c.WhatsApp.ReadHandoff
 }

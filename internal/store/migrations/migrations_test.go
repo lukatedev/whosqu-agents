@@ -565,3 +565,36 @@ func TestAgentMigration010_CampaignSendAttempts(t *testing.T) {
 		t.Fatal("negative attempts accepted")
 	}
 }
+
+// TestAgentMigration011_ReadTakeover proves existing handoffs stay until they
+// are released and reads leave with their conversation (Ley 1581 erasure).
+func TestAgentMigration011_ReadTakeover(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 11 || files[10].Name != "011_read_takeover.sql" {
+		t.Fatalf("want migration 011, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files[:10])
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec("INSERT INTO conversations (id, channel, account, chat_id, profile_id, created_at, last_activity_at) VALUES ('c1', 'wa-bridge', 'ws', 'x', 'customer', 1, 1)")
+	exec("INSERT INTO handoffs (conversation_id, cause, started_at) VALUES ('c1', 'operator', 1)")
+	applyAll(t, db, files[10:])
+	var n int
+	if err := db.QueryRow("SELECT auto_resume FROM handoffs").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("auto_resume = %d, %v", n, err)
+	}
+	exec("INSERT INTO chat_reads (conversation_id, read_through) VALUES ('c1', 5)")
+	exec("PRAGMA foreign_keys = ON")
+	exec("DELETE FROM conversations")
+	if err := db.QueryRow("SELECT COUNT(*) FROM chat_reads").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("reads left = %d, %v", n, err)
+	}
+}
