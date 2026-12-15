@@ -16,13 +16,13 @@ facts:
   payment_methods: "Accepted B2B payment conditions"
   human_contact: "Who confirms wholesale drafts, routes and invoicing (a chat id or number)"
   privacy_notice: "Approved data-processing notice (one line, reviewed by the business)"
-tools: [kb_search, kb_read, escalate_human]
+tools: [kb_search, kb_read, escalate_human, order_draft_create, order_draft_update, order_status, suggest_related]
 profiles:
   customer:
     public: true
     persona: profiles/customer/persona.md
     rules: profiles/customer/rules.md
-    tools: [kb_search, kb_read, escalate_human]
+    tools: [kb_search, kb_read, escalate_human, order_draft_create, order_draft_update, order_status, suggest_related]
     collections: [distribuidora]
 knowledge:
   - knowledge/catalogo.md

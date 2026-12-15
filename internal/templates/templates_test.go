@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/templates"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 	"github.com/lukatedev/whosqu-agents/pkg/ext/extfake"
@@ -21,7 +22,7 @@ import (
 const fleetDir = "../../testdata/fleet"
 
 func catalog() ext.ToolCatalog {
-	return extfake.NewToolCatalog("kb_search", "kb_read", "escalate_human", "find_media", "send_media", "memory_search", "history_recent")
+	return assemble.CompiledToolCatalog{}
 }
 
 func communitySource() ext.TemplateSource {
@@ -72,11 +73,11 @@ func TestTemplateLoader_RejectsUnknownFieldsAndUnknownTools(t *testing.T) {
 			m.RawYAML = []byte(strings.Replace(string(m.RawYAML), "burst: 4,", "burst: 4, turbo: 9,", 1))
 		}, "schema"},
 		{"unknown tool", func(m *ext.TemplateManifest) {
-			s := strings.ReplaceAll(string(m.RawYAML), "send_media]", "send_media, pc_exec]")
+			s := strings.ReplaceAll(string(m.RawYAML), "suggest_related]", "suggest_related, pc_exec]")
 			m.RawYAML = []byte(s)
 		}, "pc_exec"},
 		{"profile tool not declared", func(m *ext.TemplateManifest) {
-			s := strings.Replace(string(m.RawYAML), "tools: [kb_search, kb_read, escalate_human, find_media, send_media]\nprofiles", "tools: [kb_search]\nprofiles", 1)
+			s := strings.Replace(string(m.RawYAML), "tools: [kb_search, kb_read, escalate_human, find_media, send_media, order_draft_create, order_draft_update, order_status, suggest_related]\nprofiles", "tools: [kb_search]\nprofiles", 1)
 			m.RawYAML = []byte(s)
 		}, "does not declare"},
 		{"path traversal reference", func(m *ext.TemplateManifest) {
@@ -362,7 +363,14 @@ func TestCommunityTemplates_AllPassSchemaAndSyntheticEvals(t *testing.T) {
 		t.Fatalf("community templates = %v, want %v", gotIDs, wantIDs)
 	}
 
-	safePublicTools := []string{"kb_search", "kb_read", "escalate_human", "find_media", "send_media"}
+	// Public profiles clamp trust to customer (strangers stay untrusted until
+	// consent) and PublicToolEffectHook denies sensitive and external tools
+	// there, so only untrusted- and customer-tier read or internal-write tools
+	// may appear; staff, owner, sensitive and external tools (order_confirm,
+	// appointment_confirm, owner_*, send_options, send_order_pdf,
+	// send_message, web_*) never do.
+	safePublicTools := []string{"kb_search", "kb_read", "escalate_human", "find_media", "send_media",
+		"order_draft_create", "order_draft_update", "order_status", "suggest_related", "appointment_request"}
 	verticalCases := map[string][]string{
 		"barberia":              {"barber-booking", "walk-in-status"},
 		"cafeteria":             {"pickup-order", "menu-sizes", "prep-time"},

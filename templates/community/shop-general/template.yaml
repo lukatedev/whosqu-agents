@@ -15,13 +15,13 @@ facts:
   payment_methods: "Accepted payment methods"
   human_contact: "Who receives orders and handoffs (a chat id or number)"
   privacy_notice: "Approved data-processing notice (one line, reviewed by the business)"
-tools: [kb_search, kb_read, escalate_human, find_media, send_media]
+tools: [kb_search, kb_read, escalate_human, find_media, send_media, order_draft_create, order_draft_update, order_status, suggest_related]
 profiles:
   customer:
     public: true
     persona: profiles/customer/persona.md
     rules: profiles/customer/rules.md
-    tools: [kb_search, kb_read, escalate_human, find_media, send_media]
+    tools: [kb_search, kb_read, escalate_human, find_media, send_media, order_draft_create, order_draft_update, order_status, suggest_related]
     collections: [tienda]
 knowledge:
   - knowledge/catalogo.md

@@ -16,13 +16,13 @@ facts:
   payment_methods: "Accepted payment methods"
   human_contact: "Who confirms appointments and receives urgent escalations (a chat id or number)"
   privacy_notice: "Approved data-processing notice (one line, reviewed by the business)"
-tools: [kb_search, kb_read, escalate_human]
+tools: [kb_search, kb_read, escalate_human, appointment_request]
 profiles:
   customer:
     public: true
     persona: profiles/customer/persona.md
     rules: profiles/customer/rules.md
-    tools: [kb_search, kb_read, escalate_human]
+    tools: [kb_search, kb_read, escalate_human, appointment_request]
     collections: [veterinaria]
 knowledge:
   - knowledge/servicios.md
