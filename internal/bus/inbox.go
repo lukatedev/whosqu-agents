@@ -334,18 +334,26 @@ func (d *DB) FindRead(ctx context.Context, channel, account string, ids []string
 	return out, rows.Err()
 }
 
-// NewestReceived returns the latest arrival time among the items.
-func (d *DB) NewestReceived(ctx context.Context, ids []string) (time.Time, error) {
+// Received returns the arrival times of the items, oldest first.
+func (d *DB) Received(ctx context.Context, ids []string) ([]time.Time, error) {
 	encoded, err := json.Marshal(ids)
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
-	var at int64
-	err = d.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(received_at), 0) FROM inbox WHERE id IN (SELECT value FROM json_each(?))", string(encoded)).Scan(&at)
+	rows, err := d.db.QueryContext(ctx, "SELECT received_at FROM inbox WHERE id IN (SELECT value FROM json_each(?)) ORDER BY received_at", string(encoded))
 	if err != nil {
-		return time.Time{}, fmt.Errorf("bus: newest received: %w", err)
+		return nil, fmt.Errorf("bus: received: %w", err)
 	}
-	return time.UnixMilli(at), nil
+	defer rows.Close()
+	var out []time.Time
+	for rows.Next() {
+		var at int64
+		if err := rows.Scan(&at); err != nil {
+			return nil, fmt.Errorf("bus: received: %w", err)
+		}
+		out = append(out, time.UnixMilli(at))
+	}
+	return out, rows.Err()
 }
 
 // ReleaseBatch returns deferred claims in one write without charging attempts.

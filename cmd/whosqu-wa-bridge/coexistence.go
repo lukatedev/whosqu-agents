@@ -167,13 +167,20 @@ func (c *acct) recoverLocked(now time.Time) {
 	c.push("state", StateEvent{Account: c.account, State: "connected", Reason: "recovered"})
 }
 
-func (c *acct) push(name string, params any) {
-	if box := c.sink.Load(); box != nil {
-		if events, ok := box.s.(interface{ event(string, any) error }); ok {
-			// These events are best effort and have no application acknowledgment.
-			if err := events.event(name, params); err != nil {
-				slog.Debug("bridge: could not push event to core", "account", c.account)
-			}
-		}
+// push sends an event that has no application acknowledgment and reports
+// whether it was written to the core.
+func (c *acct) push(name string, params any) bool {
+	box := c.sink.Load()
+	if box == nil {
+		return false
 	}
+	events, ok := box.s.(interface{ event(string, any) error })
+	if !ok {
+		return false
+	}
+	if err := events.event(name, params); err != nil {
+		slog.Debug("bridge: could not push event to core", "account", c.account)
+		return false
+	}
+	return true
 }

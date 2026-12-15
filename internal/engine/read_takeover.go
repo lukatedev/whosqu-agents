@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/bus"
@@ -92,8 +93,8 @@ func (rt *runtime) markRead(ctx context.Context, msg core.InboundMessage, conv c
 // or answered from the phone. It reports true when that person has already seen
 // them, and errDeferred while they still have time to. After readWait the chat
 // returns to the agent.
-func (rt *runtime) heldByReader(ctx context.Context, msg core.InboundMessage, conv core.ConversationID, itemIDs []string, newest time.Time) (bool, error) {
-	if msg.GroupID != "" || !rt.readTakeover(msg.Channel) {
+func (rt *runtime) heldByReader(ctx context.Context, msg core.InboundMessage, conv core.ConversationID, itemIDs []string, received []time.Time) (bool, error) {
+	if len(received) == 0 || msg.GroupID != "" || !rt.readTakeover(msg.Channel) {
 		return false, nil
 	}
 	active, err := rt.handoff.Active(ctx, conv)
@@ -112,10 +113,13 @@ func (rt *runtime) heldByReader(ctx context.Context, msg core.InboundMessage, co
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if through >= newest.UnixMilli() {
+	// The wait runs from the oldest unread message, so a customer who keeps
+	// writing does not push it back.
+	unread := slices.IndexFunc(received, func(at time.Time) bool { return at.UnixMilli() > through })
+	if unread < 0 {
 		return true, nil
 	}
-	if until := newest.Add(readWait); rt.now().Before(until) {
+	if until := received[unread].Add(readWait); rt.now().Before(until) {
 		for _, id := range itemIDs {
 			if err := rt.inbox.Defer(ctx, id, until); err != nil {
 				return false, err

@@ -655,3 +655,44 @@ func TestEcho_BridgeDegradedReasonAllowlisted(t *testing.T) {
 		}
 	}
 }
+
+// slowRec holds the first read until release is closed.
+type slowRec struct {
+	sideRec
+	release chan struct{}
+	order   chan string
+}
+
+func (s *slowRec) Read(_ context.Context, _, _ string, ids []string) error {
+	if ids[0] == "first" {
+		<-s.release
+		return nil
+	}
+	s.order <- "read"
+	return nil
+}
+
+func TestRead_QueuedReadIsHandledBeforeALaterMessage(t *testing.T) {
+	for range 10 { // an unordered select would pass a single round half of the time
+		b := newBridge(t, 0o600)
+		e := newEnv(t, b.path)
+		rec := &slowRec{release: make(chan struct{}), order: make(chan string, 2)}
+		e.deps.Observer = rec
+		c, _ := New(t.Context(), e.cfg, e.deps)
+		stop := runChannel(t, c, func(context.Context, core.InboundMessage) error {
+			rec.order <- "message"
+			return nil
+		})
+		waitFor(t, b.attached)
+		waitSession(t, c)
+		b.push("read", readEvent{Account: "main", MessageIDs: []string{"first"}})
+		b.push("read", readEvent{Account: "main", MessageIDs: []string{"second"}})
+		b.push("inbound", inboundEvent{Account: "main", Seq: 1, Message: core.InboundMessage{PlatformID: "m", ChatID: "573001112233@s.whatsapp.net", Text: "x"}})
+		time.Sleep(50 * time.Millisecond) // both are queued behind the first read
+		close(rec.release)
+		if a, b := <-rec.order, <-rec.order; a != "read" || b != "message" {
+			t.Fatalf("order = %s, %s", a, b)
+		}
+		stop()
+	}
+}

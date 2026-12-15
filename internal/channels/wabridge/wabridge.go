@@ -261,6 +261,16 @@ func (c *Channel) receive(ctx context.Context, s *session, handle ext.Handler, i
 				return fmt.Errorf("wabridge: keepalive: %w", err)
 			}
 		case e := <-inbound:
+			// The bridge waits for the ack of each message, so a queued echo or
+			// read came before this one.
+			for queued := true; queued; {
+				select {
+				case side := <-c.side:
+					c.handleSide(ctx, side)
+				default:
+					queued = false
+				}
+			}
 			c.deliver(ctx, s, handle, e)
 		case e := <-c.side:
 			c.handleSide(ctx, e)

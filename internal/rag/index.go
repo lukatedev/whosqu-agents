@@ -662,9 +662,10 @@ func deleteDocument(ctx context.Context, tx *sql.Tx, id core.Identity, documentI
 }
 
 // Backfill embeds the chunks that have no vector of the current model and
-// returns how many were pending. Like the memory backfill it is an operator
+// returns how many it embedded, at most limit (all of them when limit is
+// negative). Like the memory backfill it is an operator
 // action over every collection of the agent: it returns no content.
-func (s *DB) Backfill(ctx context.Context, id core.Identity) (int, error) {
+func (s *DB) Backfill(ctx context.Context, id core.Identity, limit int) (int, error) {
 	if err := s.operator(id); err != nil {
 		return 0, err
 	}
@@ -675,7 +676,7 @@ func (s *DB) Backfill(ctx context.Context, id core.Identity) (int, error) {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 	rows, err := s.cfg.DB.QueryContext(ctx, `SELECT id, text FROM kb_chunks c WHERE NOT EXISTS (
-		SELECT 1 FROM vectors v WHERE v.kind = 'chunk' AND v.ref_id = c.id AND v.model = ? AND v.dim = ?) ORDER BY seq`, e.Model(), e.Dim())
+		SELECT 1 FROM vectors v WHERE v.kind = 'chunk' AND v.ref_id = c.id AND v.model = ? AND v.dim = ?) ORDER BY seq LIMIT ?`, e.Model(), e.Dim(), limit)
 	if err != nil {
 		return 0, fmt.Errorf("rag: backfill: %w", err)
 	}

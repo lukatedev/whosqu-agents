@@ -66,3 +66,19 @@ func TestReadReceipt_OnlyOwnDirectReadsReachTheCore(t *testing.T) {
 		}
 	}
 }
+
+func TestReadReceipt_NotAcknowledgedWhileTheCoreIsAway(t *testing.T) {
+	f, _ := attachedFake(t)
+	self, _ := f.Self()
+	read := &events.Receipt{MessageSource: types.MessageSource{Chat: jid("200", types.DefaultUserServer), Sender: self, IsFromMe: true},
+		MessageIDs: []string{"m"}, Type: types.ReceiptTypeRead}
+	if !f.emit(read) {
+		t.Fatal("a delivered read was not acknowledged")
+	}
+	g := newFake()
+	a, _ := buildAcct(t, g) // its sink takes no events, like a detached core
+	defer startAcct(t, a, g)()
+	if g.emit(read) {
+		t.Fatal("a lost read was acknowledged")
+	}
+}

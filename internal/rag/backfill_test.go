@@ -56,13 +56,13 @@ func TestRAGBackfill_EmbedsDocumentsAddedBeforeTheModel(t *testing.T) {
 		return id
 	}
 	owner := id("owner", core.TrustOwner)
-	if n, err := open(nil).Backfill(t.Context(), owner); n != 0 || err != nil {
+	if n, err := open(nil).Backfill(t.Context(), owner, -1); n != 0 || err != nil {
 		t.Fatalf("no embedder: %d, %v", n, err)
 	}
 	for _, stmt := range []string{
 		`INSERT INTO kb_documents (id, collection_id, title, path, mime, sha256, status, provenance, created_at, updated_at)
 			SELECT 'd1', id, 'Manual', 'm.md', 'text/markdown', 'x', 'ready', 'owner', 1, 1 FROM kb_collections WHERE name = 'manual'`,
-		`INSERT INTO kb_chunks (id, document_id, ordinal, text) VALUES ('c1', 'd1', 0, 'El despacho sale los martes')`,
+		`INSERT INTO kb_chunks (id, document_id, ordinal, text) VALUES ('c1', 'd1', 0, 'El despacho sale los martes'), ('c2', 'd1', 1, 'Sin cambios')`,
 	} {
 		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
 			t.Fatal(err)
@@ -72,19 +72,22 @@ func TestRAGBackfill_EmbedsDocumentsAddedBeforeTheModel(t *testing.T) {
 	if hits, err := r.Search(t.Context(), owner, "domicilio", 5); err != nil || len(hits) != 0 {
 		t.Fatalf("found without a vector: %+v, %v", hits, err)
 	}
-	if _, err := r.Backfill(t.Context(), id("public", core.TrustCustomer)); !errors.Is(err, ErrForbidden) {
+	if _, err := r.Backfill(t.Context(), id("public", core.TrustCustomer), -1); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("a customer ran the backfill: %v", err)
 	}
-	if _, err := open(&fixedEmbedder{err: errors.New("down")}).Backfill(t.Context(), owner); err == nil {
+	if _, err := open(&fixedEmbedder{err: errors.New("down")}).Backfill(t.Context(), owner, -1); err == nil {
 		t.Fatal("embedding failure hidden")
 	}
-	if n, err := r.Backfill(t.Context(), owner); n != 1 || err != nil {
-		t.Fatalf("backfill = %d, %v", n, err)
+	if n, err := r.Backfill(t.Context(), owner, 1); n != 1 || err != nil {
+		t.Fatalf("limited backfill = %d, %v", n, err)
 	}
 	if hits, err := r.Search(t.Context(), owner, "domicilio", 5); err != nil || len(hits) != 1 || hits[0].ChunkID != "c1" {
 		t.Fatalf("search after backfill = %+v, %v", hits, err)
 	}
-	if n, err := r.Backfill(t.Context(), owner); n != 0 || err != nil {
-		t.Fatalf("second backfill = %d, %v", n, err)
+	if n, err := r.Backfill(t.Context(), owner, -1); n != 1 || err != nil {
+		t.Fatalf("backfill of the rest = %d, %v", n, err)
+	}
+	if n, err := r.Backfill(t.Context(), owner, -1); n != 0 || err != nil {
+		t.Fatalf("last backfill = %d, %v", n, err)
 	}
 }

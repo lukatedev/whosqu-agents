@@ -307,7 +307,8 @@ func (c *acct) run(ctx context.Context) (time.Duration, error) {
 			return true
 		case *events.Receipt:
 			if readByAccount(e) {
-				c.push("read", ReadEvent{Account: c.account, MessageIDs: e.MessageIDs})
+				// Without an ack WhatsApp sends the receipt again once the core is back.
+				return c.push("read", ReadEvent{Account: c.account, MessageIDs: e.MessageIDs})
 			}
 		case *events.Message:
 			if c.dropHostedLID(e.Info.MessageSource) {

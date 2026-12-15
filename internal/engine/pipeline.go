@@ -484,16 +484,18 @@ func (rt *runtime) handleWithIDs(ctx context.Context, it bus.Item, itemIDs []str
 		return true, err
 	}
 	tainted := verdict.Taint || id.Trust == core.TrustUntrusted
-	newest, err := rt.inbox.NewestReceived(ctx, itemIDs)
+	received, err := rt.inbox.Received(ctx, itemIDs)
 	if err != nil {
 		return true, err
 	}
-	if held, err := rt.heldByReader(ctx, msg, convID, itemIDs, newest); err != nil {
+	if held, err := rt.heldByReader(ctx, msg, convID, itemIDs, received); err != nil {
 		return true, err
 	} else if held {
 		return false, rt.recordForPerson(ctx, id, it, convID, tainted)
 	}
-	ctx = withReceived(ctx, newest)
+	if n := len(received); n > 0 {
+		ctx = withReceived(ctx, received[n-1])
+	}
 	if reason := rt.inboundPriority(ctx, id, m.Principal, msg.Text); reason != "" {
 		ctx = withPriority(ctx, reason)
 		rt.publishCustomerPriority(id, msg.Channel, msg.Account, convID, reason)
@@ -721,9 +723,19 @@ func (rt *runtime) resumeWaiting(ctx context.Context) error {
 			fail("invalid conversation identity")
 			continue
 		}
+		var receivedAt int64
+		err = rt.db.QueryRowContext(ctx, "SELECT i.received_at FROM turns t JOIN inbox i ON i.id = t.inbox_id WHERE t.id = ?", string(t.ID)).Scan(&receivedAt)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			retry("message lookup failed", err)
+			continue
+		}
+		turnCtx := rt.workCtx
+		if err == nil {
+			turnCtx = withReceived(turnCtx, time.UnixMilli(receivedAt))
+		}
 		msg := core.InboundMessage{Channel: ch, Account: acct, ChatID: chatID, GroupID: groupID}
 		rt.submit(chatKey(msg), "resume:"+string(t.ID), func() {
-			if _, err := rt.runTurn(rt.workCtx, id, pc.Profile, msg, t.ID); err != nil {
+			if _, err := rt.runTurn(turnCtx, id, pc.Profile, msg, t.ID); err != nil {
 				rt.log.Warn("resumed approval turn failed", "turn", t.ID, "error", rt.e.redact(err))
 			}
 		})

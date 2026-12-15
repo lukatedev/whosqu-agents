@@ -10,6 +10,7 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/handoff"
+	"github.com/lukatedev/whosqu-agents/internal/session"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 	"github.com/lukatedev/whosqu-agents/pkg/ext/extfake"
@@ -181,6 +182,78 @@ func TestReadTakeover_ReadBeforeTheAnswerLeavesTheChatToThePerson(t *testing.T) 
 	env.write("gracias")
 	env.work()
 	env.want("resumed", 2, 0)
+}
+
+func TestReadTakeover_WaitRunsFromTheOldestUnreadMessage(t *testing.T) {
+	env := newReaderEnv(t, "")
+	env.read(env.write("hola"))
+	env.work()
+	env.write("primera")
+	env.work()
+	env.want("waiting", 0, 1)
+	// The customer keeps writing; debounce merges what was waiting.
+	env.clock = env.clock.Add(readWait - time.Second)
+	env.write("segunda")
+	env.clock = env.clock.Add(time.Second)
+	if _, err := env.rt.db.ExecContext(t.Context(), "UPDATE inbox SET next_attempt_at = 0"); err != nil {
+		t.Fatal(err)
+	}
+	items, err := env.rt.inbox.Claim(t.Context(), 100, time.Minute)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("claimed %d, %v", len(items), err)
+	}
+	merged, ids := mergeItems(items)
+	env.rt.processItem(t.Context(), merged, ids)
+	env.want("a minute after the first", 1, 0)
+}
+
+func TestReadTakeover_ReadWhileWaitingForAnApprovalDropsTheReply(t *testing.T) {
+	for _, read := range []bool{false, true} {
+		env := newReaderEnv(t, "")
+		ctx := t.Context()
+		waID := env.write("hola")
+		items, err := env.rt.inbox.Claim(ctx, 1, time.Minute)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("claimed %d, %v", len(items), err)
+		}
+		m, err := env.rt.router.Route(ctx, items[0].Message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conv, err := env.rt.sessions.Conversation(ctx, items[0].Message, m.Profile, m.Principal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn, err := env.rt.sessions.Open(ctx, conv, items[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.rt.sessions.SetState(ctx, turn.ID, session.WaitingApproval, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.rt.db.ExecContext(ctx, `INSERT INTO approvals (id, turn_id, call_id, profile_id, principal_id, tool, args_json, args_hash, requested_by, state, expires_at, created_at)
+			VALUES ('a1', ?, 'call', ?, ?, 'tool', '{}', 'x', 'x', 'denied', 1, 1)`, turn.ID, m.Profile, m.Principal); err != nil {
+			t.Fatal(err)
+		}
+		want := 1
+		if read {
+			want = 0
+			env.read(waID)
+		}
+		if err := env.rt.resumeWaiting(ctx); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for count(t, env.rt, "SELECT COUNT(*) FROM turns WHERE state = 'done'") == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("the turn did not resume")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if n := count(t, env.rt, "SELECT COUNT(*) FROM outbox"); n != want {
+			t.Fatalf("read=%v: %d replies, want %d", read, n, want)
+		}
+	}
 }
 
 func TestReadTakeover_ReadDuringTheAnswerDropsIt(t *testing.T) {

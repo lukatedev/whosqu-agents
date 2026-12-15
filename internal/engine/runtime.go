@@ -779,7 +779,7 @@ func (rt *runtime) maintenanceLoop() {
 		if !rt.nextBackfill.IsZero() && !rt.nextBackfill.After(now) {
 			rt.nextBackfill = now.Add(backfillInterval(rt.rtCfg))
 			if !rt.isPaused(ctx) {
-				if _, err := rt.backfillEmbeddings(ctx); err != nil && ctx.Err() == nil {
+				if _, err := rt.backfillEmbeddings(ctx, backfillChunks); err != nil && ctx.Err() == nil {
 					rt.log.Warn("embedding backfill failed", "error", rt.e.redact(err))
 				}
 			}
@@ -788,9 +788,14 @@ func (rt *runtime) maintenanceLoop() {
 	})
 }
 
+// backfillChunks is one model request per scheduled run, so a large knowledge
+// base does not use up the daily allowance of the agent.
+const backfillChunks = 32
+
 // backfillEmbeddings embeds the memories and knowledge chunks that have no
-// vector of the configured model, and returns how many were pending.
-func (rt *runtime) backfillEmbeddings(ctx context.Context) (int, error) {
+// vector of the configured model, at most maxChunks chunks (negative: all), and
+// returns how many texts it embedded.
+func (rt *runtime) backfillEmbeddings(ctx context.Context, maxChunks int) (int, error) {
 	for _, pc := range rt.tCfg.Profiles {
 		if pc.Profile.Kind != core.ProfileOwner && len(rt.tCfg.Profiles) != 1 {
 			continue
@@ -803,7 +808,7 @@ func (rt *runtime) backfillEmbeddings(ctx context.Context) (int, error) {
 		if rt.rag == nil || pc.Profile.Kind != core.ProfileOwner {
 			return n, err
 		}
-		chunks, rerr := rt.rag.Backfill(ctx, id)
+		chunks, rerr := rt.rag.Backfill(ctx, id, maxChunks)
 		return n + chunks, errors.Join(err, rerr)
 	}
 	return 0, nil
@@ -830,7 +835,7 @@ func (e *Engine) BackfillEmbeddings(ctx context.Context, tenant core.TenantID) (
 		}
 		break
 	}
-	return rt.backfillEmbeddings(ctx)
+	return rt.backfillEmbeddings(ctx, -1)
 }
 
 func backfillInterval(cfg RuntimeConfig) time.Duration {
