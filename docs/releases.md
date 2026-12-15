@@ -8,7 +8,7 @@ All active development happens directly on `main`. Because `main` always contain
 
 - We do not publish separate GitHub pre-releases. Every published release is an approved, tested build (`0.0.x` / `0.x.y` during alpha and beta, until `1.0.0` marks the stable release).
 - Every release ships:
-  1. **Precompiled Linux packages** (`amd64`) for **Arch Linux** (`.pkg.tar.zst`), **Debian / Ubuntu** (`.deb`), and **Fedora / RHEL** (`.rpm`), containing `/usr/bin/whosqu` and `/usr/bin/whosqu-wa-bridge`.
+  1. **Precompiled Linux packages** (`amd64` and `arm64`) for **Arch Linux** (`.pkg.tar.zst`), **Debian / Ubuntu** (`.deb`), and **Fedora / RHEL** (`.rpm`), containing `/usr/bin/whosqu` and `/usr/bin/whosqu-wa-bridge`.
   2. **A verified source archive** (`whosqu-agents-<version>-src.tar.gz`) for users who prefer to compile from source instead of installing a precompiled package.
   3. **`SHA256SUMS.txt`** covering every artifact in the release.
 

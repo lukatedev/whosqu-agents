@@ -20,7 +20,7 @@ release:
 	cd cmd/whosqu-wa-bridge && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -p 4 -trimpath -ldflags="-s -w" -o ../../dist/arm64/whosqu-wa-bridge .
 
 # Approved release packages (.pkg.tar.zst, .deb, .rpm), source tarball, and SHA256SUMS.txt.
-VERSION ?= 0.0.2-alpha.1
+VERSION ?= 0.0.2
 NFPM    ?= github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
 packages: release
 	@mkdir -p dist/packages

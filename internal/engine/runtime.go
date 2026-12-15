@@ -36,6 +36,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/mcp"
 	"github.com/lukatedev/whosqu-agents/internal/media"
 	"github.com/lukatedev/whosqu-agents/internal/memory"
+	"github.com/lukatedev/whosqu-agents/internal/memory/hybrid"
 	"github.com/lukatedev/whosqu-agents/internal/outbound"
 	"github.com/lukatedev/whosqu-agents/internal/outbox"
 	"github.com/lukatedev/whosqu-agents/internal/plan"
@@ -1063,6 +1064,7 @@ func (s *runtimeContextSource) Pinned(ctx context.Context, id core.Identity) ([]
 
 func (s *runtimeContextSource) Retrieve(ctx context.Context, id core.Identity, query string) ([]contextmgr.Block, error) {
 	var out []contextmgr.Block
+	ctx = hybrid.ShareQueryVector(ctx)
 	if items, err := s.rt.memory.Search(ctx, id, memory.Query{Text: query, Limit: memory.TurnSearchLimit}); err == nil {
 		for _, it := range items {
 			out = append(out, contextmgr.Block{

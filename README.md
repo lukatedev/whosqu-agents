@@ -195,6 +195,8 @@ Takeaways:
 | `WHOSQU_MAX_OPEN_TENANT_DBS` | 32 per Go CPU, bounded to 16 to 128 and by the file-descriptor limit | Size of the open tenant database cache. In-use handles can exceed it. |
 | `WHOSQU_AGENT_IDLE` | `10m` | Go duration after which an idle tenant runtime is evicted. Queued or in-flight work, scheduled jobs and provider backoff keep it alive. |
 
+`WHOSQU_DEFAULT_EMBEDDINGS=MODEL:DIM` (for example `gemini/gemini-embedding-2:768`) gives every agent without its own `embeddings` block a model for semantic search. Unset, embeddings stay optional per agent.
+
 Tenants are activated lazily on their first inbound message, scheduled job or pending queue item, and evicted after the idle timeout; state stays on disk, so the next message re-activates them. Details in [`docs/perf-notes.md`](docs/perf-notes.md).
 
 ## Provider behaviour

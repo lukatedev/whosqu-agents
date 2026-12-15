@@ -8,7 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/lukatedev/whosqu-agents/internal/brainclient"
 	"github.com/lukatedev/whosqu-agents/internal/memory"
+	"github.com/lukatedev/whosqu-agents/internal/rag"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext/extfake"
 )
@@ -132,5 +134,72 @@ func TestEmbeddings_ConfigIsValidated(t *testing.T) {
 	// A block converted without a size must not stop the agent from loading.
 	if _, err := ParseRuntime([]byte("embeddings: {kind: hosted, model: a/b}")); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestEmbeddings_DefaultAppliesToAgentsWithoutTheirOwn(t *testing.T) {
+	t.Setenv(DefaultEmbeddingsEnv, "gemini/gemini-embedding-2:768")
+	var calls atomic.Int32
+	home, tid := setupEngineFixture(t, embeddingsAgentYAML, `providers:
+  gemini: {kind: gemini, secretref: GEMINI, baseurl: "`+embedServer(t, &calls).URL+`/v1beta"}
+`)
+	secrets := extfake.NewTenantSecretResolver()
+	secrets.SetTenantSecret(tid, "GEMINI", "synthetic-key")
+	e, err := New(t.Context(), Options{Home: home, Offline: true, Secrets: secrets, AllowLoopbackProviders: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, err := e.BackfillEmbeddings(t.Context(), tid); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(t.Context(), tid); err != nil {
+		t.Fatal(err)
+	}
+	rt, release, err := e.acquireRuntime(t.Context(), tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if rt.embedder == nil || rt.embedder.Model() != "gemini/gemini-embedding-2" {
+		t.Fatal("the default was lost on reload")
+	}
+	id, err := core.NewIdentity(tid, rt.tCfg.Profiles["owner"].Profile, "boss", core.TrustOwner, core.OriginDirect, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.rag == nil {
+		profiles := map[core.ProfileID]core.Profile{"owner": rt.tCfg.Profiles["owner"].Profile}
+		// Search never calls the brain, which this engine runs without.
+		rt.rag, err = rag.New(rag.Config{DB: rt.db, Tenant: tid, Dir: t.TempDir(), Profiles: profiles, Brain: &brainclient.UnixClient{}, Embedder: rt.embedder})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := calls.Load()
+	if _, err := (&runtimeContextSource{rt: rt}).Retrieve(t.Context(), id, "domicilio"); err != nil || calls.Load() != before+1 {
+		t.Fatalf("one turn embedded its message %d times, %v", calls.Load()-before, err)
+	}
+}
+
+func TestEmbeddings_DefaultIsOptionalAndValidated(t *testing.T) {
+	own := EmbeddingsSpec{Kind: "local", Model: "embeddinggemma-2", Dim: 768}
+	if got, err := DefaultEmbeddings(); err != nil || got != (EmbeddingsSpec{}) || own.Or(got) != own || (EmbeddingsSpec{}).Or(got) != got {
+		t.Fatalf("unset default = %+v, %v", got, err)
+	}
+	for _, bad := range []string{"gemini/gemini-embedding-2", "gemini/gemini-embedding-2:0", "gemini/gemini-embedding-2:x", ":768"} {
+		t.Setenv(DefaultEmbeddingsEnv, bad)
+		if _, err := DefaultEmbeddings(); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	t.Setenv(DefaultEmbeddingsEnv, "gemini/gemini-embedding-2:768")
+	def, err := DefaultEmbeddings()
+	if err != nil || def != (EmbeddingsSpec{Kind: "hosted", Model: "gemini/gemini-embedding-2", Dim: 768}) {
+		t.Fatalf("default = %+v, %v", def, err)
+	}
+	incomplete := EmbeddingsSpec{Kind: "local", Model: "embeddinggemma-2"}
+	if own.Or(def) != own || incomplete.Or(def) != incomplete || (EmbeddingsSpec{}).Or(def) != def {
+		t.Fatal("the default must only replace a missing block")
 	}
 }

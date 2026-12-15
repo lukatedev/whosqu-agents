@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -510,6 +512,43 @@ func (s EmbeddingsSpec) Validate() error {
 		return fmt.Errorf("runtime.yaml: embeddings.model %q must be provider/model", s.Model)
 	}
 	return nil
+}
+
+// DefaultEmbeddingsEnv names the embedding model, as MODEL:DIM, of every agent
+// whose runtime.yaml does not configure one. Unset keeps embeddings optional.
+const DefaultEmbeddingsEnv = "WHOSQU_DEFAULT_EMBEDDINGS"
+
+// DefaultEmbeddings reads DefaultEmbeddingsEnv. The zero value means no default.
+func DefaultEmbeddings() (EmbeddingsSpec, error) {
+	raw := os.Getenv(DefaultEmbeddingsEnv)
+	if raw == "" {
+		return EmbeddingsSpec{}, nil
+	}
+	i := strings.LastIndexByte(raw, ':')
+	if i < 0 {
+		return EmbeddingsSpec{}, fmt.Errorf("%s must be MODEL:DIM", DefaultEmbeddingsEnv)
+	}
+	dim, err := strconv.Atoi(raw[i+1:])
+	if err != nil {
+		return EmbeddingsSpec{}, fmt.Errorf("%s must be MODEL:DIM", DefaultEmbeddingsEnv)
+	}
+	spec := EmbeddingsSpec{Kind: "local", Model: raw[:i], Dim: dim}
+	if strings.Contains(spec.Model, "/") {
+		spec.Kind = "hosted"
+	}
+	if err := spec.Validate(); err != nil {
+		return EmbeddingsSpec{}, fmt.Errorf("%s: %w", DefaultEmbeddingsEnv, err)
+	}
+	return spec, nil
+}
+
+// Or returns s, or def when s is empty. An incomplete block is kept, so texts
+// never go to a provider the agent did not choose.
+func (s EmbeddingsSpec) Or(def EmbeddingsSpec) EmbeddingsSpec {
+	if s == (EmbeddingsSpec{}) {
+		return def
+	}
+	return s
 }
 
 // MergedPrices merges operator model price overrides over gateway.DefaultPrices.

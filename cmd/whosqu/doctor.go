@@ -112,6 +112,10 @@ func isSensitiveTool(name string) bool {
 // enforces all multi-tenant security invariants required by doctor --security.
 func RunDoctor(ctx context.Context, home config.Home, security bool) DoctorReport {
 	rep := DoctorReport{Security: security}
+	defEmbed, err := engine.DefaultEmbeddings()
+	if err != nil {
+		rep.add("fail", "embeddings", "%v", err)
+	}
 
 	// 1. Home directory existence & 0700 permissions.
 	hInfo, err := os.Lstat(string(home))
@@ -318,6 +322,22 @@ func RunDoctor(ctx context.Context, home config.Home, security bool) DoctorRepor
 				}
 			}
 			mergedPrices := rtCfg.MergedPrices()
+			if defEmbed.Model != "" {
+				embed := rtCfg.Embeddings.Or(defEmbed)
+				provider, _, hosted := strings.Cut(embed.Model, "/")
+				_, hasProvider := rtCfg.Providers[provider]
+				_, hasPrice := mergedPrices[embed.Model]
+				switch {
+				case embed.Validate() != nil:
+					rep.add("fail", "embeddings", "tenant %s: %v", tid, embed.Validate())
+				case hosted && !hasProvider:
+					rep.add("fail", "embeddings", "tenant %s uses %s but provider %q is not in runtime.yaml", tid, embed.Model, provider)
+				case hosted && !hasPrice:
+					rep.add("fail", "embeddings", "tenant %s uses %s, which has no price", tid, embed.Model)
+				default:
+					rep.add("ok", "embeddings", "tenant %s uses %s", tid, embed.Model)
+				}
+			}
 			for _, p := range ag.Profiles {
 				for _, model := range p.Models {
 					if strings.HasPrefix(model, "fake/") {

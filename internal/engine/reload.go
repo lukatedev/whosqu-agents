@@ -212,6 +212,7 @@ func (e *Engine) Reload(ctx context.Context, id core.TenantID) error {
 		return err
 	}
 
+	rtCfg.Embeddings = rtCfg.Embeddings.Or(e.embeddings)
 	newS := newSlot(tCfg, rtCfg)
 
 	// Stop old channels that are NOT preserved, and drain the old runtime.

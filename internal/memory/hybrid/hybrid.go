@@ -251,6 +251,20 @@ func warnFallback(model string, err error) {
 	slog.Warn("memory search: query embedding failed, using keyword-only search", "model", model, "error", err)
 }
 
+type sharedKey struct{}
+
+type sharedQuery struct {
+	done        bool
+	model, text string
+	vector      []float32
+}
+
+// ShareQueryVector makes sequential searches under the returned context embed
+// the same text once, a failure included. Use it for one identity only.
+func ShareQueryVector(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sharedKey{}, &sharedQuery{})
+}
+
 // QueryVector embeds one query. It returns nil, without failing the search, when
 // there is no embedder or it fails or times out; failures are logged (rate
 // limited).
@@ -258,6 +272,17 @@ func QueryVector(ctx context.Context, e Embedder, id core.Identity, text string)
 	if e == nil || strings.TrimSpace(text) == "" {
 		return nil
 	}
+	shared, _ := ctx.Value(sharedKey{}).(*sharedQuery)
+	if shared == nil {
+		return queryVector(ctx, e, id, text)
+	}
+	if !shared.done || shared.model != e.Model() || shared.text != text {
+		*shared = sharedQuery{done: true, model: e.Model(), text: text, vector: queryVector(ctx, e, id, text)}
+	}
+	return shared.vector
+}
+
+func queryVector(ctx context.Context, e Embedder, id core.Identity, text string) []float32 {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	v, err := e.Embed(ctx, id, true, []string{text})

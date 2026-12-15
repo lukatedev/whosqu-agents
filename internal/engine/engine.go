@@ -192,6 +192,7 @@ type Engine struct {
 	recovery    sync.WaitGroup
 	subjects    *assemble.SubjectRegistry
 	handleKey   []byte
+	embeddings  EmbeddingsSpec // for agents that configure none
 	events      bus.Events
 	// budgetWarned deduplicates budget.warning per tenant, day and threshold.
 	budgetWarned budgetWarnings
@@ -225,6 +226,10 @@ func New(ctx context.Context, o Options) (*Engine, error) {
 		return nil, errors.New("engine: home is required")
 	}
 	o.defaults()
+	embeddings, err := DefaultEmbeddings()
+	if err != nil {
+		return nil, fmt.Errorf("engine: %w", err)
+	}
 	unlock, err := Lock(o.Home)
 	if err != nil {
 		return nil, err
@@ -258,19 +263,20 @@ func New(ctx context.Context, o Options) (*Engine, error) {
 	}
 
 	e := &Engine{
-		opts:      o,
-		unlock:    unlock,
-		store:     st,
-		ownStore:  ownStore,
-		loader:    loader,
-		fair:      limits.NewFair(o.LLMSlots, max(128, 32*min(o.LLMSlots, 128)), 32),
-		opening:   make(chan struct{}, min(8, goruntime.GOMAXPROCS(0))),
-		handleKey: hk,
-		agents:    map[core.TenantID]*slot{},
-		chans:     map[channelKey]*liveChannel{},
-		failed:    map[channelKey]string{},
-		chanErr:   map[channelKey]string{},
-		ready:     make(chan struct{}),
+		opts:       o,
+		unlock:     unlock,
+		store:      st,
+		ownStore:   ownStore,
+		loader:     loader,
+		fair:       limits.NewFair(o.LLMSlots, max(128, 32*min(o.LLMSlots, 128)), 32),
+		opening:    make(chan struct{}, min(8, goruntime.GOMAXPROCS(0))),
+		handleKey:  hk,
+		embeddings: embeddings,
+		agents:     map[core.TenantID]*slot{},
+		chans:      map[channelKey]*liveChannel{},
+		failed:     map[channelKey]string{},
+		chanErr:    map[channelKey]string{},
+		ready:      make(chan struct{}),
 	}
 	e.base, e.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	e.subjects = assemble.NewSubjectRegistry(o.Home, st.Engine(), e.tenantOutboundDirs, o.SubjectHandlers...)
@@ -316,6 +322,7 @@ func (e *Engine) loadInitial(ctx context.Context) error {
 			continue
 		}
 		registrations = append(registrations, tCfg.Tenant)
+		rtCfg.Embeddings = rtCfg.Embeddings.Or(e.embeddings)
 		e.agents[tid] = newSlot(tCfg, rtCfg)
 	}
 	if err := e.store.SyncTenants(ctx, registrations); err != nil {

@@ -60,3 +60,27 @@ func TestSaveEmbeddings_SetsOnlyItsBlock(t *testing.T) {
 		t.Fatalf("restored:\n%s", b)
 	}
 }
+
+func TestDoctor_DefaultEmbeddingsNeedTheirProvider(t *testing.T) {
+	home := setupHardenedHome(t, "name: Shop\ntimezone: UTC\nplan: starter\nprofiles:\n  customer: {kind: public}\n")
+	if RunDoctor(t.Context(), home, true).HasFailures() {
+		t.Fatal("embeddings must stay optional without a default")
+	}
+	t.Setenv(engine.DefaultEmbeddingsEnv, "gemini/gemini-embedding-2:768")
+	if !RunDoctor(t.Context(), home, false).HasFailures() {
+		t.Fatal("a missing embedding provider was accepted")
+	}
+	dir, _ := home.TenantDir("shop")
+	if err := os.WriteFile(filepath.Join(dir, "runtime.yaml"), []byte("providers:\n  gemini: {kind: gemini, secretref: OPERATOR_GEMINI}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rep := RunDoctor(t.Context(), home, true); rep.HasFailures() {
+		t.Fatalf("doctor = %+v", rep.Findings)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runtime.yaml"), []byte("embeddings: {kind: local, model: embeddinggemma-2}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !RunDoctor(t.Context(), home, false).HasFailures() {
+		t.Fatal("an incomplete embeddings block was accepted")
+	}
+}
