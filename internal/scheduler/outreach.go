@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
+	"github.com/lukatedev/whosqu-agents/internal/channels/wabridge"
+	"github.com/lukatedev/whosqu-agents/internal/channels/webrelay"
 	"github.com/lukatedev/whosqu-agents/internal/router"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
@@ -27,8 +29,9 @@ type OutreachTarget struct {
 // Outreach decides whether a business-initiated message (review request,
 // campaign) may go to a conversation and in which form, with the rules the
 // follow-ups use: trusted channel, never a group, never during a handoff, never
-// to an unknown or opted-out contact; free text only inside the 24h service
-// window, otherwise an approved template, and only when the contact opted in.
+// to an unknown or opted-out contact. On the Cloud API free text goes only inside
+// the 24h service window, otherwise an approved template, and only when the
+// contact opted in; the linked-device bridge and the web relay have no window.
 type Outreach struct {
 	DB     *sql.DB
 	Router *router.DB
@@ -99,11 +102,15 @@ func (o Outreach) Compose(ctx context.Context, t OutreachTarget, now time.Time, 
 	if o.ConsentVersion != "" && !consent.MayContact(o.ConsentVersion) {
 		return core.OutboundMessage{}, "no_consent", nil
 	}
+	msg := core.OutboundMessage{IdempotencyKey: key, Channel: t.Channel, Account: t.Account, ChatID: t.ChatID}
+	if t.Channel == wabridge.Kind || t.Channel == webrelay.Kind {
+		msg.Text = text
+		return msg, "", nil
+	}
 	lastInbound, err := lastCustomerInbound(ctx, o.DB, followUpCandidate{id: t.ConversationID, channel: t.Channel, account: t.Account, chatID: t.ChatID, resetSeq: t.ResetSeq})
 	if err != nil {
 		return core.OutboundMessage{}, "", err
 	}
-	msg := core.OutboundMessage{IdempotencyKey: key, Channel: t.Channel, Account: t.Account, ChatID: t.ChatID}
 	if !lastInbound.IsZero() && now.Sub(lastInbound) >= 0 && now.Sub(lastInbound) < followUpServiceWindow {
 		msg.Text = text
 		return msg, "", nil

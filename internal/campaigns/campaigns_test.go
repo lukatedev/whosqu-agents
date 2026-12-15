@@ -208,3 +208,26 @@ func TestCampaigns_CreateIsIdempotentAndStatusHasCountsOnly(t *testing.T) {
 		t.Fatal("unknown campaign has a status")
 	}
 }
+
+func TestCampaigns_TransientFailureRetriesUntilTheCapThenSkips(t *testing.T) {
+	db := open(t)
+	st := campaigns.New(db)
+	if _, err := st.Create(t.Context(), campaigns.Campaign{ID: "cmp_x", Segment: campaigns.Segment{Tag: "t"}, Text: "Hola"},
+		[]campaigns.Recipient{{Contact: "a"}, {Contact: "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		gaveUp, err := st.Fail(t.Context(), "cmp_x", "a", 3)
+		if err != nil || gaveUp != (i == 3) {
+			t.Fatalf("failure %d: gave up %v %v", i, gaveUp, err)
+		}
+	}
+	s, err := st.StatusOf(t.Context(), "cmp_x")
+	if err != nil || s.Skipped != 1 || s.Reasons["send_failed"] != 1 || s.Pending != 1 {
+		t.Fatalf("status %+v %v", s, err)
+	}
+	// A row that already moved is never counted again.
+	if gaveUp, err := st.Fail(t.Context(), "cmp_x", "a", 3); err != nil || gaveUp {
+		t.Fatalf("fail on a skipped row: %v %v", gaveUp, err)
+	}
+}

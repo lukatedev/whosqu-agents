@@ -54,3 +54,22 @@ func TestAdvisors_ConfigIsOffByDefaultAndStaffOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestAdvisors_NoticeTemplateIsValidatedAsACloudAPITemplate(t *testing.T) {
+	ok := advisorsBase + "advisors:\n  notice_template: aviso_asesor\n  notice_language: es\n  list:\n    - platform: whatsapp\n      id: \"573000000001\"\n"
+	cfg, err := ParseRuntime([]byte(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tpl := cfg.Advisors.noticeTemplate("conv-1"); tpl == nil || tpl.Name != "aviso_asesor" || tpl.Language != "es" || len(tpl.Parameters) != 1 || tpl.Parameters[0] != "conv-1" {
+		t.Fatalf("notice template = %+v", tpl)
+	}
+	for name, yaml := range map[string]string{
+		"bad name":                strings.Replace(ok, "aviso_asesor", "Aviso Asesor", 1),
+		"language without a name": strings.Replace(ok, "  notice_template: aviso_asesor\n", "", 1),
+	} {
+		if _, err := ParseRuntime([]byte(yaml)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}

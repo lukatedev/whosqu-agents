@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/lukatedev/whosqu-agents/internal/advisors"
 	"github.com/lukatedev/whosqu-agents/internal/bus"
@@ -40,7 +41,7 @@ func (rt *runtime) advisorRouter(ctx context.Context) (*advisors.Router, error) 
 // assignAdvisor gives a handoff that just started to an advisor, when advisors
 // are configured. It never fails the handoff: a failure is logged and the
 // handoff stays unassigned for a person to pick up. The assigned advisor is told
-// by push (the handoff.assigned event) and in their direct chat, with ids only.
+// by push (the handoff.assigned event) and by chat (see notifyAdvisor), with ids only.
 func (rt *runtime) assignAdvisor(ctx context.Context, id core.Identity, channel, account string, conv core.ConversationID) {
 	if !rt.rtCfg.Advisors.Enabled() {
 		return
@@ -67,19 +68,25 @@ func (rt *runtime) assignAdvisor(ctx context.Context, id core.Identity, channel,
 	rt.notifyAdvisor(ctx, adv.Principal, conv)
 }
 
-// notifyAdvisor writes to the direct chat of the advisor, if they have one. The
-// text carries the conversation id and the priority only. Cloud API chats are
-// skipped (they need the 24 hour window or a template); push still reaches them.
+// notifyAdvisor writes to the direct chat of the advisor or, when they never
+// wrote in one, to their known phone on the agent's WhatsApp channel (the
+// linked-device bridge first). The text carries the conversation id and the
+// priority only. The Cloud API needs the 24 hour window, so there only the
+// configured notice template goes; without one, push alone reaches the advisor.
 func (rt *runtime) notifyAdvisor(ctx context.Context, advisor core.PrincipalID, conv core.ConversationID) {
 	var channel, account, chat string
 	err := rt.db.QueryRowContext(ctx, `SELECT channel, account, chat_id FROM conversations
 		WHERE principal_id = ? AND group_id = '' AND chat_id NOT LIKE '%@g.us' AND id != ?
 		ORDER BY last_activity_at DESC, id LIMIT 1`, string(advisor), string(conv)).Scan(&channel, &account, &chat)
-	if errors.Is(err, sql.ErrNoRows) || channel == cloudapi.Kind {
-		return
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+		channel, account, chat = rt.advisorChat(ctx, advisor)
 	}
 	if err != nil {
 		rt.log.Warn("advisor chat lookup failed", "conversation", conv, "error", rt.e.redact(err))
+		return
+	}
+	if chat == "" {
 		return
 	}
 	var priority string
@@ -88,14 +95,51 @@ func (rt *runtime) notifyAdvisor(ctx context.Context, advisor core.PrincipalID, 
 	if priority == "high" {
 		text = "[PRIORIDAD ALTA] " + text
 	}
-	if err := rt.send(ctx, rt.systemIdentity(), core.OutboundMessage{
+	sys := rt.systemIdentity()
+	msg := core.OutboundMessage{
 		TenantID:       rt.tenant,
 		IdempotencyKey: "advisor:" + string(conv) + ":" + string(advisor),
 		Channel:        channel,
 		Account:        account,
 		ChatID:         chat,
 		Text:           text,
-	}); err != nil {
+	}
+	if routed, err := rt.routeAgentOutbound(ctx, sys, msg); err == nil && routed.Channel == cloudapi.Kind {
+		tpl := rt.rtCfg.Advisors.noticeTemplate(conv)
+		if tpl == nil {
+			if _, warned := advisorTemplateWarned.LoadOrStore(rt.tenant, true); !warned {
+				rt.log.Warn("advisors on the Cloud API are told by push only: set advisors.notice_template")
+			}
+			return
+		}
+		msg.Text, msg.Template = "", tpl
+	}
+	if err := rt.send(ctx, sys, msg); err != nil {
 		rt.log.Warn("advisor notification enqueue failed", "conversation", conv, "error", rt.e.redact(err))
 	}
+}
+
+// advisorTemplateWarned records, per tenant, that the missing notice template was logged.
+var advisorTemplateWarned sync.Map
+
+// advisorChat addresses an advisor without a direct chat: the phone known for
+// their contact on the first enabled WhatsApp channel, the bridge before the
+// Cloud API. Empty when no phone or channel is known.
+func (rt *runtime) advisorChat(ctx context.Context, advisor core.PrincipalID) (channel, account, chat string) {
+	phone := phoneAlias(ctx, rt.db, advisor)
+	if phone == "" {
+		return "", "", ""
+	}
+	for _, kind := range []string{channelKindWABridge, channelKindCloudAPI} {
+		for _, ch := range rt.rtCfg.Channels {
+			if ch.Type != kind || ch.Disabled {
+				continue
+			}
+			if kind == channelKindWABridge {
+				return kind, ch.Account, phone + "@s.whatsapp.net"
+			}
+			return kind, ch.Account, phone
+		}
+	}
+	return "", "", ""
 }

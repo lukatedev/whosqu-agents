@@ -13,6 +13,8 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
+	"github.com/lukatedev/whosqu-agents/internal/channels/wabridge"
+	"github.com/lukatedev/whosqu-agents/internal/channels/webrelay"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/outbox"
 	"github.com/lukatedev/whosqu-agents/internal/plan"
@@ -30,8 +32,8 @@ const (
 // allowed to receive automated follow-ups when FollowUpConfig.TrustedChannels is nil.
 var DefaultTrustedFollowUpChannels = map[string]bool{
 	cloudapi.Kind: true,
-	"wabridge":    true,
-	"webrelay":    true,
+	wabridge.Kind: true,
+	webrelay.Kind: true,
 }
 
 // FollowUpConfig configures the KindFollowUp scheduler handler for one tenant.
@@ -290,7 +292,7 @@ func processFollowUpCandidate(
 		ChatID:         c.chatID,
 	}
 	auditReason := "sent: in_window"
-	if inWindow {
+	if inWindow || c.channel == wabridge.Kind || c.channel == webrelay.Kind {
 		msg.Text = cfg.Policy.EffectiveText()
 	} else {
 		if c.channel != cloudapi.Kind {

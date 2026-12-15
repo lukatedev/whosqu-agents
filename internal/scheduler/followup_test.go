@@ -13,6 +13,8 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/assemble"
 	"github.com/lukatedev/whosqu-agents/internal/audit"
 	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
+	"github.com/lukatedev/whosqu-agents/internal/channels/wabridge"
+	"github.com/lukatedev/whosqu-agents/internal/channels/webrelay"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/outbox"
 	"github.com/lukatedev/whosqu-agents/internal/plan"
@@ -263,7 +265,7 @@ func TestFollowUp_SendsOnceInsideWindow(t *testing.T) {
 func TestFollowUp_RespectsMax(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c1", false)
-	f.seedConversation(t, "conv-max", "wabridge", "main", "573001112244", "", "public", "c1")
+	f.seedConversation(t, "conv-max", wabridge.Kind, "main", "573001112244", "", "public", "c1")
 	f.seedMessage(t, "m1", "conv-max", "c1", "user", "Info por favor", f.clock.Add(-6*time.Hour))
 	f.seedMessage(t, "m2", "conv-max", "", "assistant", "Claro, aquí tienes", f.clock.Add(-5*time.Hour))
 
@@ -406,7 +408,7 @@ func TestFollowUp_SkipsHandoff(t *testing.T) {
 func TestFollowUp_SkipsGroups(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c-grp", false)
-	f.seedConversation(t, "conv-grp", "wabridge", "main", "120363000000@g.us", "120363000000@g.us", "public", "c-grp")
+	f.seedConversation(t, "conv-grp", wabridge.Kind, "main", "120363000000@g.us", "120363000000@g.us", "public", "c-grp")
 	f.seedMessage(t, "m1", "conv-grp", "c-grp", "user", "Hola grupo", f.clock.Add(-21*time.Hour))
 	f.seedMessage(t, "m2", "conv-grp", "", "assistant", "Hola!", f.clock.Add(-20*time.Hour-10*time.Minute))
 
@@ -595,6 +597,39 @@ func TestFollowUp_OutsideWindowUsesTemplateOrSkips(t *testing.T) {
 	})
 }
 
+// The 24h service window is a Cloud API rule: linked-device and web relay
+// follow-ups go out as plain text whenever they are due.
+func TestFollowUp_LinkedDeviceAndWebRelaySendOutsideTheWindowWithoutTemplate(t *testing.T) {
+	for _, ch := range []string{wabridge.Kind, webrelay.Kind} {
+		t.Run(ch, func(t *testing.T) {
+			f := newFollowUpFixture(t)
+			f.seedContact(t, "c-out", false)
+			f.seedConversation(t, "conv-out", ch, "main", "573001112266", "", "public", "c-out")
+			f.seedMessage(t, "m1", "conv-out", "c-out", "user", "Hola", f.clock.Add(-50*time.Hour))
+			f.seedMessage(t, "m2", "conv-out", "", "assistant", "Aquí tienes", f.clock.Add(-49*time.Hour))
+			h, err := scheduler.FollowUpHandler(scheduler.FollowUpConfig{
+				DB:     f.db,
+				Tenant: f.tenant,
+				Policy: config.FollowUp{Enabled: true, After: 20 * time.Hour, MaxPerConversation: 1},
+				Router: f.router,
+				Outbox: f.outbox,
+				Audit:  f.audit,
+				Now:    func() time.Time { return f.clock },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h(context.Background(), core.Identity{Tenant: f.tenant, Profile: "public", Principal: "system", Origin: core.OriginJob}, scheduler.Job{Kind: scheduler.KindFollowUp}); err != nil {
+				t.Fatal(err)
+			}
+			msgs := f.outboxMessages(t)
+			if len(msgs) != 1 || msgs[0].Text == "" || msgs[0].Template != nil {
+				t.Fatalf("want one plain-text follow-up, got %+v", msgs)
+			}
+		})
+	}
+}
+
 func TestFollowUp_DisabledByDefault(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c-dis", false)
@@ -747,8 +782,8 @@ var followUpIdentity = func(f *followUpFixture) core.Identity {
 
 func TestFollowUp_OneFailingCandidateDoesNotAbortBatch(t *testing.T) {
 	f := newFollowUpFixture(t)
-	f.seedInWindowConv(t, 1, "wabridge")
-	f.seedInWindowConv(t, 2, "wabridge")
+	f.seedInWindowConv(t, 1, wabridge.Kind)
+	f.seedInWindowConv(t, 2, wabridge.Kind)
 	cfg := baseFollowUpCfg(f)
 	calls := 0
 	cfg.Send = func(ctx context.Context, _ core.Identity, msg core.OutboundMessage) error {
@@ -772,7 +807,7 @@ func TestFollowUp_OneFailingCandidateDoesNotAbortBatch(t *testing.T) {
 
 func TestFollowUp_RetryAfterSaveFailureChargesAndEnqueuesOnce(t *testing.T) {
 	f := newFollowUpFixture(t)
-	f.seedInWindowConv(t, 1, "wabridge")
+	f.seedInWindowConv(t, 1, wabridge.Kind)
 	enf, err := plan.New(singleTenantStore{db: f.db},
 		staticPlanCatalog{spec: ext.PlanSpec{Name: "tiny", DailyAIRequests: 5}},
 		core.Tenant{ID: f.tenant, Timezone: "UTC", Plan: "tiny"}, plan.Config{Development: true})
@@ -818,7 +853,7 @@ func TestFollowUp_RetryAfterSaveFailureChargesAndEnqueuesOnce(t *testing.T) {
 
 func TestFollowUp_SkipIsAuditedOncePerLastMessage(t *testing.T) {
 	f := newFollowUpFixture(t)
-	f.seedInWindowConv(t, 1, "wabridge")
+	f.seedInWindowConv(t, 1, wabridge.Kind)
 	cfg := baseFollowUpCfg(f)
 	cfg.TrustedChannels = map[string]bool{}
 	h, err := scheduler.FollowUpHandler(cfg)

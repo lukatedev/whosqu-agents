@@ -19,6 +19,7 @@ import (
 	"github.com/lukatedev/whosqu-agents/internal/advisors"
 	"github.com/lukatedev/whosqu-agents/internal/agentjob"
 	"github.com/lukatedev/whosqu-agents/internal/budget"
+	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/gateway"
 	"github.com/lukatedev/whosqu-agents/internal/limits"
@@ -188,6 +189,23 @@ type AdvisorSpec struct {
 type AdvisorsSpec struct {
 	Strategy string        `yaml:"strategy,omitempty" json:"strategy,omitempty"` // round_robin | least_open (default) | by_tag
 	List     []AdvisorSpec `yaml:"list,omitempty" json:"list,omitempty"`
+	// NoticeTemplate is an approved Cloud API template for the assignment notice
+	// to an advisor reached on the Cloud API; its one body parameter is the
+	// conversation id. Without it such advisors are told by push only.
+	NoticeTemplate string `yaml:"notice_template,omitempty" json:"notice_template,omitempty"`
+	NoticeLanguage string `yaml:"notice_language,omitempty" json:"notice_language,omitempty"`
+}
+
+// noticeTemplate is the Cloud API advisor notice for conv, or nil when none is configured.
+func (a AdvisorsSpec) noticeTemplate(conv core.ConversationID) *core.Template {
+	if a.NoticeTemplate == "" {
+		return nil
+	}
+	lang := a.NoticeLanguage
+	if lang == "" {
+		lang = config.DefaultFollowUpTemplateLanguage
+	}
+	return &core.Template{Name: a.NoticeTemplate, Language: lang, Parameters: []string{string(conv)}}
 }
 
 // Enabled reports whether any advisor is configured.
@@ -210,6 +228,13 @@ func (c *RuntimeConfig) validateAdvisors() error {
 	}
 	if len(a.List) > maxAdvisors {
 		return fmt.Errorf("runtime.yaml: advisors: at most %d advisors", maxAdvisors)
+	}
+	if tpl := a.noticeTemplate("c"); tpl != nil {
+		if err := cloudapi.CheckTemplate(*tpl); err != nil {
+			return fmt.Errorf("runtime.yaml: advisors: notice_template: %w", err)
+		}
+	} else if a.NoticeLanguage != "" {
+		return errors.New("runtime.yaml: advisors: notice_language needs notice_template")
 	}
 	same := func(x ContactSpec, platform, id string) bool {
 		return x.Platform == platform && strings.TrimSpace(x.ID) == id

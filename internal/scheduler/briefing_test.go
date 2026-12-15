@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
+	"github.com/lukatedev/whosqu-agents/internal/channels/wabridge"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/scheduler"
 	"github.com/lukatedev/whosqu-agents/internal/tools/builtin"
@@ -64,8 +65,8 @@ func TestBriefing_SendsOwnerSummaryOncePerDayWithoutCustomerText(t *testing.T) {
 	f.seedContact(t, "owner-1", false)
 	f.makeOwner(t, "owner-1")
 	f.seedContact(t, "cust-1", false)
-	f.seedConversation(t, "conv-owner", "wabridge", "main", "573000000001", "", "owner", "owner-1")
-	f.seedConversation(t, "conv-cust", "wabridge", "main", "573000000002", "", "public", "cust-1")
+	f.seedConversation(t, "conv-owner", wabridge.Kind, "main", "573000000001", "", "owner", "owner-1")
+	f.seedConversation(t, "conv-cust", wabridge.Kind, "main", "573000000002", "", "public", "cust-1")
 	f.seedMessage(t, "m1", "conv-cust", "cust-1", "user", "SECRETO-CLIENTE-TEXTO quiero hablar con alguien", f.clock.Add(-2*time.Hour))
 	if _, err := f.db.Exec("INSERT INTO handoffs (conversation_id, cause, started_at) VALUES ('conv-cust', 'request', ?)", f.clock.Add(-time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
@@ -81,7 +82,7 @@ func TestBriefing_SendsOwnerSummaryOncePerDayWithoutCustomerText(t *testing.T) {
 		t.Fatalf("got %d messages, want exactly one a day", len(msgs))
 	}
 	m := msgs[0]
-	if m.ChatID != "573000000001" || m.Channel != "wabridge" {
+	if m.ChatID != "573000000001" || m.Channel != wabridge.Kind {
 		t.Fatalf("briefing went to %s/%s, want the owner's direct chat", m.Channel, m.ChatID)
 	}
 	if !strings.Contains(m.Text, "conv-cust") || !strings.Contains(m.Text, "conversaciones con un asesor 1") {
@@ -103,11 +104,11 @@ func TestBriefing_SendsOwnerSummaryOncePerDayWithoutCustomerText(t *testing.T) {
 func TestBriefing_NoOwnerChatIsAuditedOnceAndNeverGoesToCustomers(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "cust-1", false)
-	f.seedConversation(t, "conv-cust", "wabridge", "main", "573000000002", "", "public", "cust-1")
+	f.seedConversation(t, "conv-cust", wabridge.Kind, "main", "573000000002", "", "public", "cust-1")
 	// An owner who only wrote in a group has no direct chat either.
 	f.seedContact(t, "owner-1", false)
 	f.makeOwner(t, "owner-1")
-	f.seedConversation(t, "conv-grp", "wabridge", "main", "120363@g.us", "120363@g.us", "owner", "owner-1")
+	f.seedConversation(t, "conv-grp", wabridge.Kind, "main", "120363@g.us", "120363@g.us", "owner", "owner-1")
 	h := f.briefing(t)
 	for range 3 {
 		if err := h(context.Background(), jobID, scheduler.Job{Kind: scheduler.KindBriefing}); err != nil {
@@ -127,7 +128,7 @@ func TestBriefing_DisabledSendsNothing(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "owner-1", false)
 	f.makeOwner(t, "owner-1")
-	f.seedConversation(t, "conv-owner", "wabridge", "main", "573000000001", "", "owner", "owner-1")
+	f.seedConversation(t, "conv-owner", wabridge.Kind, "main", "573000000001", "", "owner", "owner-1")
 	h, err := scheduler.BriefingHandler(scheduler.BriefingConfig{
 		DB: f.db, Tenant: f.tenant, Policy: config.Briefing{},
 		Summarize: func(context.Context, time.Time) (string, error) { return "x", nil },
@@ -169,7 +170,7 @@ func TestBriefing_EnsureNamedRunsAtConfiguredLocalTime(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "owner-1", false)
 	f.makeOwner(t, "owner-1")
-	f.seedConversation(t, "conv-owner", "wabridge", "main", "573000000001", "", "owner", "owner-1")
+	f.seedConversation(t, "conv-owner", wabridge.Kind, "main", "573000000001", "", "owner", "owner-1")
 	sched, err := scheduler.New(scheduler.Config{DB: f.db, Tenant: f.tenant, Timezone: "UTC", Now: func() time.Time { return f.clock }})
 	if err != nil {
 		t.Fatal(err)

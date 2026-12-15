@@ -62,7 +62,13 @@ func salesRuntime(t *testing.T) *salesEnv {
 // salesRuntimeWith is salesRuntime with a custom runtime.yaml.
 func salesRuntimeWith(t *testing.T, runtimeYAML string) *salesEnv {
 	t.Helper()
-	home, tid := setupEngineFixture(t, salesAgentYAML, runtimeYAML)
+	return salesRuntimeFor(t, salesAgentYAML, runtimeYAML)
+}
+
+// salesRuntimeFor is salesRuntime with a custom agent.yaml and runtime.yaml.
+func salesRuntimeFor(t *testing.T, agentYAML, runtimeYAML string) *salesEnv {
+	t.Helper()
+	home, tid := setupEngineFixture(t, agentYAML, runtimeYAML)
 	env := &salesEnv{home: home, tid: tid}
 	var calls atomic.Int32
 	gw := &extfake.Gateway{GenerateFn: func(_ context.Context, req ext.ModelRequest) (ext.ModelResponse, error) {

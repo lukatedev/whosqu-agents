@@ -11,7 +11,9 @@ import (
 
 	"github.com/lukatedev/whosqu-agents/internal/bus"
 	"github.com/lukatedev/whosqu-agents/internal/campaigns"
+	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/reviews"
+	"github.com/lukatedev/whosqu-agents/internal/scheduler"
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 	"github.com/lukatedev/whosqu-agents/pkg/ext"
 	"github.com/lukatedev/whosqu-agents/pkg/ext/extfake"
@@ -46,6 +48,8 @@ type bizEnv struct {
 	e     *Engine
 	rt    *runtime
 	tid   core.TenantID
+	home  config.Home
+	close func()
 	model atomic.Int32
 }
 
@@ -56,24 +60,53 @@ func newBizEnv(t *testing.T, consent bool) *bizEnv {
 		rtYAML = bizRuntimeConsent + rtYAML
 	}
 	home, tid := setupEngineFixture(t, bizAgentYAML, rtYAML)
-	env := &bizEnv{tid: tid}
+	env := &bizEnv{tid: tid, home: home}
+	env.open(t)
+	return env
+}
+
+// open starts an engine over the env's home, as a daemon (re)start does.
+func (b *bizEnv) open(t *testing.T) {
+	t.Helper()
 	gw := &extfake.Gateway{GenerateFn: func(context.Context, ext.ModelRequest) (ext.ModelResponse, error) {
-		env.model.Add(1)
+		b.model.Add(1)
 		return ext.ModelResponse{Model: "fake/test", Message: core.Message{Role: core.RoleAssistant, Parts: []core.Part{{Text: "listo", Trust: core.TrustSystem}}}}, nil
 	}}
-	e, err := New(t.Context(), Options{Home: home, Gateway: gw,
+	e, err := New(t.Context(), Options{Home: b.home, Gateway: gw,
 		ChannelFactories: []ext.ChannelFactory{&spyChannelFactory{kind: "webrelay"}}, Tick: 20 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.Close() })
-	rt, rel, err := e.acquireRuntime(t.Context(), tid)
+	rt, rel, err := e.acquireRuntime(t.Context(), b.tid)
 	if err != nil {
+		e.Close()
 		t.Fatal(err)
 	}
-	t.Cleanup(rel)
-	env.e, env.rt = e, rt
-	return env
+	b.e, b.rt = e, rt
+	b.close = func() { rel(); e.Close() }
+	t.Cleanup(func() { b.close() })
+}
+
+// waitCampaign waits for the background sender to finish a campaign.
+func (b *bizEnv) waitCampaign(t *testing.T, id string) campaigns.Status {
+	t.Helper()
+	b.rt.start() // the pumps of a running engine
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, err := campaigns.New(b.rt.db).StatusOf(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Status == "done" {
+			return st
+		}
+		if time.Now().After(deadline) {
+			var dbg string
+			_ = b.rt.db.QueryRow("SELECT group_concat(kind || ':' || state || ':' || next_run_at || ':' || attempts || ':' || IFNULL(error,''), ' | ') FROM jobs").Scan(&dbg)
+			t.Fatalf("campaign %s not done: %+v jobs=%s now=%d", id, st, dbg, time.Now().UnixMilli())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func (b *bizEnv) exec(t *testing.T, q string, args ...any) {
@@ -176,8 +209,11 @@ func TestCampaigns_ConfirmQueuesOnlyForConsentedContactsAndNeverOptedOut(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Campaign == nil || res.Campaign.ID != "cmp_diciembre" || res.Campaign.Queued != 1 || res.Campaign.Total != 1 || res.Campaign.Status != "done" {
+	if res.Campaign == nil || res.Campaign.ID != "cmp_diciembre" || res.Campaign.Total != 1 {
 		t.Fatalf("result: %+v", res)
+	}
+	if st := b.waitCampaign(t, "cmp_diciembre"); st.Queued != 1 {
+		t.Fatalf("status: %+v", st)
 	}
 	got := b.campaignKeys(t)
 	if len(got) != 1 || got[0] != "campaign:cmp_diciembre:a" {
@@ -199,12 +235,48 @@ func TestCampaigns_RepeatedKeyNeverSendsTwice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	b.waitCampaign(t, "cmp_unico")
 	if got := b.campaignKeys(t); len(got) != 2 {
 		t.Fatalf("queued %v, want exactly one per contact", got)
 	}
 	var n int
 	if err := b.rt.db.QueryRow("SELECT COUNT(*) FROM campaigns").Scan(&n); err != nil || n != 1 {
 		t.Fatalf("%d campaigns %v", n, err)
+	}
+}
+
+// Repeating the key while the campaign is still sending reuses its job: a
+// second job would run retries before their backoff and spend the attempts.
+func TestCampaigns_RepeatedKeyWhileSendingSchedulesOneJob(t *testing.T) {
+	b := newBizEnv(t, true)
+	b.customer(t, "a", true, false, "customer")
+	req := CampaignRequest{Key: "una-vez", Segment: tagSeg, Text: "Hola", Confirm: true}
+	for range 3 {
+		if _, err := b.e.StartCampaign(t.Context(), b.tid, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	if err := b.rt.db.QueryRow("SELECT COUNT(*) FROM jobs WHERE kind = ?", kindCampaignSend).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("%d campaign jobs %v", n, err)
+	}
+}
+
+// A contact reachable only on a channel that is not trusted for outreach is
+// skipped by the background sender and reported by reason, never queued.
+func TestCampaigns_UntrustedChannelIsSkippedWithReasonCountsOnly(t *testing.T) {
+	b := newBizEnv(t, true)
+	b.customer(t, "a", true, false, "customer")
+	b.exec(t, "UPDATE conversations SET channel = 'fake' WHERE id = 'conv-a'")
+	res, err := b.e.StartCampaign(t.Context(), b.tid, CampaignRequest{Key: "no-confiable", Segment: tagSeg, Text: "Hola", Confirm: true})
+	if err != nil || res.Campaign == nil {
+		t.Fatalf("start: %+v %v", res, err)
+	}
+	if st := b.waitCampaign(t, res.Campaign.ID); st.Total != 1 || st.Queued != 0 || st.Skipped != 1 || st.Reasons["untrusted_channel"] != 1 {
+		t.Fatalf("status: %+v", st)
+	}
+	if got := b.campaignKeys(t); len(got) != 0 {
+		t.Fatalf("queued %v", got)
 	}
 }
 
@@ -220,15 +292,101 @@ func TestCampaigns_OptOutAfterSelectionIsSkippedOnResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.exec(t, "UPDATE contacts SET opt_out_at = ? WHERE id = 'late'", time.Now().UnixMilli())
-	res, err := b.e.StartCampaign(t.Context(), b.tid, CampaignRequest{Key: "reanuda", Segment: tagSeg, Text: "Hola", Confirm: true})
-	if err != nil {
+	if _, err := b.e.StartCampaign(t.Context(), b.tid, CampaignRequest{Key: "reanuda", Segment: tagSeg, Text: "Hola", Confirm: true}); err != nil {
 		t.Fatal(err)
 	}
-	if res.Campaign.Queued != 1 || res.Campaign.Skipped != 1 || res.Campaign.Reasons["opted_out"] != 1 {
-		t.Fatalf("status: %+v", res.Campaign)
+	if st := b.waitCampaign(t, id); st.Queued != 1 || st.Skipped != 1 || st.Reasons["opted_out"] != 1 {
+		t.Fatalf("status: %+v", st)
 	}
 	if got := b.campaignKeys(t); len(got) != 1 || strings.HasSuffix(got[0], ":late") {
 		t.Fatalf("queued %v", got)
+	}
+}
+
+// StartCampaign stores the recipients and returns; the scheduler job sends.
+// On the web relay there is no 24h window, so a contact last heard from days
+// ago still gets the text.
+func TestCampaigns_StartReturnsPendingAndTheBackgroundWorkerSends(t *testing.T) {
+	b := newBizEnv(t, true)
+	b.customer(t, "a", true, false, "customer")
+	b.exec(t, "UPDATE messages SET created_at = ?", time.Now().Add(-60*time.Hour).UnixMilli())
+	res, err := b.e.StartCampaign(t.Context(), b.tid, CampaignRequest{Key: "fondo", Segment: tagSeg, Text: "Hola", Confirm: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Campaign.Status != "sending" || res.Campaign.Pending != 1 || res.Campaign.Queued != 0 {
+		t.Fatalf("start result: %+v", res.Campaign)
+	}
+	if st := b.waitCampaign(t, "cmp_fondo"); st.Queued != 1 || st.Pending != 0 {
+		t.Fatalf("status: %+v", st)
+	}
+	if got := b.campaignKeys(t); len(got) != 1 || got[0] != "campaign:cmp_fondo:a" {
+		t.Fatalf("queued %v", got)
+	}
+}
+
+// A transient send failure (here the outbox refuses the insert) leaves the
+// recipient pending and fails the job so the scheduler retries it with
+// backoff; at the cap the recipient is skipped as send_failed.
+func TestCampaigns_TransientSendFailureIsRetriedUpToTheCap(t *testing.T) {
+	b := newBizEnv(t, true)
+	for _, c := range []string{"a", "b", "c"} {
+		b.customer(t, c, true, false, "customer")
+	}
+	for _, c := range []string{"b", "c"} {
+		b.exec(t, "CREATE TRIGGER fail_"+c+" BEFORE INSERT ON outbox WHEN NEW.idempotency_key = 'campaign:cmp_reintento:"+c+"' BEGIN SELECT RAISE(ABORT, 'busy'); END")
+	}
+	st := campaigns.New(b.rt.db)
+	to := []campaigns.Recipient{{Contact: "a"}, {Contact: "b"}, {Contact: "c"}}
+	if _, err := st.Create(t.Context(), campaigns.Campaign{ID: "cmp_reintento", Segment: tagSeg, Text: "Hola"}, to); err != nil {
+		t.Fatal(err)
+	}
+	job := scheduler.Job{Kind: kindCampaignSend, Payload: []byte(`{"campaign":"cmp_reintento"}`)}
+	run := func() error { return b.rt.sendCampaignJob(t.Context(), core.Identity{}, job) }
+	if err := run(); err == nil {
+		t.Fatal("a run with recipients left to retry succeeded; the scheduler would not retry")
+	}
+	b.exec(t, "DROP TRIGGER fail_c") // c recovers on the next try
+	for i := 2; i < campaignSendAttempts; i++ {
+		if err := run(); err == nil {
+			t.Fatalf("run %d succeeded with b still failing", i)
+		}
+	}
+	if err := run(); err != nil {
+		t.Fatalf("last run: %v", err)
+	}
+	s, err := st.StatusOf(t.Context(), "cmp_reintento")
+	if err != nil || s.Status != "done" || s.Queued != 2 || s.Skipped != 1 || s.Reasons["send_failed"] != 1 {
+		t.Fatalf("status %+v %v", s, err)
+	}
+	if got := b.campaignKeys(t); len(got) != 2 || got[0] != "campaign:cmp_reintento:a" || got[1] != "campaign:cmp_reintento:c" {
+		t.Fatalf("queued %v", got)
+	}
+}
+
+// The campaign rows and its job are in the agent database: a campaign left
+// pending at shutdown is sent after the engine starts again.
+func TestCampaigns_PendingCampaignResumesAfterRestart(t *testing.T) {
+	b := newBizEnv(t, true)
+	b.customer(t, "a", true, false, "customer")
+	if _, err := campaigns.New(b.rt.db).Create(t.Context(), campaigns.Campaign{ID: "cmp_reinicio", Segment: tagSeg, Text: "Hola"},
+		[]campaigns.Recipient{{Contact: "a"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Stored as StartCampaign stores it, but not due before the shutdown.
+	if _, err := b.rt.scheduler.Add(t.Context(), b.rt.systemIdentity(), scheduler.Job{Kind: kindCampaignSend,
+		Payload: []byte(`{"campaign":"cmp_reinicio"}`), NextRun: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	b.close()
+	b.open(t)
+	if got := b.campaignKeys(t); len(got) != 0 {
+		t.Fatalf("sent before the job was due: %v", got)
+	}
+	b.exec(t, "UPDATE jobs SET next_run_at = ? WHERE kind = ?", time.Now().UnixMilli(), kindCampaignSend)
+	b.rt.scheduler.Wake()
+	if st := b.waitCampaign(t, "cmp_reinicio"); st.Queued != 1 {
+		t.Fatalf("status after restart: %+v", st)
 	}
 }
 

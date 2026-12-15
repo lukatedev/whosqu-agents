@@ -535,3 +535,33 @@ func TestAgentMigration009_AdvisorsAndSalesReports(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentMigration010_CampaignSendAttempts proves the retry counter of a
+// campaign send row: zero for existing rows and never negative.
+func TestAgentMigration010_CampaignSendAttempts(t *testing.T) {
+	files, err := migrations.AgentFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 10 || files[9].Name != "010_campaign_send_attempts.sql" {
+		t.Fatalf("want migration 010, got %+v", files)
+	}
+	db := openFreshSQLite(t, "agent.db")
+	applyAll(t, db, files[:9])
+	for _, q := range []string{
+		"INSERT INTO campaigns (id, segment, created_at, updated_at) VALUES ('k1', '{}', 1, 1)",
+		"INSERT INTO campaign_sends (campaign_id, contact_id) VALUES ('k1', 'p1')",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	applyAll(t, db, files[9:])
+	var n int
+	if err := db.QueryRow("SELECT attempts FROM campaign_sends WHERE contact_id = 'p1'").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("existing send attempts = %d, %v", n, err)
+	}
+	if _, err := db.Exec("UPDATE campaign_sends SET attempts = -1"); err == nil {
+		t.Fatal("negative attempts accepted")
+	}
+}

@@ -214,6 +214,20 @@ func (s *Store) Mark(ctx context.Context, id string, contact core.PrincipalID, s
 	return err
 }
 
+// Fail counts a transient send failure of a pending row. At limit failures the
+// row is skipped as send_failed and Fail reports true.
+func (s *Store) Fail(ctx context.Context, id string, contact core.PrincipalID, limit int) (bool, error) {
+	var state string
+	err := s.db.QueryRowContext(ctx, `UPDATE campaign_sends SET attempts = attempts + 1,
+		state = CASE WHEN attempts + 1 >= ? THEN 'skipped' ELSE state END,
+		reason = CASE WHEN attempts + 1 >= ? THEN 'send_failed' ELSE reason END
+		WHERE campaign_id = ? AND contact_id = ? AND state = 'pending' RETURNING state`, limit, limit, id, string(contact)).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return state == "skipped", err
+}
+
 // Finish marks the campaign done when no send row is pending.
 func (s *Store) Finish(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE campaigns SET status = 'done', updated_at = ? WHERE id = ?

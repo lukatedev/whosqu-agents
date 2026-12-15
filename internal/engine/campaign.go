@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -66,12 +67,21 @@ func (r CampaignRequest) validate() error {
 	return nil
 }
 
-// StartCampaign selects the contacts of the segment and, when confirmed, queues
-// one message each through the outbox. Opted-out contacts and contacts without
-// the accepted privacy notice are never selected; outside the 24h window only an
-// approved template is sent, and only to contacts who opted in; the plan quota
-// is charged per message and the first refusal ends the batch. A repeated key
-// sends nothing twice. Counts are returned, never contact data.
+// kindCampaignSend is the one-shot scheduler job that sends a stored campaign.
+const kindCampaignSend = "campaign_send"
+
+// campaignSendAttempts caps the transient failures of one recipient. It is
+// below the scheduler's cap of 5 runs of a one-shot job, so every recipient
+// gets its last try before the job itself gives up; the scheduler's backoff
+// spaces the retries.
+const campaignSendAttempts = 4
+
+// StartCampaign selects the contacts of the segment and, when confirmed, stores
+// one pending row each and schedules the send; it returns without waiting for
+// it. The send runs in the background (see sendCampaignJob) and its progress is
+// read through campaigns.Store.StatusOf. A repeated key reports and resumes the
+// same campaign and never sends twice to a contact. Counts are returned, never
+// contact data.
 func (e *Engine) StartCampaign(ctx context.Context, tenant core.TenantID, req CampaignRequest) (CampaignResult, error) {
 	if err := req.validate(); err != nil {
 		return CampaignResult{}, err
@@ -82,8 +92,7 @@ func (e *Engine) StartCampaign(ctx context.Context, tenant core.TenantID, req Ca
 	}
 	defer release()
 	now := rt.now()
-	version := consentVersion(rt.rtCfg)
-	to, err := campaigns.Select(ctx, rt.db, req.Segment, version, now, campaigns.MaxRecipients)
+	to, err := campaigns.Select(ctx, rt.db, req.Segment, consentVersion(rt.rtCfg), now, campaigns.MaxRecipients)
 	if err != nil {
 		return CampaignResult{}, err
 	}
@@ -97,22 +106,74 @@ func (e *Engine) StartCampaign(ctx context.Context, tenant core.TenantID, req Ca
 	if _, err := store.Create(ctx, campaigns.Campaign{ID: id, Segment: req.Segment, Text: req.Text, Template: req.Template, Language: req.Language}, to); err != nil {
 		return CampaignResult{}, err
 	}
-	// A repeated key finds its campaign and only finishes what is still pending.
-	camp, err := store.Get(ctx, id)
-	if err != nil {
-		return CampaignResult{}, err
-	}
-	if err := rt.runCampaign(ctx, store, camp, now, version); err != nil {
-		return CampaignResult{}, err
-	}
 	st, err := store.StatusOf(ctx, id)
 	if err != nil {
 		return CampaignResult{}, err
+	}
+	var live int
+	if err := rt.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE kind = ? AND state IN ('active', 'paused')
+		AND json_extract(payload_json, '$.data.campaign') = ?`, kindCampaignSend, id).Scan(&live); err != nil {
+		return CampaignResult{}, err
+	}
+	if st.Pending > 0 && live == 0 {
+		payload, err := json.Marshal(campaignJob{Campaign: id})
+		if err != nil {
+			return CampaignResult{}, err
+		}
+		if _, err := rt.scheduler.Add(ctx, rt.systemIdentity(), scheduler.Job{Kind: kindCampaignSend, Payload: payload, NextRun: rt.now().Add(time.Second)}); err != nil {
+			return CampaignResult{}, err
+		}
 	}
 	res.Recipients, res.Campaign = st.Total, &st
 	return res, nil
 }
 
+type campaignJob struct {
+	Campaign string `json:"campaign"`
+}
+
+// registerCampaignJob registers the background campaign sender on the
+// runtime's scheduler. It must run at runtime setup, before the scheduler
+// claims jobs, so a campaign left pending by a restart resumes.
+func (rt *runtime) registerCampaignJob(sched *scheduler.DB) {
+	sched.Register(kindCampaignSend, rt.sendCampaignJob)
+}
+
+// sendCampaignJob sends the pending rows of one campaign. While rows are left
+// to retry it fails, so the scheduler runs it again with backoff; the job and
+// the rows are in the agent database, so a restart resumes the campaign.
+func (rt *runtime) sendCampaignJob(ctx context.Context, _ core.Identity, job scheduler.Job) error {
+	var p campaignJob
+	if err := json.Unmarshal(job.Payload, &p); err != nil || p.Campaign == "" {
+		return fmt.Errorf("%w: campaign payload", scheduler.ErrPermanent)
+	}
+	store := campaigns.New(rt.db)
+	camp, err := store.Get(ctx, p.Campaign)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := rt.runCampaign(ctx, store, camp, rt.now(), consentVersion(rt.rtCfg)); err != nil {
+		return err
+	}
+	st, err := store.StatusOf(ctx, camp.ID)
+	if err != nil {
+		return err
+	}
+	if st.Pending > 0 {
+		return fmt.Errorf("engine: campaign %s: %d recipients left to retry", camp.ID, st.Pending)
+	}
+	return nil
+}
+
+// runCampaign sends each pending row once. Every row is checked at send time:
+// opted-out contacts and contacts without the accepted privacy notice are
+// skipped, and outside the Cloud API 24h window only an approved template goes,
+// only to contacts who opted in. The plan quota is charged per message and the
+// first refusal ends the batch. A transient send failure leaves the row pending
+// until campaignSendAttempts.
 func (rt *runtime) runCampaign(ctx context.Context, store *campaigns.Store, camp campaigns.Campaign, now time.Time, version string) error {
 	pending, err := store.Pending(ctx, camp.ID)
 	if err != nil {
@@ -183,11 +244,16 @@ func (rt *runtime) runCampaign(ctx context.Context, store *campaigns.Store, camp
 			if rerr := rt.plan.RefundAI(ctx, id); rerr != nil {
 				rt.log.Warn("campaign refund failed", "tenant", string(rt.tenant), "error", rt.e.redact(rerr))
 			}
-			reason := "send_failed"
-			if errors.Is(err, ErrOptedOut) {
-				reason = "opted_out"
+			switch {
+			case errors.Is(err, ErrOptedOut):
+				err = mark("skipped", "opted_out")
+			case errors.Is(err, core.ErrPermissionDenied):
+				err = mark("skipped", "send_denied")
+			default:
+				rt.log.Warn("campaign send failed; will retry", "campaign", camp.ID, "error", rt.e.redact(err))
+				_, err = store.Fail(ctx, camp.ID, contact, campaignSendAttempts)
 			}
-			if err := mark("skipped", reason); err != nil {
+			if err != nil {
 				return err
 			}
 			continue

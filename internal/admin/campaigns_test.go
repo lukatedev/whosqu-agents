@@ -146,13 +146,15 @@ func TestCampaigns_ConfirmIsIdempotentAndAuditedWithCountsOnly(t *testing.T) {
 	}
 	// The fake channel is not a trusted outreach channel, so the contact is
 	// skipped, never queued; the status says so with counts only.
+	// Campaigns send in the background (engine tests cover the sender and its
+	// skip reasons); this offline engine never runs it, so the campaign stays
+	// pending and the status still carries counts only.
 	w := e.do(e.studio, http.MethodGet, "/v1/agents/tenant-a/campaigns/cmp_navidad", "")
 	var st struct {
-		Total, Queued, Skipped int
-		Reasons                map[string]int `json:"skipped_reasons"`
-		Status                 string
+		Total, Queued, Skipped, Pending int
+		Status                          string
 	}
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &st) != nil || st.Total != 1 || st.Queued != 0 || st.Skipped != 1 || st.Reasons["untrusted_channel"] != 1 || st.Status != "done" {
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &st) != nil || st.Total != 1 || st.Queued != 0 || st.Pending != 1 || st.Status != "sending" {
 		t.Fatalf("status: %d %s", w.Code, w.Body.String())
 	}
 	var rows string

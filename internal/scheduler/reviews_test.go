@@ -2,11 +2,14 @@ package scheduler_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/lukatedev/whosqu-agents/internal/channels/cloudapi"
+	"github.com/lukatedev/whosqu-agents/internal/channels/wabridge"
+	"github.com/lukatedev/whosqu-agents/internal/channels/webrelay"
 	"github.com/lukatedev/whosqu-agents/internal/config"
 	"github.com/lukatedev/whosqu-agents/internal/scheduler"
 )
@@ -67,7 +70,7 @@ func (f *followUpFixture) reviewState(t *testing.T, ref string) (state, reason s
 func TestReviews_RequestedOncePerOrderAfterTheDelay(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c1", false)
-	f.seedConversation(t, "conv-1", "wabridge", "main", "573001112233", "", "public", "c1")
+	f.seedConversation(t, "conv-1", wabridge.Kind, "main", "573001112233", "", "public", "c1")
 	f.seedMessage(t, "m1", "conv-1", "c1", "user", "gracias", f.clock.Add(-time.Hour))
 	f.seedOrder(t, "ord-old", "c1", "conv-1", "delivered", f.clock.Add(-49*time.Hour))
 	f.seedOrder(t, "ord-new", "c1", "conv-1", "delivered", f.clock.Add(-2*time.Hour))
@@ -100,7 +103,7 @@ func TestReviews_RequestedOncePerOrderAfterTheDelay(t *testing.T) {
 func TestReviews_ResendAfterMarkRequestedFailureIsDeduplicatedByOutboxKey(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c1", false)
-	f.seedConversation(t, "conv-1", "wabridge", "main", "573001112233", "", "public", "c1")
+	f.seedConversation(t, "conv-1", wabridge.Kind, "main", "573001112233", "", "public", "c1")
 	f.seedMessage(t, "m1", "conv-1", "c1", "user", "gracias", f.clock.Add(-time.Hour))
 	f.seedOrder(t, "ord-1", "c1", "conv-1", "delivered", f.clock.Add(-49*time.Hour))
 	h := f.reviewsHandler(t, nil)
@@ -125,7 +128,7 @@ func TestReviews_ResendAfterMarkRequestedFailureIsDeduplicatedByOutboxKey(t *tes
 func TestReviews_AppointmentDoneIsAsked(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c1", false)
-	f.seedConversation(t, "conv-1", "wabridge", "main", "573001112233", "", "public", "c1")
+	f.seedConversation(t, "conv-1", wabridge.Kind, "main", "573001112233", "", "public", "c1")
 	f.seedMessage(t, "m1", "conv-1", "c1", "user", "gracias", f.clock.Add(-time.Hour))
 	f.seedAppointment(t, "apt-1", "c1", "conv-1", "done", f.clock.Add(-50*time.Hour))
 	f.seedAppointment(t, "apt-2", "c1", "conv-1", "confirmed", f.clock.Add(-50*time.Hour))
@@ -139,7 +142,7 @@ func TestReviews_AppointmentDoneIsAsked(t *testing.T) {
 func TestReviews_OptedOutContactIsNeverAskedAndAuditedOnce(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c1", true)
-	f.seedConversation(t, "conv-1", "wabridge", "main", "573001112233", "", "public", "c1")
+	f.seedConversation(t, "conv-1", wabridge.Kind, "main", "573001112233", "", "public", "c1")
 	f.seedMessage(t, "m1", "conv-1", "c1", "user", "baja", f.clock.Add(-time.Hour))
 	f.seedOrder(t, "ord-1", "c1", "conv-1", "delivered", f.clock.Add(-72*time.Hour))
 	h := f.reviewsHandler(t, nil)
@@ -208,13 +211,13 @@ func TestReviews_TemplateGoesOutsideWindowOnlyWhenOptedIn(t *testing.T) {
 func TestReviews_GroupAndHandoffConversationsAreNotAsked(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c1", false)
-	f.seedConversation(t, "conv-1", "wabridge", "main", "573001112233", "", "public", "c1")
+	f.seedConversation(t, "conv-1", wabridge.Kind, "main", "573001112233", "", "public", "c1")
 	f.seedMessage(t, "m1", "conv-1", "c1", "user", "hola", f.clock.Add(-time.Hour))
 	if _, err := f.db.Exec("INSERT INTO handoffs (conversation_id, cause, started_at) VALUES ('conv-1', 'request', ?)", f.clock.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	f.seedOrder(t, "ord-1", "c1", "conv-1", "delivered", f.clock.Add(-72*time.Hour))
-	f.seedConversation(t, "conv-g", "wabridge", "main", "12@g.us", "12@g.us", "public", "c1")
+	f.seedConversation(t, "conv-g", wabridge.Kind, "main", "12@g.us", "12@g.us", "public", "c1")
 	f.seedOrder(t, "ord-2", "c1", "conv-g", "delivered", f.clock.Add(-72*time.Hour))
 	f.runReviews(t, f.reviewsHandler(t, nil))
 	if got := len(f.outboxMessages(t)); got != 0 {
@@ -225,7 +228,7 @@ func TestReviews_GroupAndHandoffConversationsAreNotAsked(t *testing.T) {
 func TestReviews_DisabledAndOtherTenantSendNothing(t *testing.T) {
 	f := newFollowUpFixture(t)
 	f.seedContact(t, "c1", false)
-	f.seedConversation(t, "conv-1", "wabridge", "main", "573001112233", "", "public", "c1")
+	f.seedConversation(t, "conv-1", wabridge.Kind, "main", "573001112233", "", "public", "c1")
 	f.seedMessage(t, "m1", "conv-1", "c1", "user", "hola", f.clock.Add(-time.Hour))
 	f.seedOrder(t, "ord-1", "c1", "conv-1", "delivered", f.clock.Add(-72*time.Hour))
 	f.runReviews(t, f.reviewsHandler(t, func(c *scheduler.ReviewsConfig) { c.Policy = config.Reviews{} }))
@@ -237,5 +240,33 @@ func TestReviews_DisabledAndOtherTenantSendNothing(t *testing.T) {
 	other.runReviews(t, other.reviewsHandler(t, nil))
 	if got := len(other.outboxMessages(t)); got != 0 {
 		t.Fatalf("other tenant sent %d", got)
+	}
+}
+
+// The 24h service window and templates are Cloud API rules: on the linked-device
+// bridge and the web relay a review request goes out as text at any time.
+func TestReviews_LinkedDeviceAndWebRelayAskOutsideTheWindowWithoutTemplate(t *testing.T) {
+	f := newFollowUpFixture(t)
+	for i, ch := range []string{wabridge.Kind, webrelay.Kind, cloudapi.Kind} {
+		c, conv := fmt.Sprintf("c%d", i), fmt.Sprintf("conv-%d", i)
+		f.seedContact(t, c, false)
+		f.seedConversation(t, conv, ch, "main", fmt.Sprintf("57300111220%d", i), "", "public", c)
+		f.seedMessage(t, "m"+c, conv, c, "user", "gracias", f.clock.Add(-60*time.Hour))
+		f.seedOrder(t, "ord-"+c, c, conv, "delivered", f.clock.Add(-49*time.Hour))
+	}
+	f.runReviews(t, f.reviewsHandler(t, nil))
+	msgs := f.outboxMessages(t)
+	got := map[string]string{}
+	for _, m := range msgs {
+		if m.Template != nil {
+			t.Fatalf("template sent without one configured: %+v", m)
+		}
+		got[m.Channel] = m.Text
+	}
+	if len(msgs) != 2 || got[wabridge.Kind] != config.DefaultReviewText || got[webrelay.Kind] != config.DefaultReviewText {
+		t.Fatalf("outbox: %+v, want text on wa-bridge and webrelay only", msgs)
+	}
+	if st, reason := f.reviewState(t, "order:ord-c2"); st != "skipped" || reason != "outside_window_no_template" {
+		t.Fatalf("cloudapi review %q %q, want outside_window_no_template", st, reason)
 	}
 }
