@@ -10,11 +10,17 @@ import (
 	"github.com/lukatedev/whosqu-agents/pkg/core"
 )
 
-type fixedEmbedder struct{ err error }
+type fixedEmbedder struct {
+	err     error
+	queries *int
+}
 
 func (fixedEmbedder) Model() string { return "fixture/embedding" }
 func (fixedEmbedder) Dim() int      { return 2 }
-func (e fixedEmbedder) Embed(_ context.Context, _ core.Identity, _ bool, texts []string) ([][]float32, error) {
+func (e fixedEmbedder) Embed(_ context.Context, _ core.Identity, query bool, texts []string) ([][]float32, error) {
+	if query && e.queries != nil {
+		*e.queries++
+	}
 	out := make([][]float32, len(texts))
 	for i := range out {
 		out[i] = []float32{1, 0}
@@ -89,5 +95,14 @@ func TestRAGBackfill_EmbedsDocumentsAddedBeforeTheModel(t *testing.T) {
 	}
 	if n, err := r.Backfill(t.Context(), owner, -1); n != 0 || err != nil {
 		t.Fatalf("last backfill = %d, %v", n, err)
+	}
+	// Keywords come first: the query is embedded only when they fail.
+	queries := 0
+	r = open(&fixedEmbedder{queries: &queries})
+	if hits, err := r.Search(t.Context(), owner, "despacho sale martes", 5); err != nil || len(hits) != 1 || hits[0].ChunkID != "c1" || queries != 0 {
+		t.Fatalf("keyword search = %+v, %v, %d query embeddings", hits, err, queries)
+	}
+	if hits, err := r.Search(t.Context(), owner, "domicilio sale viernes", 5); err != nil || len(hits) != 2 || queries != 1 {
+		t.Fatalf("semantic search = %+v, %v, %d query embeddings", hits, err, queries)
 	}
 }

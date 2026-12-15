@@ -120,12 +120,12 @@ func (s *DB) Search(ctx context.Context, id core.Identity, q Query) ([]Item, err
 		q.At = s.cfg.Now()
 	}
 	e := s.embedder()
-	vector := hybrid.QueryVector(ctx, e, id, q.Text)
 	model := ""
 	if e != nil {
 		model = e.Model()
 	}
-	var out []Item
+	var sources []hybrid.Source
+	found := false
 	for _, t := range tables {
 		if len(q.Layers) > 0 && !slices.Contains(q.Layers, t.layer) {
 			continue
@@ -138,8 +138,23 @@ func (s *DB) Search(ctx context.Context, id core.Identity, q Query) ([]Item, err
 			where += " AND t.occurred_at <= ?"
 			args = append(args, q.At.UnixMilli())
 		}
-		hits, err := hybrid.Search(ctx, s.cfg.DB,
-			hybrid.Source{Kind: t.kind, FTS: t.name + "_fts", From: t.name + " t", Where: where, Args: args},
+		src := hybrid.Source{Kind: t.kind, FTS: t.name + "_fts", From: t.name + " t", Where: where, Args: args}
+		if !found {
+			var err error
+			if found, err = hybrid.KeywordHit(ctx, s.cfg.DB, src, q.Text); err != nil {
+				return nil, fmt.Errorf("memory: search: %w", err)
+			}
+		}
+		sources = append(sources, src)
+	}
+	// Embedding the query costs a model call, so it waits until keywords fail.
+	var vector []float32
+	if !found {
+		vector = hybrid.QueryVector(ctx, e, id, q.Text)
+	}
+	var out []Item
+	for _, src := range sources {
+		hits, err := hybrid.Search(ctx, s.cfg.DB, src,
 			hybrid.Query{Text: q.Text, Model: model, Vector: vector, Threshold: s.cfg.Threshold, Limit: q.Limit})
 		if err != nil {
 			return nil, fmt.Errorf("memory: search: %w", err)

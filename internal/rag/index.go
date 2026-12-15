@@ -574,9 +574,18 @@ func (s *DB) Search(ctx context.Context, id core.Identity, query string, limit i
 	if e != nil {
 		model = e.Model()
 	}
-	hits, err := hybrid.Search(ctx, s.cfg.DB,
-		hybrid.Source{Kind: "chunk", FTS: "kb_chunks_fts", From: "kb_chunks t", Where: where, Args: args},
-		hybrid.Query{Text: query, Model: model, Vector: hybrid.QueryVector(ctx, e, id, query), Threshold: s.cfg.Threshold, Limit: min(limit, 20)})
+	src := hybrid.Source{Kind: "chunk", FTS: "kb_chunks_fts", From: "kb_chunks t", Where: where, Args: args}
+	found, err := hybrid.KeywordHit(ctx, s.cfg.DB, src, query)
+	if err != nil {
+		return nil, fmt.Errorf("rag: search: %w", err)
+	}
+	// Embedding the query costs a model call, so it waits until keywords fail.
+	var vector []float32
+	if !found {
+		vector = hybrid.QueryVector(ctx, e, id, query)
+	}
+	hits, err := hybrid.Search(ctx, s.cfg.DB, src,
+		hybrid.Query{Text: query, Model: model, Vector: vector, Threshold: s.cfg.Threshold, Limit: min(limit, 20)})
 	if err != nil {
 		return nil, fmt.Errorf("rag: search: %w", err)
 	}

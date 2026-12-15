@@ -116,6 +116,25 @@ func Encode(v []float32) []byte {
 	return b
 }
 
+// KeywordHit reports whether a row of src contains every term of text, so the
+// search can do without embedding it. With fewer than three significant terms an
+// unrelated row could hide the one that answers with other words, and a text cut
+// at maxTerms was not compared in full.
+func KeywordHit(ctx context.Context, db *sql.DB, src Source, text string) (bool, error) {
+	terms := Terms(text)
+	if len(terms) < 3 || len(terms) == maxTerms || stopwords[strings.Trim(terms[0], `"`)] {
+		return false, nil
+	}
+	found := false
+	stmt := "SELECT 1 FROM " + src.From + " JOIN " + src.FTS + " ON " + src.FTS + ".rowid = t.seq WHERE " +
+		src.FTS + " MATCH ? AND (" + src.Where + ") LIMIT 1"
+	err := each(ctx, db, stmt, append([]any{strings.Join(terms, " AND ")}, src.Args...), func(*sql.Rows) error {
+		found = true
+		return nil
+	})
+	return found, err
+}
+
 // Search returns the best rows of src, best first.
 func Search(ctx context.Context, db *sql.DB, src Source, q Query) ([]Hit, error) {
 	if q.Limit <= 0 {
