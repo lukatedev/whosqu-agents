@@ -415,24 +415,28 @@ func TestGateway_EmbedLocalAndRemoteBudgeting(t *testing.T) {
 	if err := store.tenants["sample"].QueryRow("SELECT coalesce(sum(cost_micro_usd),0) FROM usage").Scan(&charged); err != nil || charged <= 0 {
 		t.Fatalf("remote embedding was not billed: %d, %v", charged, err)
 	}
-	if counter() != before+1 {
+	if counter() != before {
 		t.Fatalf("remote embed consumed %d requests", counter()-before)
 	}
-	// A definitive 404 releases the budget and refunds the plan request.
+	// A definitive 404 releases the budget and leaves the plan requests alone.
 	before = counter()
 	var open int
 	if _, err := embed("gemini/bad-model", "one"); err == nil {
 		t.Fatal("expected 404")
 	}
 	if counter() != before {
-		t.Fatal("released embedding kept the plan request consumed")
+		t.Fatal("a refused embedding changed the plan requests")
 	}
-	// A 502 is charged at its estimate and stays consumed.
+	// A 502 is charged at its estimate, again without a plan request.
 	if _, err := embed("gemini/down-model", "one"); err == nil {
 		t.Fatal("expected 502")
 	}
-	if counter() != before+1 {
-		t.Fatal("charged embedding must stay consumed")
+	if counter() != before {
+		t.Fatal("a failed embedding changed the plan requests")
+	}
+	total := charged
+	if err := store.tenants["sample"].QueryRow("SELECT coalesce(sum(cost_micro_usd),0) FROM usage").Scan(&total); err != nil || total <= charged {
+		t.Fatalf("a 502 embedding was not charged: %d after %d, %v", total, charged, err)
 	}
 	if err := store.tenants["sample"].QueryRow("SELECT count(*) FROM budget_reservations WHERE state = 'open'").Scan(&open); err != nil || open != 0 {
 		t.Fatalf("open reservations after embeds: %d, %v", open, err)

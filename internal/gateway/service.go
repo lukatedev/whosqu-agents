@@ -555,19 +555,13 @@ func (s *Service) Embed(ctx context.Context, req ext.EmbedRequest) (ext.EmbedRes
 	if err != nil {
 		return ext.EmbedResponse{}, err
 	}
-	if err := t.Plan.ConsumeAI(ctx, req.Identity); err != nil {
-		_, ferr := finish(ctx, r, core.Usage{}, price, 0, &ext.ProviderError{NeverSent: true})
-		return ext.EmbedResponse{}, errors.Join(err, ferr)
-	}
+	// Embeddings do not use up the plan's daily AI requests, which are for
+	// replies. The plan's daily cost and the agent budget still bound them.
 	response, callErr := embed(ctx)
 	if callErr == nil && response.Usage == (core.Usage{}) {
 		response.Usage = estimate
 	}
-	released, err := s.account(ctx, req.Identity, r, response.Usage, price, 0, callErr)
-	if released {
-		s.refund(ctx, t, req.Identity)
-	}
-	if err != nil {
+	if _, err := s.account(ctx, req.Identity, r, response.Usage, price, 0, callErr); err != nil {
 		return ext.EmbedResponse{}, err
 	}
 	if callErr != nil {
